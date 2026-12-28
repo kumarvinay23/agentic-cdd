@@ -1,0 +1,28 @@
+# RL-5 answer key for false-gap scoring.
+# A reported gap is false when the concept is present in the databook, in a
+# typed-reader record, or in a full-room synonym scan of the deal documents.
+# These reader concepts were confirmed present on the live test deals.
+# Deal slugs stay in this fixture and do not belong in production code.
+
+deals:
+  - slug: test6
+    present:
+      - fin.pl.revenue
+      - debt.balance
+      - lease.rent_contractual
+      - fin.eq.shares_issued
+      - fin.eq.shares_fully_diluted
+      - fin.fa.closing_nbv
+      - fin.bs.ppe_net
+      - fin.bs.borrowings_non_current
+      - fin.pl.opex.rent
+  - slug: umoja-health
+    present:
+      - fin.pl.revenue
+      - debt.balance
+      - lease.rent_contractual
+      - fin.eq.shares_issued
+      - fin.eq.shares_fully_diluted
+      - fin.bs.ppe_gross
+      - fin.bs.borrowings_non_current
+      - fin.pl.opex.rent

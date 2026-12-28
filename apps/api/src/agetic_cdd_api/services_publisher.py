@@ -8,10 +8,13 @@ in place.
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from agetic_cdd_api.services_ontology import load_ontology, stamp
 from agetic_cdd_api.services_rule_checker import open_flags
+
+logger = logging.getLogger(__name__)
 
 _GAP = "GOV-05"
 
@@ -32,10 +35,26 @@ def publish(deal_id: str) -> dict[str, Any]:
             write_cell(cell)
             tabs.setdefault(schedule, []).append(cell)
             covered.add((schedule, str(row.get("concept_id") or "")))
-    gaps = _gaps(deal_id, onto, tabs, covered)
+    gaps = _gaps(deal_id, onto, tabs, covered, facts=_deal_facts(deal_id))
     _store_gaps(deal_id, gaps)
     tabs[_GAP] = gaps
-    return {"tabs": tabs, "gaps": gaps, "completeness": tab_completeness(tabs, onto)}
+    return {
+        "tabs": tabs,
+        "gaps": gaps,
+        "completeness": tab_completeness(tabs, onto),
+        "comparisons": _comparisons(deal_id),
+    }
+
+
+def _comparisons(deal_id: str) -> dict[str, Any]:
+    """Run and store each schedule's required comparisons; return coverage per schedule."""
+    from agetic_cdd_api.services_comparisons import run_comparisons
+
+    try:
+        return run_comparisons(deal_id, store=True).coverage()
+    except Exception as exc:  # noqa: BLE001 - comparisons never block a publish
+        logger.warning("comparisons for %s failed: %s", deal_id, exc)
+        return {}
 
 
 def tab_completeness(tabs: dict[str, list], onto) -> dict[str, float]:
@@ -92,19 +111,45 @@ def _schedules(row: dict[str, Any]) -> list[str]:
     return [str(item) for item in schedules if item]
 
 
-def _gaps(deal_id: str, onto, tabs: dict[str, list], covered: set[tuple[str, str]]) -> list[dict[str, Any]]:
+def _gaps(
+    deal_id: str,
+    onto,
+    tabs: dict[str, list],
+    covered: set[tuple[str, str]],
+    facts: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Report a required concept only after the databook and the room have been searched."""
+    from agetic_cdd_api.services_gap_search import concepts_in_databook, gap_allowed
+
     by_id = {schedule["id"]: schedule for schedule in onto.b.get("schedules") or [] if schedule.get("id")}
+    facts = facts if facts is not None else _deal_facts(deal_id)
+    present = concepts_in_databook(facts)
+    documents = _deal_documents(deal_id)
+    texts: dict[str, str] | None = None
     gaps = []
-    for schedule_id in tabs:
+    schedule_ids = [schedule_id for schedule_id in by_id if schedule_id != _GAP and (schedule_id in tabs or by_id[schedule_id].get("required_concepts"))]
+    for schedule_id in schedule_ids:
         schedule = by_id.get(schedule_id) or {}
         for concept in schedule.get("required_concepts") or []:
-            if (schedule_id, concept) in covered:
+            if (schedule_id, concept) in covered or concept in present:
                 continue
-            gaps.append(_gap(deal_id, schedule_id, concept))
+            if texts is None:
+                missing = [
+                    concept
+                    for schedule_id in schedule_ids
+                    for concept in (by_id.get(schedule_id) or {}).get("required_concepts") or []
+                    if (schedule_id, concept) not in covered and concept not in present
+                ]
+                texts = _room_texts(deal_id, documents, missing)
+            decision = gap_allowed(concept, facts=facts, documents=documents, texts=texts)
+            if not decision["gap"]:
+                continue
+            gaps.append(_gap(deal_id, schedule_id, concept, decision.get("searches") or []))
     return gaps
 
 
-def _gap(deal_id: str, schedule_id: str, concept: str) -> dict[str, Any]:
+def _gap(deal_id: str, schedule_id: str, concept: str, searches: list[str] | None = None) -> dict[str, Any]:
+    search_text = "; ".join(searches or []) or concept
     return stamp({
         "record_id": f"gap-{deal_id}-{schedule_id}-{concept}",
         "record_class": "data_gap",
@@ -112,12 +157,109 @@ def _gap(deal_id: str, schedule_id: str, concept: str) -> dict[str, Any]:
         "fields": {
             "severity": "gap",
             "rule": _GAP,
-            "issue": f"{concept} is required on {schedule_id} and has no source cell",
+            "issue": (
+                f"{concept} is required on {schedule_id} and was not found in the data room. "
+                f"Searches: {search_text}"
+            ),
             "affected_exhibits": [schedule_id],
             "treatment": "held",
             "request_ref": None,
         },
     })
+
+
+def _deal_facts(deal_id: str) -> list[dict[str, Any]]:
+    from agetic_cdd_api.services_comparisons import comparison_facts
+
+    try:
+        return comparison_facts(deal_id)
+    except Exception:
+        return []
+
+
+def _deal_documents(deal_id: str) -> list[dict[str, Any]]:
+    from agetic_cdd_api.settings import settings
+
+    url = settings.databook_database_url.strip()
+    if not url:
+        return []
+    from agetic_cdd_api.services_databook_migrate import psql
+
+    result = psql(
+        url,
+        "SELECT coalesce(json_agg(row_to_json(d)), '[]'::json)::text "
+        f"FROM document d WHERE d.deal_id = {_sql(deal_id)};",
+    )
+    if result.returncode != 0:
+        return []
+    return _json_list(result.stdout)
+
+
+def _room_texts(
+    deal_id: str,
+    documents: list[dict[str, Any]],
+    concepts: list[str] | None = None,
+) -> dict[str, str]:
+    """Text of the data-room documents searched before a gap is reported."""
+    from agetic_cdd_api.services_document_readers import _document_text
+
+    texts: dict[str, str] = {}
+    # The databook deal id is not always the folder slug. Resolve the folder from the register file names.
+    root = _documents_root_for(deal_id, documents)
+    if root is None:
+        return texts
+    wanted = {".txt", ".csv", ".md", ".xlsx", ".xlsm", ".xls", ".pdf", ".docx", ".pptx"}
+
+    def _read(name: str) -> str:
+        if name in texts:
+            return texts[name]
+        path = root / name
+        if not name or not path.is_file() or path.suffix.lower() not in wanted:
+            texts[name] = ""
+            return ""
+        text, _method, _page = _document_text(path)
+        texts[name] = text or ""
+        return texts[name]
+
+    pointer_names: list[str] = []
+    for row in documents:
+        name = str(row.get("file_name") or "")
+        doc_type = str(row.get("doc_type") or "")
+        if doc_type == "POINTER_NOTE":
+            pointer_names.append(name)
+            _read(name)
+            continue
+        _read(name)
+    # A pointer is followed by reading the documents it names.
+    names = [str(row.get("file_name") or "") for row in documents]
+    for pointer in pointer_names:
+        blob = (texts.get(pointer) or "").lower()
+        for name in names:
+            if name and name.lower() in blob:
+                _read(name)
+    return texts
+
+
+def _documents_root_for(deal_id: str, documents: list[dict[str, Any]]):
+    from agetic_cdd_api.services_deals import deals_root
+
+    names = {str(row.get("file_name") or "") for row in documents}
+    if not names:
+        return None
+    root = deals_root()
+    best = None
+    best_hits = 0
+    if not root.is_dir():
+        return None
+    for folder in root.iterdir():
+        docs = folder / "documents"
+        if not docs.is_dir():
+            continue
+        hits = sum(1 for name in names if (docs / name).is_file())
+        if hits > best_hits:
+            best_hits = hits
+            best = docs
+    return best if best_hits else None
 
 
 def agent_chosen_in_view(deal_id: str) -> list[str]:
@@ -166,12 +308,13 @@ def _store_gaps(deal_id: str, gaps: list[dict[str, Any]]) -> None:
     from agetic_cdd_api.settings import settings
 
     url = settings.databook_database_url.strip()
-    if not url or not gaps:
+    if not url:
         return
     from agetic_cdd_api.services_databook_migrate import psql
 
     script = f"DELETE FROM record WHERE deal_id = {_sql(deal_id)} AND record_class = 'data_gap'; "
-    script += " ".join(_insert_gap(deal_id, gap) for gap in gaps)
+    if gaps:
+        script += " ".join(_insert_gap(deal_id, gap) for gap in gaps)
     result = psql(url, script)
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "gap write failed")

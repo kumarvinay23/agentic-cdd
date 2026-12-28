@@ -291,6 +291,7 @@ slides:
     type: auto
 - id: S005_research_approach
   'no': 5
+  method_page: true
   section: front
   archetype: table_commentary
   exhibit: banded_table
@@ -404,6 +405,7 @@ slides:
       max_chars_item: 170
 - id: S007_glossary
   'no': 7
+  method_page: true
   section: front
   archetype: table_full
   exhibit: text_panel
@@ -5509,6 +5511,7 @@ slides:
   elements: []
 - id: S099_module_verdicts
   'no': 99
+  method_page: true
   section: appx_audit
   archetype: table_full
   exhibit: banded_table
@@ -5611,6 +5614,7 @@ slides:
   repeatable: true
 - id: S101_exceptions
   'no': 101
+  method_page: true
   section: appx_audit
   archetype: table_full
   exhibit: banded_table

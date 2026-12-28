@@ -1,0 +1,69 @@
+# Answer key for the first test room. Figures are test data from the spec example
+# and from the databook facts that room currently holds.
+deal_id: f57de99ae551cda776b7bef9
+golden_facts:
+  - concept: fin.pl.revenue
+    period_type: FY
+    period_end: "2024-12-31"
+    basis: ACTUAL
+    value: 11868815.3
+  - concept: fin.pl.revenue
+    period_type: FY
+    period_end: "2025-12-31"
+    basis: ACTUAL
+    value: 13411505.67
+  - concept: fin.pl.opex
+    period_type: FY
+    period_end: "2024-12-31"
+    basis: ACTUAL
+    value: 2656950.72
+  - concept: fin.pl.opex
+    period_type: FY
+    period_end: "2025-12-31"
+    basis: ACTUAL
+    value: 3521430.93
+golden_insights:
+  - id: fdd02-opex-revenue
+    schedule_id: FDD-02
+    figures: [864480.21, 1542690.37]
+    source: Monthly P&L
+  - id: fdd02-earnings
+    schedule_id: FDD-02
+    figures: [0.497]
+    source: Monthly P&L
+  - id: fdd07-municipal
+    schedule_id: FDD-07
+    figures: [551400]
+    source: monthly P&L service lines
+  - id: fdd07-commercial
+    schedule_id: FDD-07
+    figures: [649700]
+    source: monthly P&L
+  - id: fdd03-ni
+    schedule_id: FDD-03
+    figures: [-560282.21, 244894.50]
+    source: Monthly P&L
+  - id: fdd09-ytd
+    schedule_id: FDD-09
+    figures: [0.03]
+    source: monthly P&L
+  - id: fdd14-rent
+    schedule_id: FDD-14
+    figures: [18000, 405900.05]
+    source: Lease; monthly P&L
+  - id: fdd15-ar
+    schedule_id: FDD-15
+    figures: [392200]
+    source: Monthly balance sheet
+  - id: fdd16-dividends
+    schedule_id: FDD-16
+    figures: [362800]
+    source: Monthly P&L
+  - id: cdd01-growth
+    schedule_id: CDD-01
+    figures: [0.57, 0.13, 0.03]
+    source: Monthly P&L
+  - id: cdd02-mix
+    schedule_id: CDD-02
+    figures: [649700]
+    source: Monthly P&L

@@ -2609,14 +2609,16 @@ def ensure_phase5b_models(
             from agetic_cdd_api.services_fdd_qoe import build_qoe_workbook
 
             existing = load_qoe_workbook(deal_slug, run_id)
-            # Rebuild seed QoE whenever the register is empty so EBITDA tracks
-            # the same workbook-preferred fact table as M1 (no 0.57 vs 0.56 split).
+            # Always rebuild/refresh QoE so library ADJs (B6) and sensitivity
+            # labels (A4) land even when a stale register already exists.
             if (
                 existing is None
                 or existing.adjusted_ebitda_diligence is None
                 or not (existing.register_rows or [])
             ):
                 build_qoe_workbook(deal_slug, run_id, update_manifest=True)
+            else:
+                build_qoe_workbook(deal_slug, run_id, update_manifest=False)
             store = sync_qoe_exhibit(deal_slug, run_id, store=store)
             summary["qoe"] = True
         except Exception as err:

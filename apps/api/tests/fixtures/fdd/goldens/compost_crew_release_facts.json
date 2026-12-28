@@ -1,0 +1,28 @@
+{
+  "deal_fixture_id": "test6_release_bar",
+  "notes": "Golden facts from DiligenceIQ FDD v5 fix note §5. Test data only — never hardcode in product code.",
+  "scale": "k",
+  "facts": {
+    "revenue_accounts_fy": {"2023": 7558.3, "2024": 11868.8, "2025": 13411.5},
+    "revenue_workbook_fy": {"2023": 7528.0, "2024": 11741.0, "2025": 13282.0},
+    "gross_profit_fy2025": 4082.3,
+    "ebitda_opinc_da": {"fy2025": 560.9, "ytd_jul26": 439.2, "ltm": 502.2},
+    "ebitda_accounts_row": {"fy2025": 571.8, "ytd_jul26": 439.3},
+    "sga_excl_da_ytd": {"2025": 2015.3, "2026": 2074.3},
+    "account_01_share_of_muni_billings_pct": 63.2,
+    "top5_muni_share_pct": 88.1,
+    "jul26_bs": {
+      "cash": 2325.4,
+      "ar": 1607.2,
+      "inventory": 241.7,
+      "prepaid": 139.5,
+      "ap": 532.2,
+      "net_cash": 418.0,
+      "net_cash_after_divs": 11.3
+    },
+    "fy26_plan_ebitda": 859.0,
+    "aug_dec_required_ebitda": 419.7,
+    "materiality_pct_of_diligence_ebitda": 11.8
+  },
+  "tolerances": {"abs_k": 1.0, "rel": 0.01}
+}

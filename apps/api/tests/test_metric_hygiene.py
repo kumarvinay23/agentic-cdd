@@ -75,6 +75,13 @@ def test_polluted_insight_filters_meta_and_zero_earnings() -> None:
         "EBITDA was already positive in FY2024 (USD M 1.135); FY2025 is USD M 0.572."
     )
     assert not is_polluted_insight("Municipal concentration is 22.9% of FY25 revenue.")
+    assert is_polluted_insight(
+        "Bottom-up: Information request: bottom-up market size (not stated in the data room)"
+    )
+    assert is_polluted_insight(
+        "Great for break rooms, lounges, conference rooms and more Empty weekly Delight employees"
+    )
+    assert is_polluted_insight("40 lbs) 5lb bag Farm Feast® WHO'S COMPOSTING WITH US?")
 
     # Trailing QA chrome is stripped; useful prose is kept.
     scrubbed = scrub_insight_text(
@@ -265,6 +272,30 @@ def test_ops_grid_quarantines_raw_dollar_next_to_usd_m() -> None:
     assert abs(by_label["Cash"][2025] - 2.754) < 1e-9
     assert abs(by_label["EBITDA"][2025] - 0.572) < 1e-9
     assert abs(by_label["Revenue"][2025] - 13.282) < 1e-9
+
+    facts_with_plan = facts + [
+        MetricFact(
+            family="revenue",
+            label="Revenue",
+            value=50.168,
+            year=2030,
+            agent_key="databook",
+            agent_name="Databook",
+            unit="USD M",
+        ),
+        MetricFact(
+            family="revenue",
+            label="Revenue",
+            value=36.015,
+            year=2029,
+            agent_key="databook",
+            agent_name="Databook",
+            unit="USD M",
+        ),
+    ]
+    years_capped, _rows_capped = build_year_metric_grid(facts_with_plan, closed_fy=2025)
+    assert 2029 not in years_capped and 2030 not in years_capped
+    assert 2025 in years_capped
 
     kpis = {k.name: k for k in derive_kpi_scorecard(facts, [])}
     assert "13.0%" in str(kpis["Revenue Growth (YoY)"].yoy) or "13.1%" in str(

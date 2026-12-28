@@ -421,3 +421,24 @@ def test_headcount_and_heuristic_tolerate_empty_sources() -> None:
     assert heur.get("reliance_verdict") in {"READY", "LIMITED", "BLOCKED"}
     assert isinstance(heur.get("questions"), list)
     assert "composer" in heur
+
+
+def test_normalise_accepts_boolean_list_fields() -> None:
+    from agetic_cdd_api.agent_document_company_background import _normalise_llm_spec
+
+    llm = _normalise_llm_spec(
+        {
+            "offers": {"sells": "composting", "how_charges": "contracts", "who_pays": "municipal"},
+            "ownership": {"legal_entities": "SparseCo Limited", "history_events": True},
+            "products_in_company_terms": True,
+            "revenue_by_service_line": True,
+            "questions": True,
+        },
+        company="SparseCo",
+        sources=["a.pdf"],
+        entity={"legal_name": "SparseCo Limited"},
+    )
+    assert isinstance(llm.get("products_in_company_terms"), list)
+    assert isinstance(llm.get("revenue_by_service_line"), list)
+    assert isinstance(llm.get("questions"), list)
+    assert isinstance((llm.get("ownership") or {}).get("history_events"), list)

@@ -1,0 +1,25 @@
+deal_id: step12-case
+golden_facts:
+  - concept: fin.pl.revenue
+    period_type: FY
+    period_end: "2024-03-31"
+    basis: ACTUAL
+    value: 5134400.0
+  - concept: fin.pl.revenue
+    period_type: FY
+    period_end: "2025-03-31"
+    basis: ACTUAL
+    value: 5842000.0
+golden_insights:
+  - id: fdd02-ebitda
+    schedule_id: FDD-02
+    figures: [1714400.0, 1647400.0]
+    source: databook FY EBITDA
+  - id: fdd07-revenue
+    schedule_id: FDD-07
+    figures: [5842000.0, 5687900.0]
+    source: databook FY revenue
+  - id: cdd01-revenue
+    schedule_id: CDD-01
+    figures: [5842000.0]
+    source: databook FY revenue

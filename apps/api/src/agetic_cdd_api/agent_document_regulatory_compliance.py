@@ -23,6 +23,22 @@ from agetic_cdd_api.agent_document_deal_context import (
 from agetic_cdd_api.models import Deal
 
 _COMPUTED = "(COMPUTED FACTS)"
+_LIST_KEYS = {
+    "applicable_regime",
+    "permit_register",
+    "obligations",
+    "litigation_register",
+    "transaction_implications",
+    "quantified_effects",
+    "critical_permits",
+    "questions",
+}
+
+
+def _as_list(value: Any) -> list[Any]:
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
 _NA = "N/A (data room did not provide it)"
 _SOURCES_MARKER = (
     "<!-- cdd:sources - maintained by the document copilot; [n] in the text resolves here -->"
@@ -1617,8 +1633,18 @@ def _normalise_llm_spec(
         "reliance_verdict",
         "quality_reliance_rationale",
     ):
-        if key in llm and llm[key]:
-            out[key] = llm[key]
+        if key not in llm or not llm[key]:
+            continue
+        if key in _LIST_KEYS and not isinstance(llm[key], list):
+            continue
+        if key == "counsel_letter" and not isinstance(llm[key], dict):
+            continue
+        out[key] = llm[key]
+    for key in _LIST_KEYS:
+        if key == "questions":
+            continue
+        if not isinstance(out.get(key), list):
+            out[key] = _as_list(heur.get(key))
     # Never allow invented numeric probabilities
     for row in out.get("litigation_register") or []:
         if isinstance(row, dict):

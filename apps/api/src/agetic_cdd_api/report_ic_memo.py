@@ -37,7 +37,10 @@ from agetic_cdd_api.report_builder_base import (
     ReportBuilder,
     _data_room_inventory,
     _evt,
+    bind_report_print_ctx,
+    current_report_print_ctx,
     ctx_cite_source_names,
+    recover_truncated_report_text,
     sanitize_report_prose,
 )
 from agetic_cdd_api.report_store import report_artifact_dir
@@ -107,7 +110,118 @@ def _agent_sources(agent: dict[str, Any], limit: int = 2) -> str:
             files.append(s)
     if not files:
         return "-"
-    return ", ".join(files[:limit]) + ("…" if len(files) > limit else "")
+    # limit kept for call-site compatibility; print every cited file (no ellipsis).
+    del limit
+    return ", ".join(files)
+
+
+_SPEC_KEY_PREFIX = re.compile(
+    r"(?i)(?<![A-Za-z0-9])([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\s*:"
+)
+_BRACKET_SLUG = re.compile(r"\[([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\]")
+
+
+def humanize_spec_labels(text: str) -> str:
+    t = str(text or "")
+    t = _SPEC_KEY_PREFIX.sub(lambda m: f"{m.group(1).replace('_', ' ')}:", t)
+    try:
+        from agetic_cdd_api.services_metric_hygiene import drop_bracket_agent_tags
+
+        t = drop_bracket_agent_tags(t)
+    except Exception:
+        t = _BRACKET_SLUG.sub("", t)
+    return t
+
+
+def readable_claim_sentence(text: str) -> bool:
+    """Keep register rows that carry a readable claim sentence."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if re.match(r"^\[?hypothesis\]?\s*(n/?a\b.*){1,}", low) and (
+        low.count("n/a") + low.count("n / a") >= 2 or re.search(r"\bn/?a\s+n/?a\s+0\s+0", low)
+    ):
+        return False
+    if re.fullmatch(r"(?i)(?:\[hypothesis\]\s*)?(?:n/?a|none|null|0+(?:\.0+)?|[\W_])+", raw):
+        return False
+    if re.fullmatch(r"(?i)\d+\s+.+\([^)]*s\)\.?", raw):
+        return False
+    if re.search(r"(?i)questions and inputs required|\bqa\s+\d|\bqa\s*pass\b", raw):
+        return False
+    words = re.findall(r"[A-Za-z]{3,}", raw)
+    return len(words) >= 2
+
+
+def strip_agent_class_markup(text: str) -> str:
+    """Remove leaked Agent / Class markup from a printed recommendation cell."""
+    cleaned = str(text or "").replace("**", "")
+    cleaned = re.sub(
+        r"(?i)\s*[-–—]\s*Class:\s*`?[\w_]+`?\s*[·•]\s*Agent:\s*`?[\w_]+`?.*$",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"(?i)\s*[·•]\s*Agent:\s*`?[\w_]+`?", "", cleaned)
+    cleaned = re.sub(r"(?i)\s*Class:\s*`?[\w_]+`?", "", cleaned)
+    cleaned = re.sub(
+        r"(?i)\s+Sector:\s*\S+(?:\s+Geography:\s+[^#]+)?(?:\s+##\s*\d+\.?)?.*$",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"\s+##\s+\d+\.?.*$", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip(" -;")
+
+
+def ip_says_no_verified_software(ctx: BuildContext) -> bool:
+    ip = _resolve(ctx, "ip_and_technology")
+    bits = list(_findings(ip, 8))
+    spec = _spec(ip)
+    for key in ("insight_snapshot", "document", "moat_verdict", "verdict"):
+        val = spec.get(key)
+        if isinstance(val, str):
+            bits.append(val)
+    for row in spec.get("moat") or spec.get("moat_tests") or spec.get("moat_test") or []:
+        if isinstance(row, dict):
+            bits.append(" ".join(str(v) for v in row.values() if v))
+        elif isinstance(row, str):
+            bits.append(row)
+    blob = " ".join(bits).lower()
+    cues = (
+        "no verified",
+        "no owned ip",
+        "fail — no owned ip",
+        "fail - no owned ip",
+        "not register-verified",
+        "no proprietary software",
+        "no verified proprietary software",
+        "using technology is not a moat",
+        "no register evidence of owned ip",
+    )
+    return any(c in blob for c in cues)
+
+
+def sensitivity_interpretation(ctx: BuildContext) -> str:
+    """IC sensitivity read from this deal's IP and differentiation findings."""
+    ip = _resolve(ctx, "ip_and_technology")
+    diff = _resolve(ctx, "competitive_differentiation")
+    ip_bits = _findings(ip, 2)
+    diff_bits = _as_list(_spec(diff).get("differentiators"), 2) or _findings(diff, 2)
+    parts = [
+        "Downside cases should be underwritten against the subsidy, competitive, and retention risks named in Part 1."
+    ]
+    if ip_says_no_verified_software(ctx):
+        parts.append(
+            "IP findings show no verified proprietary software. "
+            "Upside depends on the operating advantages evidenced on this deal."
+        )
+    elif ip_bits:
+        parts.append("Upside cases follow the IP read: " + ip_bits[0])
+    else:
+        parts.append("Upside cases follow the IP and differentiation findings on this deal.")
+    if diff_bits:
+        parts.append("Differentiation on this deal: " + diff_bits[0])
+    parts.append("Milestone delivery remains a condition of any upside case.")
+    return " ".join(parts)
 
 
 def _clean(
@@ -118,7 +232,11 @@ def _clean(
     ctx: BuildContext | None = None,
     agent_keys: tuple[str, ...] = (),
 ) -> str:
+    """Sanitise and humanise memo text. Layout policy: never shorten."""
+    del max_chars
     t = re.sub(r"\s+", " ", (text or "").strip()).replace("\x7f", " ")
+    ctx = ctx or current_report_print_ctx()
+    t = recover_truncated_report_text(t, ctx)
     cite_sources = sources
     if not cite_sources and ctx is not None:
         cite_sources = ctx_cite_source_names(
@@ -132,12 +250,36 @@ def _clean(
 
         t = _canonicalize_cap_table_text(t) or t
         t = sanitize_report_prose(t, sources=cite_sources)
-        # Full four-holder ledger line needs room past the default bullet budget.
-        if re.search(r"(?i)Total evidenced common equity", t):
-            max_chars = max(max_chars, 700)
-    if len(t) > max_chars:
-        t = t[: max_chars - 1].rsplit(" ", 1)[0] + "…"
-    return t
+    t = recover_truncated_report_text(t, ctx)
+    t = humanize_spec_labels(t)
+    try:
+        from agetic_cdd_api.report_market_deck import humanize_agent_slugs
+
+        t = humanize_agent_slugs(t)
+    except Exception:
+        pass
+    t = strip_agent_class_markup(t)
+    t = re.sub(r"(?i)^(customer[ _]types|geography|value[ _]chain[ _]stage)\s*:\s*", "", t).strip()
+    try:
+        from agetic_cdd_api.report_market_deck import repair_parse_junk
+
+        t = repair_parse_junk(t)
+    except Exception:
+        pass
+    try:
+        from agetic_cdd_api.services_pack_basis import (
+            align_printed_market_size,
+            apply_pack_print_text,
+        )
+
+        slug = getattr(ctx, "deal_slug", None) if ctx is not None else None
+        t = apply_pack_print_text(t, deal_slug=slug, sources=cite_sources)
+        t = align_printed_market_size(t, ctx)
+    except Exception:
+        pass
+    from agetic_cdd_api.report_builder_base import polish_printed_insight
+
+    return polish_printed_insight(t)
 
 
 def _fmt_money_metric(block: Any) -> str:
@@ -172,6 +314,17 @@ def _esc(text: str) -> str:
     return html.escape(text or "", quote=False)
 
 
+_ZERO_VALUATION_FINDING_RE = re.compile(
+    r"(?i)\b(?:dcf\s+ev\s+usd\s*0(?:\.0+)?\s*b|ev\s*\$?\s*0(?:\.0+)?\s*b|"
+    r"inr\s*0(?:\.0+)?(?:\s*/\s*share)?|0(?:\.0+)?\s*/\s*share|"
+    r"(?:comps|precedents)\s+median\s+0(?:\.0+)?x)\b"
+)
+
+
+def _zero_valuation_finding(text: str) -> bool:
+    return bool(_ZERO_VALUATION_FINDING_RE.search(str(text or "")))
+
+
 def _findings(agent: dict[str, Any], limit: int = 8) -> list[str]:
     from agetic_cdd_api.report_builder_base import agent_cite_source_names
     from agetic_cdd_api.services_metric_hygiene import (
@@ -183,7 +336,12 @@ def _findings(agent: dict[str, Any], limit: int = 8) -> list[str]:
     out: list[str] = []
     for text in filter_insight_lines(agent.get("findings") or [], limit=limit * 3):
         cleaned = _clean(text, 360, sources=srcs)
-        if not cleaned or is_polluted_insight(cleaned):
+        if (
+            not cleaned
+            or is_polluted_insight(cleaned)
+            or not readable_claim_sentence(cleaned)
+            or _zero_valuation_finding(cleaned)
+        ):
             continue
         out.append(cleaned)
         if len(out) >= limit:
@@ -360,7 +518,7 @@ def _data_table(styles: dict, headers: list[str], rows: list[list[str]], col_wid
     head = [Paragraph(_esc(h), styles["th"]) for h in headers]
     body = []
     for row in rows:
-        body.append([Paragraph(_esc(_clean(c, 220)), styles["cell"]) for c in row])
+        body.append([Paragraph(_esc(_clean(str(c))), styles["cell"]) for c in row])
     data = [head] + body
     if col_widths is None:
         w = 6.5 * inch / max(len(headers), 1)
@@ -384,7 +542,11 @@ def _data_table(styles: dict, headers: list[str], rows: list[list[str]], col_wid
 
 
 def _bullets(styles: dict, items: list[str]) -> list:
-    return [Paragraph(f"• {_esc(item)}", styles["bullet"]) for item in items if item]
+    return [
+        Paragraph(f"• {_esc(_clean(item))}", styles["bullet"])
+        for item in items
+        if item and readable_claim_sentence(_clean(item))
+    ]
 
 
 def _attr_line(styles: dict, agents: list[dict[str, Any]]) -> Paragraph | None:
@@ -407,15 +569,138 @@ def _attr_line(styles: dict, agents: list[dict[str, Any]]) -> Paragraph | None:
         return None
     parts = ["Source: this deal's diligence workflow output"]
     if names:
-        parts.append(" — the " + ", ".join(names[:5]) + ("…" if len(names) > 5 else "") + " agents")
+        parts.append(" — the " + ", ".join(names) + " agents")
     parts.append(". Not re-derived here.")
     if files:
-        parts.append(" That analysis cites: " + ", ".join(files[:4]) + ("…" if len(files) > 4 else "") + ".")
+        parts.append(" That analysis cites: " + ", ".join(files) + ".")
     return Paragraph(_esc("".join(parts)), styles["muted"])
 
 
 def _status_pill(confirmed: bool) -> str:
     return "CONFIRMED" if confirmed else "ASSUMED"
+
+
+def _metric_present(value: Any) -> bool:
+    """True when a printed metric is a real figure, not a blank or None token."""
+    if value is None:
+        return False
+    if isinstance(value, str):
+        text = value.strip()
+        return bool(text) and text.lower() not in {"none", "n/a", "na", "-", "—", "null"}
+    if isinstance(value, dict):
+        if value.get("value") is not None:
+            return _metric_present(value.get("value"))
+        raw = value.get("raw")
+        return _metric_present(raw) if raw is not None else False
+    if isinstance(value, (list, tuple)):
+        return any(_metric_present(item) for item in value)
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    return False
+
+
+def _valuation_figure_present(value: Any) -> bool:
+    """True when a valuation output is a usable non-zero figure."""
+    if not _metric_present(value):
+        return False
+    try:
+        return abs(float(value)) > 1e-12
+    except (TypeError, ValueError):
+        return False
+
+
+def _valuation_cell(value: Any) -> str:
+    if _valuation_figure_present(value):
+        return str(value)
+    return "—"
+
+
+def _football_ev(row: dict[str, Any]) -> Any:
+    for key in (
+        "enterprise_value_usd_b",
+        "enterprise_value_usd_b_base",
+        "ev_usd_b",
+    ):
+        if _valuation_figure_present(row.get(key)):
+            return row.get(key)
+    low = row.get("enterprise_value_usd_b_low")
+    high = row.get("enterprise_value_usd_b_high")
+    if _valuation_figure_present(low) and _valuation_figure_present(high):
+        return f"{low} – {high}"
+    if _valuation_figure_present(low):
+        return low
+    if _valuation_figure_present(high):
+        return high
+    return None
+
+
+def _fmt_optional(value: Any, *, suffix: str = "") -> str:
+    if not _metric_present(value):
+        return "—"
+    if isinstance(value, dict):
+        return _fmt_money_metric(value)
+    text = str(value).strip()
+    if suffix and not text.endswith(suffix):
+        return f"{text}{suffix}"
+    return text
+
+
+def _status_for_metric(value: Any) -> str:
+    return _status_pill(_metric_present(value))
+
+
+MISSING_COMP_LABEL = "not in the data room"
+
+
+def comps_metrics_present(cspec: dict[str, Any] | None) -> bool:
+    spec = cspec if isinstance(cspec, dict) else {}
+    subject = spec.get("subject_peer") if isinstance(spec.get("subject_peer"), dict) else {}
+    medians = spec.get("peer_medians") if isinstance(spec.get("peer_medians"), dict) else {}
+    metrics = spec.get("metrics") if isinstance(spec.get("metrics"), dict) else {}
+    values = [
+        subject.get("ev_revenue_x"),
+        subject.get("revenue_growth_pct"),
+        subject.get("gross_margin_pct"),
+        medians.get("ev_revenue_x"),
+        medians.get("ev_ebitda_x"),
+        medians.get("revenue_growth_pct"),
+        medians.get("gross_margin_pct"),
+        metrics.get("subject_ev_revenue_x"),
+        metrics.get("median_ev_revenue_x"),
+        spec.get("ipo_implied_ev_usd_b"),
+    ]
+    rng = spec.get("implied_ev_range_usd_b")
+    if isinstance(rng, dict):
+        values.extend([rng.get("low"), rng.get("high")])
+    return any(_metric_present(value) for value in values)
+
+
+def _comp_value(value: Any, *, suffix: str = "") -> str:
+    if not _metric_present(value):
+        return MISSING_COMP_LABEL
+    return _fmt_optional(value, suffix=suffix)
+
+
+_STATEMENT_DUMP_RE = re.compile(
+    r"(?i)\b(net income|accounts receivable|accounts payable|ebitda|revenue)\b"
+    r".{0,40}-?\d[\d,]*(?:\.\d+)?"
+)
+_STATEMENT_CAPTION_RE = re.compile(
+    r"(?i)(?:rating\s+activities|net income\s*\(loss\)|income statement|balance sheet)"
+)
+
+
+def _is_statement_dump(*parts: Any) -> bool:
+    text = " ".join(str(part or "") for part in parts)
+    if not text.strip():
+        return False
+    if _STATEMENT_DUMP_RE.search(text) or _STATEMENT_CAPTION_RE.search(text):
+        return True
+    digits = len(re.findall(r"-?\d+(?:\.\d+)?", text))
+    words = len(re.findall(r"[A-Za-z]{3,}", text))
+    return digits >= 2 and words <= 3
 
 
 def _workflow_read(styles: dict, agents: list[dict[str, Any]], *, limit: int = 10) -> list:
@@ -590,7 +875,7 @@ def _basis(styles: dict, ctx: BuildContext) -> list:
         Paragraph("Preparation principles", styles["h3"]),
     ]
     out.extend(_bullets(styles, [
-        "Prefer Final Verdict agents (valuation_modeling, ic_synthesis, recommendation, trading_comps, precedent_transactions, execution_risk) over thin RAG narratives.",
+        "Prefer Final Verdict agents (valuation modeling, IC synthesis, recommendation, trading comps, precedent transactions, execution risk) over thin RAG narratives.",
         "Each section closes with a Diligence Workflow Read citing named agents and a provenance footer (“Not re-derived here”).",
         "CONFIRMED attributes are backed by structured Verdict/Deep Dive fields; ASSUMED marks interpolated or missing fields.",
         "Sensitivity is inferred from DCF scenarios and recommendation returns when a dedicated sensitivity_analysis store is absent.",
@@ -627,15 +912,10 @@ def _basis(styles: dict, ctx: BuildContext) -> list:
     return out
 
 
-def _toc(styles: dict, ctx: BuildContext) -> list:
-    """Live-style TOC with estimated content page numbers (expanded memo depth)."""
+def _toc(styles: dict, ctx: BuildContext, page_map: dict[str, str] | None = None) -> list:
+    """TOC page numbers come from the built PDF, not a hardcoded 35-page map."""
     enabled = [s for s in (ctx.storyline or []) if s.included]
-    # Estimates aligned to expanded memo (~35 pp)
-    page_map = {
-        "1.0": "05", "1.1": "06", "1.2": "10", "1.3": "14", "1.4": "17",
-        "2.0": "19", "2.1": "20", "2.2": "24", "2.3": "27",
-        "3.0": "29", "3.1": "30", "3.2": "33", "3.3": "35",
-    }
+    page_map = dict(page_map or {})
     entries: list[tuple[str, str, bool]] = [
         ("Basis of Preparation", "", False),
         ("1.0 Risk & Opportunity", "1.0", False),
@@ -735,11 +1015,22 @@ def _compose_market_risk(styles: dict, ctx: BuildContext, section: StorylineSect
                 _agent_sources(agent),
             ])
     if not rows:
+        snapshot = spec.get("insight_snapshot")
+        if isinstance(snapshot, str) and readable_claim_sentence(snapshot):
+            rows.append([
+                _clean(snapshot, 280),
+                "Named exposure from the market-risk insight",
+                _agent_name(agent, "Market Risk"),
+                _agent_sources(agent),
+            ])
         for f in _findings(agent, 6):
             rows.append([f, "-", _agent_name(agent, "Market Risk"), _agent_sources(agent)])
     if rows:
         out.append(_snapshot_heading(styles))
-        out.append(_insight(styles, rows[0][0]))
+        insight = rows[0][0]
+        if not readable_claim_sentence(insight):
+            insight = spec.get("insight_snapshot") or "Named market-risk exposures from workflow output."
+        out.append(_insight(styles, insight))
         out.append(Spacer(1, 6))
         out.append(_data_table(
             styles,
@@ -782,12 +1073,25 @@ def _compose_market_risk(styles: dict, ctx: BuildContext, section: StorylineSect
     if any(vspec.get(k) is not None for k in ("tam", "sam", "som", "cagr_pct")):
         out.append(Paragraph("1.1.4 Market volume context", styles["h3"]))
         vrows = []
+        from agetic_cdd_api.services_pack_basis import MISSING_CAGR_LABEL
+
         for label, key in (("TAM", "tam"), ("SAM", "sam"), ("SOM", "som"), ("CAGR %", "cagr_pct"), ("Penetration %", "penetration_pct")):
-            if vspec.get(key) is not None:
-                vrows.append([label, _fmt_money_metric(vspec[key]), _status_pill(True)])
+            if key in vspec or key == "cagr_pct":
+                if key == "cagr_pct" and not _metric_present(vspec.get(key)):
+                    vrows.append([label, MISSING_CAGR_LABEL, "ASSUMED"])
+                    continue
+                if key not in vspec:
+                    continue
+                printed = _fmt_money_metric(vspec[key]) if _metric_present(vspec[key]) else "—"
+                vrows.append([label, printed, _status_for_metric(vspec[key])])
         if vrows:
             out.append(_data_table(styles, ["Metric", "Value", "Attribute"], vrows, [2.0 * inch, 2.8 * inch, 1.7 * inch]))
         notes = _as_list(vspec.get("growth_notes"), 4) or _as_list(vspec.get("unit_volume_notes"), 4)
+        if not notes:
+            notes = _findings(vol, 4)
+        from agetic_cdd_api.services_pack_basis import align_market_size_notes
+
+        notes = align_market_size_notes(notes, vspec)
         out.extend(_bullets(styles, notes))
 
     dspec = _spec(diff)
@@ -828,7 +1132,7 @@ def _compose_market_risk(styles: dict, ctx: BuildContext, section: StorylineSect
             out.append(Paragraph(_esc(_clean(str(perim.get("geography")), 400)), styles["body"]))
         if isinstance(segs, list) and segs:
             out.extend(_bullets(styles, [
-                _clean(str(s) if not isinstance(s, dict) else str(s.get("name") or s.get("note") or s), 320)
+                _clean(str(s) if not isinstance(s, dict) else str(s.get("name") or s.get("note") or s.get("label") or ""))
                 for s in segs[:6]
                 if "Foundation ·" not in str(s) and "plan relies" not in str(s).lower()
             ]))
@@ -858,19 +1162,25 @@ def _compose_internal_risk(styles: dict, ctx: BuildContext, section: StorylineSe
     if isinstance(tech, list):
         for c in tech[:10]:
             if isinstance(c, dict):
+                component = str(c.get("component") or "Component")
+                key_risk = c.get("key_risk")
+                if _is_statement_dump(component, key_risk):
+                    continue
                 rows.append([
-                    str(c.get("component") or "Component"),
-                    f"maturity {c.get('maturity_score', '-')}/5" + (f"; {c.get('key_risk')}" if c.get("key_risk") else ""),
+                    component,
+                    f"maturity {c.get('maturity_score', '-')}/5" + (f"; {key_risk}" if key_risk else ""),
                     _agent_name(internal, "Internal Risk"),
                     _agent_sources(internal),
                 ])
     gaps = _spec(ops).get("kpi_gaps")
     if isinstance(gaps, list):
+        from agetic_cdd_api.report_ops_dashboard import humanize_kpi_status
+
         for g in gaps[:8]:
             if isinstance(g, dict):
                 rows.append([
                     str(g.get("kpi") or "KPI"),
-                    str(g.get("status") or "-"),
+                    humanize_kpi_status(g.get("status") or "-"),
                     _agent_name(ops, "Operational Risk"),
                     _agent_sources(ops),
                 ])
@@ -900,11 +1210,17 @@ def _compose_internal_risk(styles: dict, ctx: BuildContext, section: StorylineSe
             [1.6 * inch, 2.4 * inch, 1.1 * inch, 1.4 * inch],
         ))
 
-    tech_risks = _as_list(_spec(internal).get("technical_risks"), 6)
+    tech_risks = [
+        item for item in _as_list(_spec(internal).get("technical_risks"), 6)
+        if not _is_statement_dump(item)
+    ]
     if tech_risks:
         out.append(Paragraph("1.2.1 Technical risk register", styles["h3"]))
         out.extend(_bullets(styles, tech_risks))
-    scale = _as_list(_spec(internal).get("scalability_notes"), 4)
+    scale = [
+        item for item in _as_list(_spec(internal).get("scalability_notes"), 4)
+        if not _is_statement_dump(item)
+    ]
     if scale:
         out.append(Paragraph("1.2.2 Scalability notes", styles["h3"]))
         out.extend(_bullets(styles, scale))
@@ -961,6 +1277,13 @@ def _compose_internal_risk(styles: dict, ctx: BuildContext, section: StorylineSe
         ))
         if kp_names:
             out.extend(_bullets(styles, [f"Key-person exposure — {n}." for n in kp_names[:6]]))
+        try:
+            from agetic_cdd_api.services_pack_basis import ownership_from_deal
+
+            own = ownership_from_deal(ctx.deal_slug, ctx.agent_outputs)
+            out.append(Paragraph(_esc(own.statement()), styles["body"]))
+        except Exception:
+            pass
         execs = er.get("executives")
         if isinstance(execs, list) and execs:
             erows = []
@@ -1106,12 +1429,18 @@ def _compose_valuation_model(styles: dict, ctx: BuildContext, section: Storyline
         Paragraph("DCF, trading comps and precedent triangulation.", styles["muted"]),
     ]
     insight_bits = []
-    if dcf.get("implied_share_price_inr") is not None:
+    if _valuation_figure_present(dcf.get("implied_share_price_inr")):
         insight_bits.append(f"DCF base implied share price: INR {dcf['implied_share_price_inr']}.")
-    if dcf.get("wacc_pct") is not None:
+    if _valuation_figure_present(dcf.get("wacc_pct")):
         insight_bits.append(f"WACC {dcf['wacc_pct']}%.")
-    if dcf.get("enterprise_value_usd_b") is not None:
+    if _valuation_figure_present(dcf.get("enterprise_value_usd_b")):
         insight_bits.append(f"DCF EV ${dcf['enterprise_value_usd_b']}B.")
+    if not insight_bits:
+        reason = str(dcf.get("reason") or spec.get("insight_snapshot") or "").strip()
+        insight_bits.append(
+            reason
+            or "DCF valuation is withheld until the cash-flow bridge and forecast inputs are loaded."
+        )
     out.append(_snapshot_heading(styles))
     out.append(_insight(styles, " ".join(insight_bits) if insight_bits else "Valuation model from Verdict Store."))
     out.append(Spacer(1, 6))
@@ -1125,8 +1454,9 @@ def _compose_valuation_model(styles: dict, ctx: BuildContext, section: Storyline
         ("Enterprise value (INR Cr)", "enterprise_value_inr_cr"),
         ("Equity value (INR Cr)", "equity_value_inr_cr"),
     ):
-        if dcf.get(key) is not None:
-            dcf_rows.append([label, str(dcf[key]), _status_pill(True)])
+        if key in dcf:
+            printed = dcf.get(key) if _valuation_figure_present(dcf.get(key)) else None
+            dcf_rows.append([label, _fmt_optional(printed), _status_for_metric(printed)])
     if dcf_rows:
         out.append(Paragraph("2.1.1 DCF summary", styles["h3"]))
         out.append(_data_table(styles, ["Metric", "Value", "Attribute"], dcf_rows, [2.6 * inch, 2.2 * inch, 1.7 * inch]))
@@ -1137,10 +1467,12 @@ def _compose_valuation_model(styles: dict, ctx: BuildContext, section: Storyline
         srows = []
         for sc in scenarios[:8]:
             if isinstance(sc, dict):
+                ev = sc.get("enterprise_value_usd_b", sc.get("enterprise_value_inr_cr"))
+                share = sc.get("equity_value_per_share_inr", sc.get("implied_share_price_inr"))
                 srows.append([
                     str(sc.get("label") or sc.get("scenario") or "-"),
-                    str(sc.get("enterprise_value_usd_b", sc.get("enterprise_value_inr_cr", "-"))),
-                    str(sc.get("equity_value_per_share_inr", sc.get("implied_share_price_inr", "-"))),
+                    _valuation_cell(ev),
+                    _valuation_cell(share),
                 ])
         if srows:
             out.append(_data_table(
@@ -1157,11 +1489,12 @@ def _compose_valuation_model(styles: dict, ctx: BuildContext, section: Storyline
         for row in ff[:10]:
             if not isinstance(row, dict):
                 continue
+            ev = _football_ev(row)
             rows.append([
                 str(row.get("method") or row.get("scenario") or "-"),
-                str(row.get("equity_value_per_share_inr", "-")),
-                str(row.get("enterprise_value_usd_b", "-")),
-                str(row.get("premium_discount_vs_ipo_pct", "-")),
+                _valuation_cell(row.get("equity_value_per_share_inr")),
+                str(ev) if ev is not None else "—",
+                _valuation_cell(row.get("premium_discount_vs_ipo_pct")),
             ])
         if rows:
             out.append(_data_table(
@@ -1177,25 +1510,57 @@ def _compose_valuation_model(styles: dict, ctx: BuildContext, section: Storyline
     medians = cspec.get("peer_medians") if isinstance(cspec.get("peer_medians"), dict) else {}
     crow: list[list[str]] = []
     m = cspec.get("metrics") if isinstance(cspec.get("metrics"), dict) else {}
-    if subject:
-        crow.append(["Subject", str(subject.get("name") or "-"), f"EV/Rev {subject.get('ev_revenue_x', '-')}x"])
-        crow.append(["Subject growth / GM", f"{subject.get('revenue_growth_pct', '-')}%", f"GM {subject.get('gross_margin_pct', '-')}%"])
-    if medians:
-        crow.append(["Peer median EV/Rev", f"{medians.get('ev_revenue_x', '-')}x", f"EV/EBITDA {medians.get('ev_ebitda_x', '-')}x"])
-        crow.append(["Peer median growth / GM", f"{medians.get('revenue_growth_pct', '-')}%", f"GM {medians.get('gross_margin_pct', '-')}%"])
-    if m.get("subject_ev_revenue_x") is not None:
-        crow.append(["Subject EV/Revenue", f"{m['subject_ev_revenue_x']}x", _status_pill(True)])
-    if m.get("median_ev_revenue_x") is not None:
-        crow.append(["Peer median EV/Revenue", f"{m['median_ev_revenue_x']}x", _status_pill(True)])
-    if cspec.get("ipo_implied_ev_usd_b") is not None:
-        crow.append(["IPO-implied EV (USD B)", str(cspec["ipo_implied_ev_usd_b"]), _status_pill(True)])
-    rng = cspec.get("implied_ev_range_usd_b")
-    if isinstance(rng, dict) and (rng.get("low") is not None or rng.get("high") is not None):
-        crow.append(["Comp-implied EV range", f"${rng.get('low', '-')}B – ${rng.get('high', '-')}B", _status_pill(True)])
-    if crow:
-        out.append(_data_table(styles, ["Metric", "Value", "Notes"], crow, [2.2 * inch, 2.3 * inch, 2.0 * inch]))
+    if comps_metrics_present(cspec):
+        if subject:
+            crow.append([
+                "Subject",
+                str(subject.get("name") or MISSING_COMP_LABEL),
+                f"EV/Rev {_comp_value(subject.get('ev_revenue_x'), suffix='x')}",
+            ])
+            crow.append([
+                "Subject growth / GM",
+                _comp_value(subject.get("revenue_growth_pct"), suffix="%"),
+                f"GM {_comp_value(subject.get('gross_margin_pct'), suffix='%')}",
+            ])
+        if medians:
+            crow.append([
+                "Peer median EV/Rev",
+                _comp_value(medians.get("ev_revenue_x"), suffix="x"),
+                f"EV/EBITDA {_comp_value(medians.get('ev_ebitda_x'), suffix='x')}",
+            ])
+            crow.append([
+                "Peer median growth / GM",
+                _comp_value(medians.get("revenue_growth_pct"), suffix="%"),
+                f"GM {_comp_value(medians.get('gross_margin_pct'), suffix='%')}",
+            ])
+        if "subject_ev_revenue_x" in m:
+            crow.append([
+                "Subject EV/Revenue",
+                _comp_value(m.get("subject_ev_revenue_x"), suffix="x"),
+                _status_for_metric(m.get("subject_ev_revenue_x")),
+            ])
+        if "median_ev_revenue_x" in m:
+            crow.append([
+                "Peer median EV/Revenue",
+                _comp_value(m.get("median_ev_revenue_x"), suffix="x"),
+                _status_for_metric(m.get("median_ev_revenue_x")),
+            ])
+        if "ipo_implied_ev_usd_b" in cspec:
+            crow.append([
+                "IPO-implied EV (USD B)",
+                _comp_value(cspec.get("ipo_implied_ev_usd_b")),
+                _status_for_metric(cspec.get("ipo_implied_ev_usd_b")),
+            ])
+        rng = cspec.get("implied_ev_range_usd_b")
+        if isinstance(rng, dict) and (rng.get("low") is not None or rng.get("high") is not None):
+            crow.append(["Comp-implied EV range", f"${rng.get('low', '-')}B – ${rng.get('high', '-')}B", _status_pill(True)])
+        if crow:
+            out.append(_data_table(styles, ["Metric", "Value", "Notes"], crow, [2.2 * inch, 2.3 * inch, 2.0 * inch]))
     else:
-        out.append(Paragraph("Trading comps metrics not populated — information gap.", styles["body"]))
+        out.append(Paragraph(
+            "Trading comps are not in the data room — information gap. Peer multiples are not assumed.",
+            styles["body"],
+        ))
     out.extend(_bullets(styles, _as_list(cspec.get("valuation_flags"), 4) + _findings(comps, 3)))
 
     pspec = _spec(prec)
@@ -1247,11 +1612,13 @@ def _compose_sensitivity(styles: dict, ctx: BuildContext, section: StorylineSect
     rows: list[list[str]] = []
     for sc in scenarios[:8]:
         if isinstance(sc, dict):
+            ev = sc.get("enterprise_value_usd_b", sc.get("enterprise_value_inr_cr"))
+            share = sc.get("equity_value_per_share_inr")
             rows.append([
                 str(sc.get("label") or sc.get("scenario") or "-"),
-                str(sc.get("enterprise_value_usd_b", sc.get("enterprise_value_inr_cr", "-"))),
-                str(sc.get("equity_value_per_share_inr", "-")),
-                _status_pill(True),
+                _valuation_cell(ev),
+                _valuation_cell(share),
+                _status_pill(_valuation_figure_present(ev) or _valuation_figure_present(share)),
             ])
     if not rows:
         for sc in _spec(rec).get("returns_by_scenario") or []:
@@ -1259,7 +1626,7 @@ def _compose_sensitivity(styles: dict, ctx: BuildContext, section: StorylineSect
                 rows.append([
                     str(sc.get("scenario") or "-"),
                     f"IRR {sc.get('irr_pct', '-')}% · MOIC {sc.get('moic_x', '-')}x",
-                    str(sc.get("equity_value_per_share_inr", "-")),
+                    _valuation_cell(sc.get("equity_value_per_share_inr")),
                     _status_pill(True),
                 ])
     if rows:
@@ -1297,11 +1664,7 @@ def _compose_sensitivity(styles: dict, ctx: BuildContext, section: StorylineSect
     out.extend(_bullets(styles, _findings(supply, 6) or ["No supply-chain sensitivity signals populated."]))
 
     out.append(Paragraph("2.2.4 IC interpretation", styles["h3"]))
-    out.append(Paragraph(
-        "Downside cases should be underwritten against subsidy / competitive / retention risks in Part 1. "
-        "Upside cases assume software moat durability and milestone delivery under the Conditional Go structure.",
-        styles["body"],
-    ))
+    out.append(Paragraph(_esc(sensitivity_interpretation(ctx)), styles["body"]))
     out.extend(_section_close(styles, section_agents))
     return out
 
@@ -1321,13 +1684,15 @@ def _compose_final_range(styles: dict, ctx: BuildContext, section: StorylineSect
     shares = [
         r.get("equity_value_per_share_inr")
         for r in ff
-        if isinstance(r, dict) and r.get("equity_value_per_share_inr") is not None
+        if isinstance(r, dict) and _valuation_figure_present(r.get("equity_value_per_share_inr"))
     ]
-    evs = [
-        r.get("enterprise_value_usd_b")
-        for r in ff
-        if isinstance(r, dict) and r.get("enterprise_value_usd_b") is not None
-    ]
+    evs = []
+    for row in ff:
+        if not isinstance(row, dict):
+            continue
+        ev = _football_ev(row)
+        if isinstance(ev, (int, float)) and _valuation_figure_present(ev):
+            evs.append(ev)
     low_ev = spec.get("ev_low_usd_b") or spec.get("ev_low")
     high_ev = spec.get("ev_high_usd_b") or spec.get("ev_high")
     base_ev = spec.get("ev_base_usd_b") or spec.get("ev_base")
@@ -1336,13 +1701,19 @@ def _compose_final_range(styles: dict, ctx: BuildContext, section: StorylineSect
         insight.append(f"Equity/share band INR {min(shares)} – {max(shares)}.")
     if evs:
         insight.append(f"EV band ${min(evs)}B – ${max(evs)}B.")
-    elif low_ev is not None and high_ev is not None:
+    elif _valuation_figure_present(low_ev) and _valuation_figure_present(high_ev):
         band = f"Recommended valuation range: ${low_ev}B – ${high_ev}B Enterprise Value"
-        if base_ev is not None:
+        if _valuation_figure_present(base_ev):
             band += f" (Base case: ${base_ev}B)."
         insight.append(band)
-    if dcf.get("implied_share_price_inr") is not None:
+    if _valuation_figure_present(dcf.get("implied_share_price_inr")):
         insight.append(f"DCF base INR {dcf['implied_share_price_inr']}/share.")
+    if not insight:
+        reason = str(dcf.get("reason") or "").strip()
+        insight.append(
+            reason
+            or "Valuation range is withheld — trading comps, precedents, and DCF outputs are not supported on the loaded record."
+        )
     go = (
         _spec(ics).get("go_no_go")
         or _spec(rec).get("aligned_go_no_go")
@@ -1363,11 +1734,15 @@ def _compose_final_range(styles: dict, ctx: BuildContext, section: StorylineSect
         rows = []
         for r in ff[:10]:
             if isinstance(r, dict):
+                share = r.get("equity_value_per_share_inr")
+                ev = _football_ev(r)
                 rows.append([
                     str(r.get("method") or "-"),
-                    str(r.get("equity_value_per_share_inr", "-")),
-                    str(r.get("enterprise_value_usd_b", "-")),
-                    str(r.get("premium_discount_vs_ipo_pct", "-")),
+                    str(share) if _valuation_figure_present(share) else "—",
+                    str(ev) if ev is not None else "—",
+                    str(r.get("premium_discount_vs_ipo_pct"))
+                    if _valuation_figure_present(r.get("premium_discount_vs_ipo_pct"))
+                    else "—",
                 ])
         out.append(Paragraph("2.3.1 Football-field triangulation", styles["h3"]))
         out.append(_data_table(
@@ -1376,17 +1751,17 @@ def _compose_final_range(styles: dict, ctx: BuildContext, section: StorylineSect
             rows,
             [1.8 * inch, 1.7 * inch, 1.5 * inch, 1.5 * inch],
         ))
-    elif any(v is not None for v in (low_ev, base_ev, high_ev)):
+    elif any(_valuation_figure_present(v) for v in (low_ev, base_ev, high_ev)):
         out.append(_data_table(
             styles,
             ["Case / Method", "Implied EV ($B)", "Implied Equity / Share", "Notes"],
             [
-                ["Bear / Downside", str(low_ev if low_ev is not None else "-"),
-                 str(spec.get("share_price_low", "-")), "Conservative growth & higher WACC"],
-                ["Base Case", str(base_ev if base_ev is not None else "-"),
-                 str(spec.get("share_price_base", "-")), "Management plan with modest haircuts"],
-                ["Bull / Upside", str(high_ev if high_ev is not None else "-"),
-                 str(spec.get("share_price_high", "-")), "Full synergy realization"],
+                ["Bear / Downside", str(low_ev if _valuation_figure_present(low_ev) else "—"),
+                 str(spec.get("share_price_low") if _valuation_figure_present(spec.get("share_price_low")) else "—"), "Conservative growth & higher WACC"],
+                ["Base Case", str(base_ev if _valuation_figure_present(base_ev) else "—"),
+                 str(spec.get("share_price_base") if _valuation_figure_present(spec.get("share_price_base")) else "—"), "Management plan with modest haircuts"],
+                ["Bull / Upside", str(high_ev if _valuation_figure_present(high_ev) else "—"),
+                 str(spec.get("share_price_high") if _valuation_figure_present(spec.get("share_price_high")) else "—"), "Full synergy realization"],
             ],
             [1.8 * inch, 1.4 * inch, 1.8 * inch, 1.5 * inch],
         ))
@@ -1401,7 +1776,7 @@ def _compose_final_range(styles: dict, ctx: BuildContext, section: StorylineSect
                     str(sc.get("scenario") or "-"),
                     f"{sc.get('irr_pct', '-')}%",
                     f"{sc.get('moic_x', '-')}x",
-                    str(sc.get("equity_value_per_share_inr", "-")),
+                    _valuation_cell(sc.get("equity_value_per_share_inr")),
                 ])
         out.append(_data_table(
             styles,
@@ -1421,6 +1796,35 @@ def _compose_final_range(styles: dict, ctx: BuildContext, section: StorylineSect
 
     out.extend(_section_close(styles, section_agents))
     return out
+
+
+def _compose_ic_thesis(ctx: BuildContext, spec: dict[str, Any], thesis: str) -> str:
+    """Print a recovered opening, labelled earnings gap, and stored financial headline."""
+    bits: list[str] = []
+    cleaned = _clean(thesis, 1200)
+    if cleaned:
+        bits.append(cleaned)
+    blob = " ".join(bits).lower()
+    for line in spec.get("opening_lines") or []:
+        text = _clean(str(line or ""), 400)
+        if not text:
+            continue
+        low = text.lower()
+        if low in blob or (len(text) > 40 and text[:40].lower() in blob):
+            continue
+        bits.append(text)
+        blob = " ".join(bits).lower()
+    picture = spec.get("financial_picture") if isinstance(spec.get("financial_picture"), dict) else {}
+    headline = _clean(str(picture.get("headline") or picture.get("source_finding") or ""), 280)
+    if headline and headline.lower() not in blob:
+        bits.append(headline)
+        blob = " ".join(bits).lower()
+    cash = _resolve(ctx, "cash_flow")
+    for finding in _findings(cash, 3):
+        if "cash" in finding.lower() and finding.lower() not in blob:
+            bits.append(finding)
+            break
+    return " ".join(bits).strip()
 
 
 def _compose_exec_summary(styles: dict, ctx: BuildContext, section: StorylineSection) -> list:
@@ -1453,10 +1857,10 @@ def _compose_exec_summary(styles: dict, ctx: BuildContext, section: StorylineSec
     snap = [
         ["Target", company, _status_pill(True)],
         ["Sector", _sector_display(ctx), _status_pill(_sector(ctx) != "generic")],
-        ["Go / No-Go", str(go or "—"), _status_pill(bool(go))],
+        ["Go / No-Go", _clean(str(go or "—")), _status_pill(bool(go))],
         ["Score", f"{score}/5" if score is not None else "—", _status_pill(score is not None)],
         ["Confidence", str(conf or "—"), _status_pill(bool(conf))],
-        ["Label", str(label or "—"), _status_pill(bool(label))],
+        ["Label", _clean(str(label or "—")), _status_pill(bool(label))],
     ]
     out.append(_data_table(styles, ["Dimension", "Detail", "Attribute"], snap, [1.8 * inch, 3.0 * inch, 1.7 * inch]))
 
@@ -1483,8 +1887,8 @@ def _compose_exec_summary(styles: dict, ctx: BuildContext, section: StorylineSec
     if isinstance(thesis, str) and thesis.strip():
         from agetic_cdd_api.services_metric_hygiene import is_polluted_insight
 
-        thesis_clean = _clean(thesis, 1200)
-        if thesis_clean and not is_polluted_insight(thesis) and not is_polluted_insight(thesis_clean):
+        thesis_clean = _compose_ic_thesis(ctx, spec, thesis)
+        if thesis_clean and not is_polluted_insight(thesis_clean):
             out.append(Paragraph("3.1.2 Value-creation thesis", styles["h3"]))
             out.append(Paragraph(_esc(thesis_clean), styles["body"]))
 
@@ -1531,6 +1935,14 @@ def _compose_exec_summary(styles: dict, ctx: BuildContext, section: StorylineSec
 
     out.append(Paragraph("3.1.7 Deal context", styles["h3"]))
     out.extend(_bullets(styles, (_findings(deal, 4) + _findings(bg, 4))[:8] or ["No deal-context findings attached."]))
+    try:
+        from agetic_cdd_api.services_pack_basis import ownership_from_deal
+
+        own = ownership_from_deal(ctx.deal_slug, ctx.agent_outputs)
+        out.append(Paragraph("3.1.8 Ownership / control", styles["h3"]))
+        out.append(Paragraph(_esc(own.statement()), styles["body"]))
+    except Exception:
+        pass
 
     out.extend(_section_close(styles, section_agents))
     return out
@@ -1564,10 +1976,20 @@ def _compose_recommendation(styles: dict, ctx: BuildContext, section: StorylineS
         styles,
         ["Question", "Workflow answer", "Attribute"],
         [
-            ["Go / No-Go", str(go or "—"), _status_pill(bool(go))],
+            ["Go / No-Go", _clean(str(go or "—")), _status_pill(bool(go))],
             ["Confidence", str(conf or "—"), _status_pill(bool(conf))],
             ["Structure", _clean(str(spec.get("deal_structure") or "—"), 180), _status_pill(bool(spec.get("deal_structure")))],
-            ["Base IRR / MOIC", f"{(spec.get('metrics') or {}).get('base_irr_pct', '—')}% / {(spec.get('metrics') or {}).get('base_moic_x', '—')}x", _status_pill(True)],
+            [
+                "Base IRR / MOIC",
+                (
+                    f"{_fmt_optional((spec.get('metrics') or {}).get('base_irr_pct'), suffix='%')} / "
+                    f"{_fmt_optional((spec.get('metrics') or {}).get('base_moic_x'), suffix='x')}"
+                ),
+                _status_for_metric((spec.get("metrics") or {}).get("base_irr_pct"))
+                if _metric_present((spec.get("metrics") or {}).get("base_irr_pct"))
+                or _metric_present((spec.get("metrics") or {}).get("base_moic_x"))
+                else "ASSUMED",
+            ],
         ],
         [1.8 * inch, 3.2 * inch, 1.5 * inch],
     ))
@@ -1589,10 +2011,10 @@ def _compose_recommendation(styles: dict, ctx: BuildContext, section: StorylineS
         for m in monitors[:10]:
             if isinstance(m, dict):
                 rows.append([
-                    str(m.get("metric") or "-"),
-                    str(m.get("current") or "-"),
-                    str(m.get("concern_trigger") or "-"),
-                    str(m.get("confidence_trigger") or "-"),
+                    _clean(str(m.get("metric") or "-")),
+                    _clean(str(m.get("current") or "-")),
+                    _clean(str(m.get("concern_trigger") or "-")),
+                    _clean(str(m.get("confidence_trigger") or "-")),
                 ])
         if rows:
             out.append(_data_table(
@@ -1640,7 +2062,7 @@ def _compose_appendices(styles: dict, ctx: BuildContext, section: StorylineSecti
             styles["muted"],
         ),
         _snapshot_heading(styles),
-        _insight(styles, snapshot[:400] or "Appendix sourcing from this deal's workflow outputs."),
+        _insight(styles, snapshot or "Appendix sourcing from this deal's workflow outputs."),
         Spacer(1, 6),
     ]
 
@@ -1652,11 +2074,14 @@ def _compose_appendices(styles: dict, ctx: BuildContext, section: StorylineSecti
         for c in claims[:20]:
             if not isinstance(c, dict):
                 continue
+            text = _clean(str(c.get("text") or c.get("claim") or ""), ctx=ctx)
+            if not readable_claim_sentence(text):
+                continue
             claim_rows.append([
-                str(c.get("claim_id") or "")[:24],
-                str(c.get("text") or "")[:80],
-                str(c.get("source_category") or "")[:18],
-                str(c.get("locator") or "")[:40],
+                str(c.get("claim_id") or ""),
+                text,
+                str(c.get("source_category") or ""),
+                str(c.get("locator") or ""),
             ])
         if claim_rows:
             out.append(_data_table(
@@ -1685,9 +2110,9 @@ def _compose_appendices(styles: dict, ctx: BuildContext, section: StorylineSecti
             continue
         name = agent.get("agentName") or key.replace("_", " ").title()
         sources = agent.get("sources") or []
-        src = ", ".join(sources[:3]) if sources else "-"
+        src = ", ".join(s for s in sources if isinstance(s, str)) if sources else "-"
         code = _spec(agent).get("dd_code") or _spec(agent).get("fv_code") or _spec(agent).get("role_code") or "-"
-        rows.append([str(name), str(code), key, src])
+        rows.append([str(name), str(code), key.replace("_", " "), src])
     if rows:
         out.append(Paragraph("3.3.1 Agent source index", styles["h3"]))
         out.append(_data_table(
@@ -1697,7 +2122,7 @@ def _compose_appendices(styles: dict, ctx: BuildContext, section: StorylineSecti
             [1.8 * inch, 0.9 * inch, 1.5 * inch, 2.3 * inch],
         ))
         if len(rows) > 50:
-            out.append(Paragraph(f"…and {len(rows) - 50} additional agents omitted.", styles["muted"]))
+            out.append(Paragraph(f"{len(rows) - 50} additional agents omitted.", styles["muted"]))
 
     # P0/G1: surface released databook financial history (proven / doubtful / missing).
     try:
@@ -1710,12 +2135,31 @@ def _compose_appendices(styles: dict, ctx: BuildContext, section: StorylineSecti
             else []
         )
         fin_rows, _, footnote = released_pl_display_rows(ctx.deal_slug, hist_pl, limit=12)
+        try:
+            from agetic_cdd_api.services_pack_basis import label_pl_revenue_rows
+
+            fin_rows = label_pl_revenue_rows(fin_rows, ctx.deal_slug)
+        except Exception:
+            pass
         if fin_rows:
             out.append(Paragraph("3.3.1b Databook financial history (released)", styles["h3"]))
+            try:
+                from agetic_cdd_api.services_pack_basis import closed_year_revenue_headline
+
+                headline = closed_year_revenue_headline(ctx.deal_slug)
+                if headline:
+                    out.append(Paragraph(_esc(headline), styles["body"]))
+            except Exception:
+                pass
+            from agetic_cdd_api.report_market_deck import compact_fy_series
+
             out.append(_data_table(
                 styles,
                 ["Line", "FY values", "Unit", "Status"],
-                fin_rows,
+                [
+                    [row[0], compact_fy_series(row[1], max_chars=96), row[2], row[3]]
+                    for row in fin_rows
+                ],
                 [1.8 * inch, 2.6 * inch, 0.9 * inch, 1.0 * inch],
             ))
             if footnote:
@@ -1735,7 +2179,7 @@ def _compose_appendices(styles: dict, ctx: BuildContext, section: StorylineSecti
     for s in (ctx.storyline or []):
         if not s.included:
             continue
-        cov_rows.append([s.title, ", ".join(s.agents[:4]) + ("…" if len(s.agents) > 4 else ""), str(len(s.agents))])
+        cov_rows.append([s.title, ", ".join(a.replace("_", " ") for a in s.agents), str(len(s.agents))])
     if cov_rows:
         out.append(_data_table(
             styles,
@@ -1760,7 +2204,7 @@ def _compose_appendices(styles: dict, ctx: BuildContext, section: StorylineSecti
     out.append(Spacer(1, 10))
     out.append(Paragraph("3.3.5 IC glossary (selected)", styles["h3"]))
     out.extend(_bullets(styles, [
-        "TAM / SAM / SOM — total / serviceable / obtainable market framing from market_volume_and_growth.",
+        "TAM / SAM / SOM — total / serviceable / obtainable market framing from market volume and growth.",
         "Football field — cross-method equity / EV band (DCF, trading comps, precedents).",
         "WACC — discount rate used in DCF scenarios from valuation_modeling.",
         "IRR / MOIC — returns under recommendation scenario set.",
@@ -1835,6 +2279,90 @@ def _section_key(section: StorylineSection) -> str:
     return parts[0] if parts else ""
 
 
+class _TocDoc(SimpleDocTemplate):
+    """Record the PDF page of each numbered section heading."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.section_pages: dict[str, int] = {}
+
+    def afterFlowable(self, flowable: Any) -> None:  # noqa: N802
+        if not isinstance(flowable, Paragraph):
+            return
+        style_name = str(getattr(getattr(flowable, "style", None), "name", "") or "")
+        if style_name != "h2":
+            return
+        try:
+            text = flowable.getPlainText()
+        except Exception:  # noqa: BLE001
+            text = ""
+        match = re.match(r"^(\d+\.\d+)\b", (text or "").strip())
+        if match and match.group(1) not in self.section_pages:
+            self.section_pages[match.group(1)] = int(self.page)
+
+
+def _placeholder_toc_pages(ctx: BuildContext) -> dict[str, str]:
+    keys = ["1.0", "2.0", "3.0"]
+    for section in ctx.storyline or []:
+        if section.included:
+            keys.append(_section_key(section))
+    return {k: "00" for k in keys if k}
+
+
+def _page_map_from_bookmarks(section_pages: dict[str, int], ctx: BuildContext) -> dict[str, str]:
+    page_map = {key: f"{page:02d}" for key, page in section_pages.items()}
+    for part, prefix in (("1.0", "1."), ("2.0", "2."), ("3.0", "3.")):
+        if part in page_map:
+            continue
+        child_pages = [
+            section_pages[k] for k in section_pages if k.startswith(prefix) and k != part
+        ]
+        if child_pages:
+            page_map[part] = f"{min(child_pages):02d}"
+        else:
+            for section in ctx.storyline or []:
+                if section.included and section.title.startswith(prefix):
+                    key = _section_key(section)
+                    if key in page_map:
+                        page_map[part] = page_map[key]
+                        break
+    return page_map
+
+
+def _build_ic_story(styles: dict, ctx: BuildContext, page_map: dict[str, str]) -> list:
+    story: list = []
+    story.extend(_cover(styles, ctx))
+    story.extend(_basis(styles, ctx))
+    story.extend(_toc(styles, ctx, page_map))
+    enabled = [s for s in (ctx.storyline or []) if s.included]
+    parts = [
+        ("1.", _PART_DIVIDERS[0]),
+        ("2.", _PART_DIVIDERS[1]),
+        ("3.", _PART_DIVIDERS[2]),
+    ]
+    for prefix, div in parts:
+        part_sections = [s for s in enabled if s.title.startswith(prefix)]
+        if not part_sections:
+            continue
+        story.extend(_divider(styles, *div))
+        for section in part_sections:
+            key = _section_key(section)
+            composer = _COMPOSERS.get(key)
+            if composer:
+                story.extend(composer(styles, ctx, section))
+            else:
+                story.append(Paragraph(_esc(section.title), styles["h2"]))
+                agents = [_resolve(ctx, ak) for ak in section.agents]
+                for ak, agent in zip(section.agents, agents):
+                    findings = _findings(agent, 4)
+                    if findings:
+                        story.append(Paragraph(_esc(_agent_name(agent, ak)), styles["h3"]))
+                        story.extend(_bullets(styles, findings))
+                story.extend(_section_close(styles, agents))
+    story.extend(_closing_attestation(styles, ctx))
+    return story
+
+
 # ---------------------------------------------------------------------------
 # Builder
 # ---------------------------------------------------------------------------
@@ -1863,63 +2391,35 @@ class ICMemoBuilder(ReportBuilder):
             )
 
     def export_artifact(self, ctx: BuildContext) -> str:
+        bind_report_print_ctx(ctx)
         styles = _styles()
         company = _company(ctx)
-        story: list = []
-        story.extend(_cover(styles, ctx))
-        story.extend(_basis(styles, ctx))
-        story.extend(_toc(styles, ctx))
-
-        enabled = [s for s in (ctx.storyline or []) if s.included]
-        # Group by part prefix
-        parts = [
-            ("1.", _PART_DIVIDERS[0]),
-            ("2.", _PART_DIVIDERS[1]),
-            ("3.", _PART_DIVIDERS[2]),
-        ]
-        for prefix, div in parts:
-            part_sections = [s for s in enabled if s.title.startswith(prefix)]
-            if not part_sections:
-                continue
-            story.extend(_divider(styles, *div))
-            for section in part_sections:
-                key = _section_key(section)
-                composer = _COMPOSERS.get(key)
-                if composer:
-                    story.extend(composer(styles, ctx, section))
-                else:
-                    story.append(Paragraph(_esc(section.title), styles["h2"]))
-                    agents = [_resolve(ctx, ak) for ak in section.agents]
-                    for ak, agent in zip(section.agents, agents):
-                        findings = _findings(agent, 4)
-                        if findings:
-                            story.append(Paragraph(_esc(_agent_name(agent, ak)), styles["h3"]))
-                            story.extend(_bullets(styles, findings))
-                    story.extend(_section_close(styles, agents))
-
-        story.extend(_closing_attestation(styles, ctx))
-
         out_dir = report_artifact_dir(ctx.deal_slug, "ic_memo")
         safe = re.sub(r"[^\w\s-]", "", company).strip().replace(" ", "_") or ctx.deal_slug
         filename = f"{safe}_IC_Memo.pdf"
         path = out_dir / filename
 
-        # Always rewrite — never leave a stale PDF if composition is unchanged.
-        if path.exists():
-            path.unlink(missing_ok=True)
-
-        doc = SimpleDocTemplate(
-            str(path),
-            pagesize=A4,
-            leftMargin=0.75 * inch,
-            rightMargin=0.75 * inch,
-            topMargin=0.7 * inch,
-            bottomMargin=0.65 * inch,
-            title=f"IC Memo — {company}",
-            author="DiligenceIQ",
-            subject=f"Generated {date.today().isoformat()} · sector {_sector_display(ctx)}",
-        )
-        doc.build(story, onFirstPage=_header_footer(company), onLaterPages=_header_footer(company))
+        page_map = _placeholder_toc_pages(ctx)
+        for _ in range(4):
+            if path.exists():
+                path.unlink(missing_ok=True)
+            story = _build_ic_story(styles, ctx, page_map)
+            doc = _TocDoc(
+                str(path),
+                pagesize=A4,
+                leftMargin=0.75 * inch,
+                rightMargin=0.75 * inch,
+                topMargin=0.7 * inch,
+                bottomMargin=0.65 * inch,
+                title=f"IC Memo — {company}",
+                author="DiligenceIQ",
+                subject=f"Generated {date.today().isoformat()} · sector {_sector_display(ctx)}",
+            )
+            doc.build(story, onFirstPage=_header_footer(company), onLaterPages=_header_footer(company))
+            observed = _page_map_from_bookmarks(doc.section_pages, ctx)
+            if observed == page_map:
+                break
+            page_map = observed
 
         from agetic_cdd_api.services_deals import deals_root
 

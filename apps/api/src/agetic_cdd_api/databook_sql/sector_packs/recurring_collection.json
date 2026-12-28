@@ -1,0 +1,46 @@
+{
+ "pack_id": "recurring_collection",
+ "recipes": [
+  {
+   "id": "CMP-RC-PRICE-VS-MODEL",
+   "kinds": ["comparison", "contradiction"],
+   "inputs": ["revenue", "locations", "model_price"],
+   "params": ["periods_per_year"],
+   "outputs": [
+    {"name": "realised_price", "expr": "revenue / locations / periods_per_year", "unit": "RATE"},
+    {"name": "gap", "expr": "revenue / locations / periods_per_year - model_price", "unit": "LAST"},
+    {"name": "gap_pct", "expr": "(revenue / locations / periods_per_year - model_price) / abs(model_price)", "unit": "PERCENT"}
+   ],
+   "note": "Billed revenue per served location, per pricing period, against the model price per location."
+  }
+ ],
+ "comparisons": [
+  {"schedule_id": "CDD-09", "id": "CDD-09.rc_price_vs_model", "recipe": "CMP-RC-PRICE-VS-MODEL", "kind": "comparison", "select": "CONCEPTS_LATEST", "concepts": ["fin.pl.revenue", "sec.rc.households_served", {"concept": "kpi.price_per_unit", "dimension": "price_type", "member": "PLAN", "bases": ["MGMT_CASE", "FORECAST", "BUDGET", "ACTUAL"]}], "params": {"periods_per_year": 12}},
+  {"schedule_id": "CDD-02", "id": "CDD-02.rc_locations_change", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.rc.households_served"},
+  {"schedule_id": "CDD-02", "id": "CDD-02.rc_revenue_per_location", "recipe": "CMP-PRICE-VOLUME", "kind": "cause", "select": "RATIO_FY_LAST_TWO", "concepts": ["fin.pl.revenue", "sec.rc.households_served"]},
+  {"schedule_id": "FDD-07", "id": "FDD-07.rc_revenue_per_ton", "recipe": "CMP-PRICE-VOLUME", "kind": "cause", "select": "RATIO_FY_LAST_TWO", "concepts": ["fin.pl.revenue", "sec.rc.tons_collected"]},
+  {"schedule_id": "FDD-02", "id": "FDD-02.rc_cost_per_ton", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.rc.cost_per_ton"},
+  {"schedule_id": "FDD-08", "id": "FDD-08.rc_cost_per_ton", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.rc.cost_per_ton"},
+  {"schedule_id": "FDD-08", "id": "FDD-08.rc_cost_of_sales_per_ton", "recipe": "CMP-PRICE-VOLUME", "kind": "cause", "select": "RATIO_FY_LAST_TWO", "concepts": ["fin.pl.cost_of_sales", "sec.rc.tons_collected"]},
+  {"schedule_id": "CDD-13", "id": "CDD-13.rc_capacity_use", "recipe": "CMP-RATIO", "kind": "implication", "select": "CONCEPTS_LATEST", "concepts": ["sec.rc.tons_collected", "sec.rc.processing_capacity"]},
+  {"schedule_id": "CDD-13", "id": "CDD-13.rc_tons_per_vehicle", "recipe": "CMP-PRICE-VOLUME", "kind": "cause", "select": "RATIO_FY_LAST_TWO", "concepts": ["sec.rc.tons_collected", "sec.rc.vehicles"]},
+  {"schedule_id": "CDD-13", "id": "CDD-13.rc_fleet_age", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.rc.fleet_age_years"},
+  {"schedule_id": "CDD-13", "id": "CDD-13.rc_routes", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.rc.routes_per_week"}
+ ],
+ "templates": {
+  "comparison": {
+   "CMP-RC-PRICE-VS-MODEL": {
+    "claim": "{Name:revenue} of {v:revenue} across {name:locations} of {v:locations} works out at {r:realised_price} each per period, {abs:gap} ({abs:gap_pct}) {?gap|above|below|level with} the {name:model_price} of {v:model_price}.",
+    "headline": "Realised price {abs:gap_pct} {?gap|above|below|level with} {name:model_price}",
+    "tail": "{r:realised_price} against {v:model_price}"
+   }
+  },
+  "contradiction": {
+   "CMP-RC-PRICE-VS-MODEL": {
+    "claim": "{Name:revenue} of {v:revenue} across {name:locations} of {v:locations} works out at {r:realised_price} each per period, {abs:gap} ({abs:gap_pct}) {?gap|above|below|level with} the {name:model_price} of {v:model_price}.",
+    "headline": "Realised price {abs:gap_pct} {?gap|above|below|level with} {name:model_price}",
+    "tail": "{r:realised_price} against {v:model_price}"
+   }
+  }
+ }
+}

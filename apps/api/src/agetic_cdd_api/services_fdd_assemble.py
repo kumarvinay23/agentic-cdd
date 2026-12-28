@@ -354,7 +354,7 @@ def _front_matter_nodes(
             body="\n".join(
                 agenda_lines
                 + [f"• {c}" for c in caveats[:2]]
-                + basis_lines[:2]
+                + basis_lines
             ),
         ),
     ]
@@ -366,7 +366,7 @@ def _slide_spec_to_node(slide: Any, *, slide_index: int) -> ReportSpecNode:
     lines: list[str] = []
     if getattr(slide, "headline", None):
         lines.append(str(slide.headline))
-    for obs in list(getattr(slide, "observations", None) or [])[:8]:
+    for obs in list(getattr(slide, "observations", None) or []):
         lines.append(f"• {obs}")
     title = (getattr(slide, "banner", None) or getattr(slide, "headline", None) or slide.slide_id)
     if getattr(slide, "layout", None) == "cover":
@@ -379,7 +379,7 @@ def _slide_spec_to_node(slide: Any, *, slide_index: int) -> ReportSpecNode:
     return ReportSpecNode(
         node_id=f"slide_ch_{slide.slide_id}",
         kind="slide",
-        title=str(title)[:120],
+        title=str(title),
         body=apply_currency_to_prose("\n".join(lines), None),
         exhibit_id=exhibit_id,
         cell_refs=[],
@@ -662,7 +662,13 @@ def assemble_and_persist(
     commentary = commentary if commentary is not None else load_commentary(deal_slug, run_id)
     manifest = load_manifest(deal_slug, run_id)
     scope = load_scope_profile(deal_slug, run_id)
-    qoe = load_qoe_workbook(deal_slug, run_id)
+    # Refresh QoE before assemble so A4 labels / B6 library ADJs are current.
+    try:
+        from agetic_cdd_api.services_fdd_qoe import build_qoe_workbook
+
+        qoe = build_qoe_workbook(deal_slug, run_id, update_manifest=False)
+    except Exception:
+        qoe = load_qoe_workbook(deal_slug, run_id)
     currency, scale = effective_currency_scale(scope=scope, store=store, qoe=qoe)
 
     from agetic_cdd_api.services_fdd_findings import build_findings
@@ -688,6 +694,13 @@ def assemble_and_persist(
 
     request_list = load_request_list(deal_slug, run_id)
     claims = load_claims_ledger(deal_slug, run_id)
+    from agetic_cdd_api.services_fdd_register import sync_register
+
+    synced_findings, synced_requests = sync_register(deal_slug, run_id)
+    if synced_findings is not None:
+        findings = synced_findings
+    if synced_requests is not None:
+        request_list = synced_requests
 
     spec = assemble_report_spec(
         run_id=run_id,

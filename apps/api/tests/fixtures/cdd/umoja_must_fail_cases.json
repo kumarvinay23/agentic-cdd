@@ -1,0 +1,66 @@
+{
+  "fixture_deal": "umoja_fixture",
+  "description": "Acceptance must-fail cases from the Umoja CDD brief. Values are fixtures only — never hardcode in production paths.",
+  "must_fail": [
+    {
+      "id": "wrong-entity-revenue",
+      "rule": "R-ENT-01",
+      "description": "Acquired-entity pre-close revenue cannot appear as target revenue"
+    },
+    {
+      "id": "check-row-ebitda",
+      "rule": "O2",
+      "description": "EBITDA check row must not yield 0.0% SELECTED margin"
+    },
+    {
+      "id": "raw-million-scale",
+      "rule": "O4",
+      "description": "Raw $160,216.69 million must fail build"
+    },
+    {
+      "id": "plan-as-actual",
+      "rule": "R-PER-04",
+      "description": "Plan years must not render on history pages"
+    },
+    {
+      "id": "forecast-as-ytd",
+      "rule": "R-PER-05",
+      "description": "Forecast quarters cannot render as YTD actuals"
+    },
+    {
+      "id": "established-on-generic",
+      "rule": "O6",
+      "description": "Historical Performance not Established on generic-only"
+    },
+    {
+      "id": "program-text-market-slot",
+      "rule": "O10",
+      "description": "Program-text in market slot fails release"
+    },
+    {
+      "id": "swapped-org-titles",
+      "rule": "N4",
+      "description": "Swapped org chart titles must not pass management page"
+    },
+    {
+      "id": "filing-as-history-start",
+      "rule": "N5",
+      "description": "History must not start at corporate filing date"
+    },
+    {
+      "id": "withheld-only-counts",
+      "rule": "O11",
+      "description": "Every withheld page listed with missing evidence"
+    },
+    {
+      "id": "survey-n-lt-30",
+      "rule": "R-SVY-01",
+      "description": "Survey pages with n<30 blocked"
+    },
+    {
+      "id": "cross-entity-scale",
+      "rule": "R-REC-01",
+      "description": "Cross-entity >3x revenue scale mix stops deck"
+    }
+  ]
+}

@@ -215,3 +215,36 @@ def test_foundation_bind_uses_readable_documents_when_named_kinds_are_absent() -
     assert named["primary"] == ["CIM.pdf"]
     empty = bind_for_role({"documents": []}, next(role for role in ALL_FOUNDATION_ROLES if role.code == "F-03"))
     assert empty["coverage"] == "missing"
+
+
+def test_foundations_agent_exception_does_not_abort_siblings(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from agetic_cdd_api import services_foundations as sf
+
+    deal = SimpleNamespace(id="d-iso", name="Iso Deal", company="IsoCo", slug="foundations-iso")
+    monkeypatch.setattr(sf, "load_library_index", lambda _deal: {"documents": []})
+    monkeypatch.setattr(sf, "_persist_role", lambda *_a, **_k: None)
+    monkeypatch.setattr(sf, "write_foundation_context", lambda *_a, **_k: None)
+
+    def fake_agent(_deal, *, agent_key: str, index: dict, prior: dict | None = None) -> dict:
+        if agent_key == "ip_and_technology":
+            raise TypeError("'bool' object is not iterable")
+        return {
+            "stub": False,
+            "status": "completed",
+            "agent_key": agent_key,
+            "summary": "ok",
+            "findings": [],
+            "sources": [],
+        }
+
+    monkeypatch.setattr(sf, "_agent_output", fake_agent)
+    outputs = sf.run_foundations(
+        None,
+        deal=deal,
+        agent_keys=["ip_and_technology", "esg_and_sustainability"],
+    )
+    assert outputs["ip_and_technology"]["status"] == "failed"
+    assert "bool" in (outputs["ip_and_technology"].get("error") or "")
+    assert outputs["esg_and_sustainability"]["status"] == "completed"

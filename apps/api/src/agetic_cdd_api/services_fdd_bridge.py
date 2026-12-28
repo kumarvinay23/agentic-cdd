@@ -239,15 +239,20 @@ def eight_labels_from_cell(cell: ReleasedCell) -> EightLabels:
     raw_unit = _sanitize_money_unit(
         cell.metric_key, unit=cell.unit, scale=cell.scale
     )
+    mk = (cell.metric_key or "").strip().lower()
     if _is_percent_metric(cell.metric_key):
         # Percent metrics must not inherit currency×money-scale composition.
         unit = raw_unit or "%"
     else:
         unit = _display_unit_parts(cell.currency, cell.scale, raw_unit) or None
-        if unit in {"%", "pp", "pct", "percent"} and (
-            cell.metric_key or ""
-        ).lower() in _MONEY_METRIC_KEYS:
+        if unit in {"%", "pp", "pct", "percent"} and mk in _MONEY_METRIC_KEYS:
             unit = None
+        # Money lines that omit unit/currency/scale still need a display unit
+        # for the eight-label contract (G6). Soft-default to store-millions.
+        if not unit and mk in _MONEY_METRIC_KEYS:
+            cur = (cell.currency or "").strip() or "USD"
+            scl = (cell.scale or "").strip() or "M"
+            unit = _display_unit_parts(cur, scl, None) or f"{cur} {scl}".strip()
     basis = cell.source_basis.value if cell.source_basis else None
     source: str | None = None
     if cell.source_ref is not None:

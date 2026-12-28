@@ -26,6 +26,7 @@ class NarrativeBinding:
     display: str
     value: float | None
     raw_token: str = ""
+    insight_id: str = ""
 
 
 @dataclass
@@ -35,6 +36,7 @@ class NarrativeBindResult:
     fact_ids: list[str] = field(default_factory=list)
     faults: list[str] = field(default_factory=list)
     ok: bool = True
+    insight_ids: list[str] = field(default_factory=list)
 
 
 def claim_implication_headline(
@@ -61,8 +63,14 @@ def bind_text(
     store_scale: str = "M",
     display_scale: str = "k",
     declared_fact_ids: Iterable[str] | None = None,
+    insights: Iterable[Any] | None = None,
+    facts: Any = None,
 ) -> NarrativeBindResult:
-    """Resolve tokens, collect fact_ids, and flag unbound / mismatched numbers."""
+    """Resolve tokens, collect fact_ids, and flag unbound / mismatched numbers.
+
+    ``{{in:…}}`` and ``{{fact:…}}`` tokens are resolved from insights recomputed
+    against ``facts`` before the exhibit tokens.
+    """
     raw = text or ""
     if not raw.strip():
         return NarrativeBindResult(text=raw, ok=True)
@@ -70,6 +78,36 @@ def bind_text(
     declared = [str(x) for x in (declared_fact_ids or []) if x]
     bindings: list[NarrativeBinding] = []
     faults: list[str] = []
+    insight_ids: list[str] = []
+
+    if "{{in:" in raw or "{{fact:" in raw:
+        from agetic_cdd_api.services_insights import (
+            FACT_TOKEN_RE,
+            INSIGHT_TOKEN_RE,
+            render_sentence,
+        )
+
+        bound = render_sentence(
+            raw,
+            list(insights or []),
+            facts,
+            require_insight_for_comparisons=False,
+        )
+        for token, value, display in bound.values:
+            insight_match = INSIGHT_TOKEN_RE.fullmatch(token)
+            fact_match = FACT_TOKEN_RE.fullmatch(token)
+            bindings.append(
+                NarrativeBinding(
+                    fact_id=fact_match.group(1) if fact_match else "",
+                    display=display,
+                    value=value,
+                    raw_token=token,
+                    insight_id=insight_match.group(1) if insight_match else "",
+                )
+            )
+        insight_ids = list(bound.insight_ids)
+        faults.extend(f for f in bound.faults if not f.startswith("numbers without"))
+        raw = bound.text
 
     if store is not None and "{{ex:" in raw:
         resolved = (
@@ -101,13 +139,15 @@ def bind_text(
     else:
         out_text = raw
 
-    fact_ids = list(dict.fromkeys([*declared, *[b.fact_id for b in bindings]]))
+    fact_ids = list(dict.fromkeys([*declared, *[b.fact_id for b in bindings if b.fact_id]]))
     literals = assert_no_raw_numeric_literals(out_text)
     if literals:
         covered = _literals_covered_by_bindings(literals, bindings)
         uncovered = [lit for lit in literals if lit not in covered]
-        if uncovered and not fact_ids:
+        if uncovered and not fact_ids and not insight_ids:
             faults.append("numbers without fact_id: " + ", ".join(uncovered[:6]))
+        elif uncovered and not fact_ids:
+            faults.append("numbers do not match cited insights: " + ", ".join(uncovered[:6]))
         elif uncovered:
             if not _literals_match_declared(
                 uncovered,
@@ -126,6 +166,7 @@ def bind_text(
         fact_ids=fact_ids,
         faults=faults,
         ok=not faults,
+        insight_ids=insight_ids,
     )
 
 
@@ -268,8 +309,17 @@ def stamp_slide_narrative_bindings(
     *,
     store_scale: str = "M",
     display_scale: str = "k",
+    insights: Iterable[Any] | None = None,
+    facts: Any = None,
 ) -> list[SlideSpec]:
-    """Attach narrative fact_ids and flag unbound numbers on content slides."""
+    """Attach narrative fact_ids and flag unbound numbers on content slides.
+
+    Insight tokens are resolved from recomputed insights; a comparative or
+    causal sentence without an insight is recorded in ``insight_bind_faults``.
+    """
+    from agetic_cdd_api.services_insights import insight_markers
+
+    insight_list = list(insights or [])
     out: list[SlideSpec] = []
     for slide in slides:
         declared = list(getattr(slide, "figure_ids", None) or [])
@@ -289,24 +339,51 @@ def stamp_slide_narrative_bindings(
             *(slide.observations or []),
         ]
         all_fact_ids: list[str] = list(fact_like)
+        all_insight_ids: list[str] = []
         faults: list[str] = []
+        insight_faults: list[str] = []
+        rendered: list[str] = []
         for line in texts:
-            if not line or not strip_allowed_labels(line).strip():
+            rendered.append(line)
+            if not line:
                 continue
-            if not assert_no_raw_numeric_literals(line) and "{{ex:" not in line:
-                continue
-            result = bind_text(
-                line,
-                store,
-                pptx=True,
-                store_scale=store_scale,
-                display_scale=display_scale,
-                declared_fact_ids=fact_like,
-            )
-            all_fact_ids.extend(result.fact_ids)
-            faults.extend(result.faults)
+            bound_tokens = "{{in:" in line or "{{fact:" in line
+            line_insights: list[str] = []
+            if bound_tokens or (
+                strip_allowed_labels(line).strip()
+                and (assert_no_raw_numeric_literals(line) or "{{ex:" in line)
+            ):
+                result = bind_text(
+                    line,
+                    store,
+                    pptx=True,
+                    store_scale=store_scale,
+                    display_scale=display_scale,
+                    declared_fact_ids=fact_like,
+                    insights=insight_list,
+                    facts=facts,
+                )
+                all_fact_ids.extend(result.fact_ids)
+                faults.extend(result.faults)
+                line_insights = result.insight_ids
+                all_insight_ids.extend(line_insights)
+                if bound_tokens:
+                    rendered[-1] = result.text
+            markers = insight_markers(line)
+            if markers and not line_insights:
+                insight_faults.append(
+                    f"comparative or causal sentence without an insight ({', '.join(markers[:3])}): {line[:80]}"
+                )
 
         updates: dict[str, Any] = {}
+        if rendered != texts:
+            updates["headline"] = rendered[0]
+            updates["observations"] = rendered[1:]
+        uniq_insights = list(dict.fromkeys(all_insight_ids))
+        if uniq_insights:
+            updates["narrative_insight_ids"] = uniq_insights[:16]
+        if insight_faults:
+            updates["insight_bind_faults"] = insight_faults[:8]
         if footnotes != list(slide.footnotes or []):
             updates["footnotes"] = footnotes
         uniq_facts = list(dict.fromkeys(all_fact_ids))

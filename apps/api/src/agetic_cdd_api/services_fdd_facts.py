@@ -34,8 +34,16 @@ def resolve_pl_series(
     *,
     metrics: tuple[str, ...] = ("revenue", "ebitda"),
     years: tuple[int, ...] = (2024, 2025),
+    preferred_basis: str | None = None,
 ) -> dict[str, dict[int, PublishedPlCell]]:
-    """Return ``{metric: {year: PublishedPlCell}}`` for published facts only."""
+    """Return ``{metric: {year: PublishedPlCell}}`` for published facts only.
+
+    ``preferred_basis`` (B1) keeps cells whose basis matches when set
+    (``accounts`` | ``workbook`` | …). Exact matches always win. Unknown-basis
+    cells are only used as a last-resort fallback when *no* exact match exists
+    for that metric/year — and callers that already have an accounts trading
+    pack should still prefer the pack over unknown published peers.
+    """
     slug = str(deal_slug or "").strip()
     want_metrics = {m.lower() for m in metrics if m}
     want_years = {int(y) for y in years}
@@ -45,7 +53,32 @@ def resolve_pl_series(
 
     _fill_from_ontology_view(slug, out, want_metrics, want_years)
     _fill_from_release(slug, out, want_metrics, want_years)
-    return out
+
+    if not preferred_basis:
+        return out
+
+    from agetic_cdd_api.services_fdd_basis import normalize_exhibit_basis
+
+    want = normalize_exhibit_basis(preferred_basis)
+    matched: dict[str, dict[int, PublishedPlCell]] = {m: {} for m in want_metrics}
+    unknown_fallback: dict[str, dict[int, PublishedPlCell]] = {
+        m: {} for m in want_metrics
+    }
+    for metric, by_year in out.items():
+        for year, cell in by_year.items():
+            nb = normalize_exhibit_basis(cell.basis)
+            if nb == want:
+                matched[metric][year] = cell
+            elif nb == "unknown":
+                unknown_fallback[metric][year] = cell
+    # Exact basis first; unknown only where that year has no match.
+    filtered: dict[str, dict[int, PublishedPlCell]] = {m: {} for m in want_metrics}
+    for metric in want_metrics:
+        filtered[metric] = dict(matched[metric])
+        for year, cell in unknown_fallback[metric].items():
+            if year not in filtered[metric]:
+                filtered[metric][year] = cell
+    return filtered
 
 
 def source_line_from_cells(cells: Iterable[PublishedPlCell], *, fallback: str) -> str:
@@ -76,6 +109,27 @@ def _plausible_money(value: float | None) -> bool:
     return 0.05 <= x < 1000.0
 
 
+def _to_store_millions(value: float | None) -> float | None:
+    """Normalize ontology/release currency amounts into store-millions for slides.
+
+    Databook facts are often stored in raw reporting currency. CDD/FDD slide
+    spines expect store-M (e.g. 47.8). Values already in millions pass through.
+    """
+    if value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    abs_num = abs(num)
+    if abs_num == 0.0:
+        return None
+    # Raw dollars / large unit leftovers → millions.
+    if abs_num >= 100_000:
+        return num / 1_000_000.0
+    return num
+
+
 def _accept_fact_id(fact_id: str | None) -> str | None:
     if not fact_id:
         return None
@@ -98,13 +152,14 @@ def _put(
 ) -> None:
     if metric not in out or year in out[metric]:
         return
-    if not _plausible_money(value):
+    scaled = _to_store_millions(value)
+    if scaled is None or not _plausible_money(scaled):
         return
     fid = _accept_fact_id(fact_id)
     if fid is None:
         return
     out[metric][year] = PublishedPlCell(
-        value=float(value),
+        value=float(scaled),
         fact_id=fid,
         source=(source or "").strip() or fid,
         metric_key=metric,

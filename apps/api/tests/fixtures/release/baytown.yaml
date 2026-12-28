@@ -1,0 +1,21 @@
+deal_id: 6dcc1d5c99ba0d09d3e360ea
+golden_facts:
+  - concept: fin.pl.revenue
+    period_type: FY
+    period_end: "2026-12-31"
+    basis: MGMT_CASE
+    value: 4984200.0
+  - concept: fin.pl.revenue
+    period_type: FY
+    period_end: "2027-12-31"
+    basis: MGMT_CASE
+    value: 5108805.0
+golden_insights:
+  - id: fdd02-plan-revenue
+    schedule_id: FDD-02
+    figures: [4984200.0, 5108805.0]
+    source: management-case monthly plan rolled to fiscal years
+  - id: cdd01-plan-revenue
+    schedule_id: CDD-01
+    figures: [0.025]
+    source: management-case plan

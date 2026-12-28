@@ -115,6 +115,13 @@ def _clean(
         cite_sources = ctx_cite_source_names(
             ctx, *(agent_keys or ("company_background", "market_definition"))
         )
+    from agetic_cdd_api.report_builder_base import (
+        current_report_print_ctx,
+        recover_truncated_report_text,
+    )
+
+    ctx = ctx or current_report_print_ctx()
+    t = recover_truncated_report_text(t, ctx)
     t = sanitize_report_prose(t, sources=cite_sources)
     if re.search(r"(?i)(?:shares?|options?|cap table|ownership|10,?000,?010)", t):
         from agetic_cdd_api.agent_document_company_background import _canonicalize_cap_table_text
@@ -123,8 +130,10 @@ def _clean(
         t = sanitize_report_prose(t, sources=cite_sources)
         if re.search(r"(?i)Total evidenced common equity", t):
             max_chars = max(max_chars, 700)
-    if len(t) > max_chars:
-        t = t[: max_chars - 1].rsplit(" ", 1)[0] + "…"
+    t = recover_truncated_report_text(t, ctx)
+    if "…" in t or "..." in t or "\u2026" in t:
+        t = recover_truncated_report_text(t, ctx)
+    del max_chars  # layout policy: never shorten with an ellipsis
     return t
 
 
@@ -1330,8 +1339,10 @@ class CddDeckBuilder(ReportBuilder):
             yield _evt("section", f"Generating slide {index} of {total}: {label}", i=index, total=total)
 
     def export_artifact(self, ctx: BuildContext) -> str:
+        from agetic_cdd_api.report_builder_base import bind_report_print_ctx
         from agetic_cdd_api.report_cdd_skill import render_cdd_with_skill
 
+        bind_report_print_ctx(ctx)
         out_dir = report_artifact_dir(ctx.deal_slug, "cdd_deck")
         company = _company(ctx)
         safe = re.sub(r"[^\w\s-]", "", company).strip().replace(" ", "_") or ctx.deal_slug

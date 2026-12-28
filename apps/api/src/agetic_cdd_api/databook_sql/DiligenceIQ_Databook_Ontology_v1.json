@@ -1,8 +1,8 @@
 {
  "meta": {
   "name": "DiligenceIQ Databook Ontology",
-  "version": "1.0.0",
-  "released": "2026-10-25",
+  "version": "1.1.0",
+  "released": "2026-12-20",
   "namespaces": {
    "fin": "Financial statements (P&L, BS, CF, equity, fixed assets)",
    "drv": "Derived metrics computed in code",
@@ -27,7 +27,9 @@
    "Lines are stored; subtotals and ratios are derived by the calculation linkbase. A source's own subtotals, ratios and annual columns are kept as COMPARATIVE facts and tested (R-SRC-01/02/03).",
    "Classification (current or non-current; operating, investing or financing) follows the source's open section; ontology parent links are the default when no section is open.",
    "Period type comes from the months a figure covers, never from a column header; FY, YTD and LTM are derived from months using the deal's fiscal year end.",
-   "A company's own EBITDA line is view=MANAGEMENT; REPORTED EBITDA is computed from the deal's EBITDA policy."
+   "A company's own EBITDA line is view=MANAGEMENT; REPORTED EBITDA is computed from the deal's EBITDA policy.",
+   "A conclusion is an insight record built from facts by a recipe; a sentence binds to a fact_id or an insight_id, and every insight is recomputed from its input facts before render.",
+   "Every analysis schedule names its required_comparisons: recipe, selector, concepts and dimensions. A comparison the deal cannot run returns a comparison_reason_codes code. Sector packs add recipes and comparisons from a pack file."
   ]
  },
  "period_types": [
@@ -11603,6 +11605,63 @@
    ],
    "sector_pack": "payments",
    "split_dimension": "line"
+  },
+  {
+   "id": "fin.eq.shares_issued",
+   "label": "Shares issued and outstanding",
+   "concept_class": "line",
+   "statement": "EQ",
+   "weight": 1,
+   "period_nature": "instant",
+   "unit_type": "COUNT",
+   "aggregation": "last",
+   "signed": false,
+   "synonyms": [
+    "shares issued",
+    "issued and outstanding",
+    "shares outstanding"
+   ],
+   "evidence_doc_types": [
+    "CAP_TABLE",
+    "SECURITIES_LEDGER",
+    "CIM",
+    "CORPORATE_DOCS"
+   ],
+   "schedules": [
+    "FDD-16"
+   ],
+   "dimensions_allowed": [
+    "line"
+   ],
+   "split_dimension": "line"
+  },
+  {
+   "id": "fin.eq.shares_fully_diluted",
+   "label": "Fully diluted shares",
+   "concept_class": "line",
+   "statement": "EQ",
+   "weight": 1,
+   "period_nature": "instant",
+   "unit_type": "COUNT",
+   "aggregation": "last",
+   "signed": false,
+   "synonyms": [
+    "fully diluted shares",
+    "fully diluted"
+   ],
+   "evidence_doc_types": [
+    "CAP_TABLE",
+    "SECURITIES_LEDGER",
+    "CIM",
+    "CORPORATE_DOCS"
+   ],
+   "schedules": [
+    "FDD-16"
+   ],
+   "dimensions_allowed": [
+    "line"
+   ],
+   "split_dimension": "line"
   }
  ],
  "sector_packs": {
@@ -12485,7 +12544,11 @@
    "rhs": "fin.pl.revenue_gross - fin.pl.sales_discounts",
    "when": "all_present",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Revenue equals gross revenue less discounts (when both are present).",
+    "place": "footer"
+   }
   },
   {
    "id": "R-PL-02",
@@ -12495,7 +12558,11 @@
    "lhs": "fin.pl.gross_profit",
    "rhs": "fin.pl.revenue - fin.pl.cost_of_sales",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Gross profit equals revenue less cost of sales.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-PL-03",
@@ -12506,7 +12573,11 @@
    "rhs": "fin.pl.opex + fin.pl.da",
    "when": "all_present",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Operating expenses including D&A equal opex plus D&A (when presented).",
+    "place": "footer"
+   }
   },
   {
    "id": "R-PL-04",
@@ -12517,7 +12588,11 @@
    "rhs": "fin.pl.gross_profit - fin.pl.opex + fin.pl.other_operating_income",
    "when": "policy:ebitda_from_operations",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Reported EBITDA equals gross profit less opex plus other operating income (policy: include_other_operating_income).",
+    "place": "footer"
+   }
   },
   {
    "id": "R-PL-05",
@@ -12528,7 +12603,11 @@
    "rhs": "fin.pl.net_income + fin.pl.income_tax - fin.pl.non_operating + fin.pl.da",
    "when": "all_present",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Reported EBITDA equals net income plus tax, less net non-operating items, plus D&A (definitional cross-check).",
+    "place": "footer"
+   }
   },
   {
    "id": "R-PL-06",
@@ -12538,7 +12617,11 @@
    "lhs": "fin.pl.operating_income",
    "rhs": "fin.pl.ebitda[view=REPORTED] - fin.pl.da",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Operating income equals reported EBITDA less D&A.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-PL-07",
@@ -12549,7 +12632,11 @@
    "rhs": "fin.pl.operating_income + fin.pl.non_operating",
    "when": "all_present",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Profit before tax equals operating income plus net non-operating items.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-PL-08",
@@ -12560,7 +12647,11 @@
    "rhs": "fin.pl.profit_before_tax - fin.pl.income_tax",
    "when": "all_present",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Net income equals profit before tax less income tax.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-PL-09",
@@ -12571,7 +12662,11 @@
    "rhs": "fin.pl.ebitda + lease.rent_expense_gaap",
    "when": "all_present",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "EBITDAR equals EBITDA plus rent for the stated rent basis.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-BS-01",
@@ -12581,7 +12676,11 @@
    "lhs": "fin.bs.total_assets",
    "rhs": "fin.bs.current_assets + fin.bs.non_current_assets",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Total assets equal current plus non-current assets.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-BS-02",
@@ -12591,7 +12690,11 @@
    "lhs": "fin.bs.total_liabilities",
    "rhs": "fin.bs.current_liabilities + fin.bs.non_current_liabilities",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Total liabilities equal current plus non-current liabilities.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-BS-03",
@@ -12601,7 +12704,11 @@
    "lhs": "fin.bs.total_assets",
    "rhs": "fin.bs.total_liabilities + fin.bs.equity",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "The balance sheet balances.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-BS-04",
@@ -12612,7 +12719,11 @@
    "rhs": "fin.bs.ppe_gross - fin.bs.accumulated_depreciation",
    "when": "all_present",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Net PPE equals cost less accumulated depreciation, per asset class.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-BS-05",
@@ -12623,7 +12734,11 @@
    "rhs": "fin.bs.total_assets",
    "when": "all_present",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Total liabilities and equity equal total assets.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-CF-01",
@@ -12633,7 +12748,11 @@
    "lhs": "fin.cf.net_change_in_cash",
    "rhs": "fin.cf.operating + fin.cf.investing + fin.cf.financing",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Net change in cash equals operating plus investing plus financing cash flow.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-CF-02",
@@ -12644,7 +12763,11 @@
    "rhs": "fin.cf.opening_cash + fin.cf.net_change_in_cash",
    "when": "all_present",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Closing cash equals opening cash plus net change.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-CF-03",
@@ -12655,7 +12778,11 @@
    "rhs": "fin.bs.cash",
    "align": "period_end",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Cash-flow closing cash equals balance-sheet cash at the period end (plus restricted cash if the policy includes it).",
+    "place": "footer"
+   }
   },
   {
    "id": "R-CF-04",
@@ -12665,7 +12792,11 @@
    "concept_open": "fin.cf.opening_cash",
    "concept_close": "fin.cf.closing_cash",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Opening cash of a period equals closing cash of the previous period.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-CF-05",
@@ -12676,7 +12807,11 @@
    "rhs": "fin.pl.net_income",
    "align": "period",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Cash-flow net income equals P&L net income.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-CF-06",
@@ -12686,7 +12821,11 @@
    "lhs": "fin.cf.operating.operating_profit",
    "rhs": "fin.pl.operating_income",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Operating profit starting an indirect cash flow equals operating income in the income statement.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-EQ-01",
@@ -12703,7 +12842,11 @@
    "closing": "fin.eq.closing",
    "ties_to": "fin.bs.equity",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Equity roll-forward closes and ties to the balance sheet.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-DIV-01",
@@ -12718,7 +12861,11 @@
    "closing": "fin.divpay.closing",
    "ties_to": "fin.bs.dividends_payable",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Dividends payable roll-forward closes and ties to the balance sheet.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-FA-01",
@@ -12735,7 +12882,11 @@
    "closing": "fin.fa.closing_nbv",
    "ties_to": "fin.bs.ppe_net",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Fixed-asset roll-forward closes and ties to net PPE (per asset register).",
+    "place": "footer"
+   }
   },
   {
    "id": "R-DEBT-01",
@@ -12747,7 +12898,11 @@
    "rhs": "fin.bs.borrowings_current + fin.bs.borrowings_non_current",
    "align": "period_end",
    "abs_tol": 1.0,
-   "rel_tol": 0.01
+   "rel_tol": 0.01,
+   "display": {
+    "text": "Facility balances at a date sum to balance-sheet borrowings at the same date.",
+    "place": "notes"
+   }
   },
   {
    "id": "R-DEBT-02",
@@ -12758,7 +12913,11 @@
    "rhs": "debt.balance[balance_source=BOOK]",
    "group_by": "facility",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Per facility, the amortisation-schedule balance equals the ledger balance at the same date. A schedule balance held for a formula error means the facility cannot be verified.",
+    "place": "notes"
+   }
   },
   {
    "id": "R-QOE-01",
@@ -12775,7 +12934,11 @@
     "PRO_FORMA"
    ],
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Each EBITDA view equals the view it starts from plus the adjustments into it.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-QOE-02",
@@ -12786,7 +12949,11 @@
    "rhs": "fin.pl.ebitda[view=REPORTED]",
    "align": "source_schedule",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Reported EBITDA in the QoE bridge equals reported EBITDA in the income statement.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-DIM-01",
@@ -12807,7 +12974,11 @@
     "customer_type"
    ],
    "abs_tol": 1.0,
-   "rel_tol": 0.005
+   "rel_tol": 0.005,
+   "display": {
+    "text": "Members of a complete dimension sum to the undimensioned total (revenue by service line, segment, site).",
+    "place": "notes"
+   }
   },
   {
    "id": "R-PER-01",
@@ -12816,25 +12987,41 @@
    "severity": "block",
    "concepts": "all duration concepts with aggregation=sum",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Fiscal-year, quarter and YTD flows equal the sum of their months.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-PER-02",
    "type": "period_label",
    "description": "A duration fact with months_covered < 12 can never carry period_type FY.",
-   "severity": "block"
+   "severity": "block",
+   "display": {
+    "text": "A duration fact with months_covered < 12 can never carry period_type FY.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-PER-03",
    "type": "period_label",
    "description": "Instant facts are dated at a period end (month-end unless the source states a date).",
-   "severity": "warn"
+   "severity": "warn",
+   "display": {
+    "text": "Instant facts are dated at a period end (month-end unless the source states a date).",
+    "place": "notes"
+   }
   },
   {
    "id": "R-PER-04",
    "type": "basis_window",
    "description": "ACTUAL facts end on or before the latest actual month; plan-basis facts may not sit in history views.",
-   "severity": "block"
+   "severity": "block",
+   "display": {
+    "text": "ACTUAL facts end on or before the latest actual month; plan-basis facts may not sit in history views.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-SRC-01",
@@ -12843,7 +13030,11 @@
    "severity": "block",
    "applies_to": "row_kind=SUM",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "A source subtotal written as a SUM over a row range equals the sum of the extracted lines in that range, and every line in the range is mapped (nothing dropped).",
+    "place": "footer"
+   }
   },
   {
    "id": "R-SRC-02",
@@ -12852,7 +13043,11 @@
    "severity": "warn",
    "applies_to": "status=COMPARATIVE and reason_code in (SOURCE_SUBTOTAL, COMPUTED_IN_CODE)",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Each subtotal or ratio derived in code equals the source's own figure for the same concept, period and view. A difference is explained by composition (the source range holds concepts outside the canonical subtotal) or flagged.",
+    "place": "notes"
+   }
   },
   {
    "id": "R-SRC-03",
@@ -12861,7 +13056,11 @@
    "severity": "warn",
    "applies_to": "row_kind=ANNUAL_COLUMN",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "A source annual column equals the FY or YTD derived from the months it covers. Its period type comes from the months covered, never from the column header.",
+    "place": "notes"
+   }
   },
   {
    "id": "R-SUM-ALL",
@@ -12870,7 +13069,11 @@
    "severity": "block",
    "source": "concept.parent links",
    "abs_tol": 1.0,
-   "rel_tol": 0.001
+   "rel_tol": 0.001,
+   "display": {
+    "text": "Every subtotal equals the weighted sum of its child concepts when all children (or an unclassified residual) are present.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-KPI-01",
@@ -12881,7 +13084,11 @@
    "rhs": "12*kpi.mrr",
    "when": "all_present",
    "abs_tol": 1.0,
-   "rel_tol": 0.005
+   "rel_tol": 0.005,
+   "display": {
+    "text": "ARR equals MRR times 12 at the same date.",
+    "place": "notes"
+   }
   },
   {
    "id": "R-KPI-02",
@@ -12892,7 +13099,11 @@
    "rhs": "1 - kpi.logo_retention_pct",
    "when": "all_present",
    "abs_tol": 0.0005,
-   "rel_tol": 0.0
+   "rel_tol": 0.0,
+   "display": {
+    "text": "Logo churn equals one minus logo retention.",
+    "place": "notes"
+   }
   },
   {
    "id": "R-KPI-03",
@@ -12902,7 +13113,11 @@
    "expr": [
     "kpi.grr_pct <= kpi.nrr_pct",
     "kpi.grr_pct <= 1"
-   ]
+   ],
+   "display": {
+    "text": "Gross revenue retention never exceeds net revenue retention or 100%.",
+    "place": "notes"
+   }
   },
   {
    "id": "R-KPI-04",
@@ -12912,7 +13127,11 @@
    "expr": [
     "0 <= kpi.concentration_top_n_pct <= 1",
     "monotone_increasing(kpi.concentration_top_n_pct, top_n)"
-   ]
+   ],
+   "display": {
+    "text": "Top-N concentration is between 0 and 100% and rises with N.",
+    "place": "notes"
+   }
   },
   {
    "id": "R-KPI-05",
@@ -12926,7 +13145,11 @@
    ],
    "closing": "kpi.customers_active@t",
    "abs_tol": 0,
-   "rel_tol": 0.02
+   "rel_tol": 0.02,
+   "display": {
+    "text": "Customer count rolls forward with new and churned customers (allowing reactivations as a stated residual).",
+    "place": "notes"
+   }
   },
   {
    "id": "R-MKT-01",
@@ -12936,7 +13159,11 @@
    "expr": [
     "mkt.tam >= mkt.sam",
     "mkt.sam >= mkt.som"
-   ]
+   ],
+   "display": {
+    "text": "TAM is at least SAM, and SAM is at least SOM, for the same scope, segment, geography and year.",
+    "place": "footer"
+   }
   },
   {
    "id": "R-MKT-02",
@@ -12945,7 +13172,11 @@
    "severity": "warn",
    "expr": [
     "mkt.som >= fin.pl.revenue"
-   ]
+   ],
+   "display": {
+    "text": "SOM is at least the company's own revenue for the same segment, geography and year; otherwise flag the definition.",
+    "place": "notes"
+   }
   },
   {
    "id": "R-MKT-03",
@@ -12956,7 +13187,53 @@
    "rhs": "mkt.volume_driver * mkt.price_driver",
    "when": "build=bottom_up",
    "abs_tol": 1.0,
-   "rel_tol": 0.01
+   "rel_tol": 0.01,
+   "display": {
+    "text": "A bottom-up market equals volume driver times price driver times participation (as recorded in market_build_step).",
+    "place": "notes"
+   }
+  },
+  {
+   "id": "R-ENT-01",
+   "type": "entity_perimeter",
+   "description": "Target schedules cannot SELECT acquired-entity pre-close facts.",
+   "severity": "block",
+   "display": {
+    "text": "Target schedules cannot SELECT acquired-entity pre-close facts.",
+    "place": "footer"
+   }
+  },
+  {
+   "id": "R-PER-05",
+   "type": "basis_window",
+   "description": "An ACTUAL fact cannot end after its document as_of_date; later columns are FORECAST.",
+   "severity": "block",
+   "display": {
+    "text": "An ACTUAL fact cannot end after its document as_of_date; later columns are FORECAST.",
+    "place": "footer"
+   }
+  },
+  {
+   "id": "R-REC-01",
+   "type": "reconciliation",
+   "description": "Same concept/period across entities cannot differ by more than 3x on revenue, gross profit or EBITDA (FY/LTM).",
+   "severity": "block",
+   "ratio": 3.0,
+   "display": {
+    "text": "Same concept/period across entities cannot differ by more than 3x on revenue, gross profit or EBITDA (FY/LTM).",
+    "place": "footer"
+   }
+  },
+  {
+   "id": "R-SVY-01",
+   "type": "survey_sample",
+   "description": "Survey pages require sample size n >= 30.",
+   "severity": "block",
+   "min_n": 30,
+   "display": {
+    "text": "Survey pages require sample size n >= 30.",
+    "place": "footer"
+   }
   },
   {
    "id": "P-01",
@@ -12965,7 +13242,11 @@
    "severity": "flag",
    "selector": "unit_type=PERCENT",
    "min": -1.0,
-   "max": 1.0
+   "max": 1.0,
+   "display": {
+    "text": "Percentages lie within the plausible range for their concept.",
+    "place": "notes"
+   }
   },
   {
    "id": "P-02",
@@ -12974,7 +13255,11 @@
    "severity": "flag",
    "selector": "concept in (kpi.nrr_pct, drv.revenue_growth_pct, mkt.growth_rate_pct)",
    "min": -1.0,
-   "max": 5.0
+   "max": 5.0,
+   "display": {
+    "text": "Retention, NRR and growth may exceed 100% but stay below 500%.",
+    "place": "notes"
+   }
   },
   {
    "id": "P-03",
@@ -12983,7 +13268,11 @@
    "severity": "flag",
    "selector": "unit_type=COUNT",
    "min": 0,
-   "max": null
+   "max": null,
+   "display": {
+    "text": "Counts are non-negative.",
+    "place": "notes"
+   }
   },
   {
    "id": "P-04",
@@ -12992,7 +13281,11 @@
    "severity": "flag",
    "selector": "unit_type=DAYS",
    "min": 0,
-   "max": 730
+   "max": 730,
+   "display": {
+    "text": "Days lie between 0 and 730.",
+    "place": "notes"
+   }
   },
   {
    "id": "P-05",
@@ -13001,7 +13294,11 @@
    "severity": "flag",
    "selector": "unit_type=CURRENCY",
    "min": "0.001*revenue_scale",
-   "max": "1000*revenue_scale"
+   "max": "1000*revenue_scale",
+   "display": {
+    "text": "Currency facts lie within 0.001x to 1,000x of the company's revenue scale.",
+    "place": "notes"
+   }
   },
   {
    "id": "P-06",
@@ -13010,9 +13307,386 @@
    "severity": "flag",
    "selector": "concept in (drv.gross_margin_pct, drv.ebitda_margin_pct)",
    "min": -1.0,
-   "max": 1.0
+   "max": 1.0,
+   "display": {
+    "text": "Margins lie between -100% and 100%.",
+    "place": "notes"
+   }
+  },
+  {
+   "id": "M-01",
+   "type": "method",
+   "name": "plan_not_result",
+   "description": "Plan or projection years carry a P suffix: management's forecast, not a result.",
+   "severity": "note",
+   "display": {
+    "text": "Plan or projection years carry a P suffix: management's forecast, not a result.",
+    "place": "glossary",
+    "term": "P (suffix)"
+   },
+   "matches": [
+    "\\bP suffix\\b",
+    "\\bplan\\b.{0,40}\\bnot (?:a )?results?\\b",
+    "\\bplan (?:years?|margins?|figures?) (?:is|are) not (?:on|added to) this\\b",
+    "\\bno actual amount is not a result\\b"
+   ]
+  },
+  {
+   "id": "M-02",
+   "type": "method",
+   "name": "no_interpolation",
+   "description": "A missing period is left blank; it is not interpolated or filled in.",
+   "severity": "note",
+   "display": {
+    "text": "A missing period is left blank; it is not interpolated or filled in.",
+    "place": "footer"
+   },
+   "matches": [
+    "\\bmissing (?:month|year|quarter|period|[a-z]+ history)\\b.{0,40}\\bnot (?:interpolated|filled)\\b"
+   ]
+  },
+  {
+   "id": "M-03",
+   "type": "method",
+   "name": "calculation_not_result",
+   "description": "Cases, bridge steps and scenarios are calculations from figures on the record; none of them is a result or the plan.",
+   "severity": "note",
+   "display": {
+    "text": "Cases, bridge steps and scenarios are calculations from figures on the record; none of them is a result or the plan.",
+    "place": "notes"
+   },
+   "matches": [
+    "^(?:it|this) is not a result\\b",
+    "\\bnone of them is a result\\b",
+    "\\bis a calculation from figures\\b",
+    "\\bspectrum cases\\b.{0,40}\\bnot the plan\\b"
+   ]
+  },
+  {
+   "id": "M-04",
+   "type": "method",
+   "name": "cim_not_accounts",
+   "description": "CIM figures are management's statements; where they differ from the accounts, the accounts are used.",
+   "severity": "note",
+   "display": {
+    "text": "CIM figures are management's statements; where they differ from the accounts, the accounts are used.",
+    "place": "footer"
+   },
+   "matches": [
+    "\\bnot a substitute for the accounts\\b",
+    "^they are not accounts\\b",
+    "\\baccounts and workbooks outrank\\b",
+    "\\bwhere (?:the )?accounts and (?:a|the) CIM disagree\\b"
+   ]
+  },
+  {
+   "id": "M-05",
+   "type": "method",
+   "name": "statement_not_primary_research",
+   "description": "Statements from the CIM or management are not survey, interview or customer evidence.",
+   "severity": "note",
+   "display": {
+    "text": "Statements from the CIM or management are not survey, interview or customer evidence.",
+    "place": "footer"
+   },
+   "matches": [
+    "\\bnot (?:the )?results? of a survey\\b",
+    "\\bnone of them is a survey result\\b",
+    "\\bnot customer evidence\\b",
+    "\\bnot a churn survey\\b"
+   ]
+  },
+  {
+   "id": "M-06",
+   "type": "method",
+   "name": "web_outside_data_room",
+   "description": "Web pages are read outside the data room and dated; they never become data-room facts or CIM statements.",
+   "severity": "note",
+   "display": {
+    "text": "Web pages are read outside the data room and dated; they never become data-room facts or CIM statements.",
+    "place": "footer"
+   },
+   "matches": [
+    "\\boutside the data room and are not\\b",
+    "\\bnot in the CIM and not in the data room\\b",
+    "\\bnever become data-room facts\\b"
+   ]
+  },
+  {
+   "id": "M-07",
+   "type": "method",
+   "name": "grade_capped",
+   "description": "A grade never exceeds the evidence it rests on.",
+   "severity": "note",
+   "display": {
+    "text": "A grade never exceeds the evidence it rests on.",
+    "place": "notes"
+   },
+   "matches": [
+    "\\bnot raised above the facts\\b",
+    "\\bgrade follows the source\\b",
+    "\\bgrades? never exceeds?\\b"
+   ]
+  },
+  {
+   "id": "M-08",
+   "type": "method",
+   "name": "blocked_or_withheld",
+   "description": "A blocked module or withheld page is an open request, not a negative finding; findings from a blocked module are not relied on.",
+   "severity": "note",
+   "display": {
+    "text": "A blocked module or withheld page is an open request, not a negative finding; findings from a blocked module are not relied on.",
+    "place": "notes"
+   },
+   "matches": [
+    "\\bblocked module are not relied on\\b",
+    "\\bopen request, not a negative finding\\b",
+    "\\bwithheld (?:template )?page is not\\b",
+    "\\bon a thin module is not a finding\\b"
+   ]
+  },
+  {
+   "id": "M-09",
+   "type": "method",
+   "name": "bases_not_mixed",
+   "description": "Figures on different bases or units are shown side by side; they are not converted, mixed or averaged.",
+   "severity": "note",
+   "display": {
+    "text": "Figures on different bases or units are shown side by side; they are not converted, mixed or averaged.",
+    "place": "footer"
+   },
+   "matches": [
+    "\\bone is not converted into the other\\b",
+    "\\ba different basis is not converted\\b",
+    "\\bare not mixed in\\b",
+    "^they are not averaged\\b",
+    "\\bonly prices that share one unit\\b",
+    "\\btimes another is not on this axis\\b"
+   ]
+  },
+  {
+   "id": "M-10",
+   "type": "method",
+   "name": "no_double_count",
+   "description": "A figure already inside another total is not added again.",
+   "severity": "note",
+   "display": {
+    "text": "A figure already inside another total is not added again.",
+    "place": "notes"
+   },
+   "matches": [
+    "\\bare not added again\\b",
+    "\\bthe two are not added together\\b",
+    "\\bnot added to company revenue\\b",
+    "\\bare not added here\\b"
+   ]
+  },
+  {
+   "id": "M-11",
+   "type": "method",
+   "name": "score_not_revenue",
+   "description": "A score ranks options; it is not revenue or a market figure.",
+   "severity": "note",
+   "display": {
+    "text": "A score ranks options; it is not revenue or a market figure.",
+    "place": "footer"
+   },
+   "matches": [
+    "\\ba score ranks where to go\\b",
+    "^it is not (?:a )?revenue\\b",
+    "\\bnot converted into a market figure\\b"
+   ]
+  },
+  {
+   "id": "M-12",
+   "type": "method",
+   "name": "gross_not_net",
+   "description": "A stated effect without its cost, capex and overlap is gross, not net value.",
+   "severity": "note",
+   "display": {
+    "text": "A stated effect without its cost, capex and overlap is gross, not net value.",
+    "place": "notes"
+   },
+   "matches": [
+    "\\bis not net (?:value|of cost)\\b",
+    "\\bnot converted into earnings\\b",
+    "\\bcost and capex are not deducted\\b",
+    "\\bwithout a money base is not applied\\b"
+   ]
+  },
+  {
+   "id": "M-13",
+   "type": "method",
+   "name": "cohort_as_stated",
+   "description": "Each cohort is read as stated; a later cohort is not assumed to follow an earlier one.",
+   "severity": "note",
+   "display": {
+    "text": "Each cohort is read as stated; a later cohort is not assumed to follow an earlier one.",
+    "place": "notes"
+   },
+   "matches": [
+    "\\bcohort is not assumed to follow\\b",
+    "\\bnot the new-logo count\\b"
+   ]
+  },
+  {
+   "id": "M-14",
+   "type": "method",
+   "name": "plan_not_commitment",
+   "description": "Plan figures, quotas and price changes are stated intentions, not commitments or a record of delivery.",
+   "severity": "note",
+   "display": {
+    "text": "Plan figures, quotas and price changes are stated intentions, not commitments or a record of delivery.",
+    "place": "notes"
+   },
+   "matches": [
+    "\\bnot a commitment\\b",
+    "\\bnot a record of what\\b"
+   ]
+  },
+  {
+   "id": "M-15",
+   "type": "method",
+   "name": "perimeter_kept",
+   "description": "Counts, contracts and permits are not treated as a market perimeter, customer count, revenue or a profit and loss.",
+   "severity": "note",
+   "display": {
+    "text": "Counts, contracts and permits are not treated as a market perimeter, customer count, revenue or a profit and loss.",
+    "place": "notes"
+   },
+   "matches": [
+    "\\bis not a market perimeter\\b",
+    "\\bis not a customer count\\b",
+    "\\bnot treated as company revenue\\b",
+    "\\bnot a facility profit and loss\\b",
+    "\\bnot a multi-year shift\\b",
+    "\\bnot a repeat of the TAM total\\b"
+   ]
+  },
+  {
+   "id": "M-16",
+   "type": "method",
+   "name": "agent_label_not_evidence",
+   "description": "An agent's label or claim is not adopted without support in the evidence; an empty evidence cell is not support.",
+   "severity": "note",
+   "display": {
+    "text": "An agent's label or claim is not adopted without support in the evidence; an empty evidence cell is not support.",
+    "place": "notes"
+   },
+   "matches": [
+    "\\bnot adopted from an agent label\\b",
+    "\\bempty evidence cell is not support\\b",
+    "\\bthird-party sizing is not assumed\\b",
+    "\\bnot treated as a full benchmark\\b"
+   ]
+  },
+  {
+   "id": "M-17",
+   "type": "method",
+   "name": "not_a_recommendation",
+   "description": "Prepared for discussion; this report is not a recommendation to invest.",
+   "severity": "note",
+   "display": {
+    "text": "Prepared for discussion; this report is not a recommendation to invest.",
+    "place": "footer"
+   },
+   "matches": [
+    "\\bnot a recommendation to invest\\b"
+   ]
+  },
+  {
+   "id": "M-18",
+   "type": "method",
+   "name": "sensitivity_not_added",
+   "description": "Sensitivities rest on judgement and are not added to diligence EBITDA.",
+   "severity": "note",
+   "display": {
+    "text": "Sensitivities rest on judgement and are not added to diligence EBITDA.",
+    "place": "footer"
+   },
+   "matches": [
+    "\\bsensitivit(?:y|ies)\\b.{0,80}\\bnot added to\\b"
+   ]
+  },
+  {
+   "id": "M-19",
+   "type": "method",
+   "name": "required_to_go",
+   "description": "Required-to-go is plan less year-to-date; a net loss is not counted as delivery.",
+   "severity": "note",
+   "display": {
+    "text": "Required-to-go is plan less year-to-date; a net loss is not counted as delivery.",
+    "place": "notes"
+   },
+   "matches": [
+    "\\brequired-to-go uses\\b",
+    "\\bnever net loss as delivery\\b"
+   ]
+  },
+  {
+   "id": "M-20",
+   "type": "method",
+   "name": "waterfall_step",
+   "description": "A waterfall step is the difference between two figures, not a separate result.",
+   "severity": "note",
+   "display": {
+    "text": "A waterfall step is the difference between two figures, not a separate result.",
+    "place": "notes"
+   },
+   "matches": [
+    "^the step is the difference\\b"
+   ]
+  },
+  {
+   "id": "M-21",
+   "type": "method",
+   "name": "page_scope",
+   "description": "A series or column outside the page's scope is left off the exhibit and listed in the notes.",
+   "severity": "note",
+   "display": {
+    "text": "A series or column outside the page's scope is left off the exhibit and listed in the notes.",
+    "place": "notes"
+   },
+   "matches": [
+    "\\b(?:that|this) (?:column|series|row) is not on this (?:page|chart|exhibit)\\b"
+   ]
   }
  ],
+ "method_rule_policy": {
+  "places": [
+   "footer",
+   "notes",
+   "glossary"
+  ],
+  "observation_slots": {
+   "CDD": [
+    "title",
+    "subtitle",
+    "text",
+    "bullets"
+   ],
+   "FDD": [
+    "headline",
+    "observations"
+   ]
+  },
+  "exempt_archetypes": [
+   "cover",
+   "back_cover",
+   "disclaimer",
+   "contents",
+   "divider"
+  ],
+  "exempt_fdd_layouts": [
+   "cover",
+   "toc",
+   "glossary",
+   "request_table",
+   "ledger_table"
+  ],
+  "note": "Method rules fire where their sentences would have been; their display text goes to the footer, the slide notes or the glossary, once each.",
+  "skip_sentences_with_figures": true
+ },
  "record_classes": {
   "document": [
    "doc_id",
@@ -13324,8 +13998,1350 @@
   "glossary_term": [
    "term",
    "definition"
+  ],
+  "insight": [
+   "insight_id",
+   "schedule_id",
+   "kind (cause|comparison|trend|implication|contradiction|ask)",
+   "input_fact_ids",
+   "recipe_id",
+   "results (name, value, unit_type, currency)",
+   "materiality (amount, threshold, ratio, material)",
+   "grade (A|B|C, capped by the weakest input evidence tier)",
+   "finding_ids",
+   "request_ids",
+   "source_location_ids (inherited from the input facts)"
   ]
  },
+ "insight_kinds": [
+  {
+   "id": "cause",
+   "label": "Why a figure moved",
+   "binds_sentences": true,
+   "markers": [
+    "because",
+    "driven by",
+    "due to",
+    "as a result of",
+    "owing to",
+    "attributable to",
+    "explained by",
+    "led by",
+    "reflecting",
+    "reflects"
+   ]
+  },
+  {
+   "id": "comparison",
+   "label": "A figure against another source, period, segment or plan",
+   "binds_sentences": true,
+   "markers": [
+    "compared with",
+    "compared to",
+    "against",
+    "versus",
+    "vs",
+    "higher than",
+    "lower than",
+    "greater than",
+    "less than",
+    "ahead of",
+    "behind plan",
+    "behind budget",
+    "above plan",
+    "below plan",
+    "above budget",
+    "below budget",
+    "exceeds",
+    "exceeded",
+    "short of",
+    "variance"
+   ]
+  },
+  {
+   "id": "trend",
+   "label": "Direction of a figure over several periods",
+   "binds_sentences": true,
+   "markers": [
+    "grew",
+    "growth",
+    "increased",
+    "decreased",
+    "declined",
+    "rose",
+    "fell",
+    "up from",
+    "down from",
+    "cagr",
+    "year on year",
+    "year-on-year",
+    "year over year",
+    "year-over-year",
+    "expanded",
+    "contracted",
+    "improved",
+    "deteriorated"
+   ]
+  },
+  {
+   "id": "implication",
+   "label": "What a result means for value or the deal",
+   "binds_sentences": true,
+   "markers": [
+    "which means",
+    "implies",
+    "implying",
+    "therefore",
+    "suggests",
+    "indicates"
+   ]
+  },
+  {
+   "id": "contradiction",
+   "label": "Two sources or claims disagree",
+   "binds_sentences": true,
+   "markers": [
+    "contradicts",
+    "inconsistent with",
+    "does not match",
+    "differs from",
+    "conflicts with",
+    "does not reconcile"
+   ]
+  },
+  {
+   "id": "ask",
+   "label": "A question or document request raised by the evidence",
+   "binds_sentences": false,
+   "markers": []
+  }
+ ],
+ "insight_recipes": [
+  {
+   "id": "CMP-CHANGE",
+   "kinds": [
+    "comparison",
+    "trend",
+    "cause",
+    "implication"
+   ],
+   "inputs": [
+    "base",
+    "current"
+   ],
+   "outputs": [
+    {
+     "name": "change",
+     "expr": "current - base",
+     "unit": "INPUT"
+    },
+    {
+     "name": "change_pct",
+     "expr": "(current - base) / abs(base)",
+     "unit": "PERCENT"
+    }
+   ],
+   "note": "Change between two values of the same concept: two periods, two cases or two segments."
+  },
+  {
+   "id": "CMP-PLAN",
+   "kinds": [
+    "comparison",
+    "implication"
+   ],
+   "inputs": [
+    "actual",
+    "plan"
+   ],
+   "outputs": [
+    {
+     "name": "variance",
+     "expr": "actual - plan",
+     "unit": "INPUT"
+    },
+    {
+     "name": "variance_pct",
+     "expr": "(actual - plan) / abs(plan)",
+     "unit": "PERCENT"
+    }
+   ],
+   "note": "Actual against budget, forecast or management case for the same concept and period."
+  },
+  {
+   "id": "CMP-SOURCE",
+   "kinds": [
+    "comparison",
+    "contradiction"
+   ],
+   "inputs": [
+    "selected",
+    "other"
+   ],
+   "outputs": [
+    {
+     "name": "difference",
+     "expr": "other - selected",
+     "unit": "INPUT"
+    },
+    {
+     "name": "difference_pct",
+     "expr": "(other - selected) / abs(selected)",
+     "unit": "PERCENT"
+    }
+   ],
+   "note": "The chosen value against another source for the same figure."
+  },
+  {
+   "id": "CMP-SHARE",
+   "kinds": [
+    "comparison",
+    "implication"
+   ],
+   "inputs": [
+    "part",
+    "whole"
+   ],
+   "outputs": [
+    {
+     "name": "share",
+     "expr": "part / whole",
+     "unit": "PERCENT"
+    }
+   ],
+   "note": "A member or line as a share of its total."
+  },
+  {
+   "id": "CMP-RATIO",
+   "kinds": [
+    "comparison",
+    "trend",
+    "implication"
+   ],
+   "inputs": [
+    "numerator",
+    "denominator"
+   ],
+   "outputs": [
+    {
+     "name": "ratio",
+     "expr": "numerator / denominator",
+     "unit": "RATIO"
+    }
+   ],
+   "note": "One figure divided by another."
+  },
+  {
+   "id": "CMP-CAGR",
+   "kinds": [
+    "trend"
+   ],
+   "inputs": [
+    "first",
+    "last"
+   ],
+   "outputs": [
+    {
+     "name": "cagr",
+     "expr": "(last / first) ** (1 / years) - 1",
+     "unit": "PERCENT"
+    },
+    {
+     "name": "years",
+     "expr": "years",
+     "unit": "YEARS"
+    }
+   ],
+   "note": "Compound annual growth between the first and last period."
+  },
+  {
+   "id": "CMP-DRIVER",
+   "kinds": [
+    "cause"
+   ],
+   "inputs": [
+    "driver_base",
+    "driver_current",
+    "total_base",
+    "total_current"
+   ],
+   "outputs": [
+    {
+     "name": "driver_change",
+     "expr": "driver_current - driver_base",
+     "unit": "INPUT"
+    },
+    {
+     "name": "share_of_change",
+     "expr": "(driver_current - driver_base) / (total_current - total_base)",
+     "unit": "PERCENT"
+    }
+   ],
+   "note": "How much of a total's change one driver explains."
+  },
+  {
+   "id": "CMP-RATIO-TREND",
+   "kinds": [
+    "trend",
+    "comparison",
+    "cause"
+   ],
+   "inputs": [
+    "numerator_base",
+    "denominator_base",
+    "numerator_current",
+    "denominator_current"
+   ],
+   "outputs": [
+    {
+     "name": "ratio_base",
+     "expr": "numerator_base / denominator_base",
+     "unit": "PERCENT"
+    },
+    {
+     "name": "ratio_current",
+     "expr": "numerator_current / denominator_current",
+     "unit": "PERCENT"
+    },
+    {
+     "name": "change",
+     "expr": "numerator_current / denominator_current - numerator_base / denominator_base",
+     "unit": "PERCENT"
+    }
+   ],
+   "note": "Ratio of two concepts in two periods and its change in points (margins, conversion, take rates)."
+  },
+  {
+   "id": "CMP-PRICE-VOLUME",
+   "kinds": [
+    "cause",
+    "trend"
+   ],
+   "inputs": [
+    "value_base",
+    "volume_base",
+    "value_current",
+    "volume_current"
+   ],
+   "outputs": [
+    {
+     "name": "rate_base",
+     "expr": "value_base / volume_base",
+     "unit": "RATE"
+    },
+    {
+     "name": "rate_current",
+     "expr": "value_current / volume_current",
+     "unit": "RATE"
+    },
+    {
+     "name": "rate_change_pct",
+     "expr": "(value_current / volume_current) / (value_base / volume_base) - 1",
+     "unit": "PERCENT"
+    },
+    {
+     "name": "volume_change_pct",
+     "expr": "volume_current / volume_base - 1",
+     "unit": "PERCENT"
+    },
+    {
+     "name": "volume_effect",
+     "expr": "(volume_current - volume_base) * value_base / volume_base",
+     "unit": "FIRST"
+    },
+    {
+     "name": "rate_effect",
+     "expr": "(value_current / volume_current - value_base / volume_base) * volume_current",
+     "unit": "FIRST"
+    }
+   ],
+   "note": "Change in a value split into volume and rate (price or yield per unit). The two effects add to the change."
+  },
+  {
+   "id": "CMP-CONC",
+   "kinds": [
+    "comparison",
+    "implication"
+   ],
+   "inputs": [
+    "largest",
+    "total"
+   ],
+   "outputs": [
+    {
+     "name": "largest_share",
+     "expr": "largest / total",
+     "unit": "PERCENT"
+    },
+    {
+     "name": "rest",
+     "expr": "total - largest",
+     "unit": "INPUT"
+    },
+    {
+     "name": "rest_share",
+     "expr": "(total - largest) / total",
+     "unit": "PERCENT"
+    }
+   ],
+   "note": "Concentration: the largest member of a dimension against the total, with the rest shown without it."
+  },
+  {
+   "id": "CMP-EX-LARGEST",
+   "kinds": [
+    "comparison",
+    "implication",
+    "cause"
+   ],
+   "inputs": [
+    "largest_base",
+    "largest_current",
+    "total_base",
+    "total_current"
+   ],
+   "outputs": [
+    {
+     "name": "growth",
+     "expr": "total_current / total_base - 1",
+     "unit": "PERCENT"
+    },
+    {
+     "name": "growth_without_largest",
+     "expr": "(total_current - largest_current) / (total_base - largest_base) - 1",
+     "unit": "PERCENT"
+    },
+    {
+     "name": "difference",
+     "expr": "(total_current / total_base - 1) - ((total_current - largest_current) / (total_base - largest_base) - 1)",
+     "unit": "PERCENT"
+    }
+   ],
+   "note": "Growth of the total with and without the largest member of a dimension."
+  },
+  {
+   "id": "CMP-TREE-DRIVER",
+   "kinds": [
+    "cause"
+   ],
+   "inputs": [
+    "driver_base",
+    "driver_current",
+    "total_base",
+    "total_current"
+   ],
+   "params": [
+    "weight"
+   ],
+   "outputs": [
+    {
+     "name": "contribution",
+     "expr": "weight * (driver_current - driver_base)",
+     "unit": "INPUT"
+    },
+    {
+     "name": "share_of_change",
+     "expr": "weight * (driver_current - driver_base) / (total_current - total_base)",
+     "unit": "PERCENT"
+    }
+   ],
+   "note": "One child of a summation tree: its signed contribution to the parent's change."
+  },
+  {
+   "id": "CMP-RTG",
+   "kinds": [
+    "implication",
+    "comparison"
+   ],
+   "inputs": [
+    "ytd_actual",
+    "plan_full"
+   ],
+   "outputs": [
+    {
+     "name": "required_to_go",
+     "expr": "plan_full - ytd_actual",
+     "unit": "INPUT"
+    },
+    {
+     "name": "delivered_share",
+     "expr": "ytd_actual / plan_full",
+     "unit": "PERCENT"
+    },
+    {
+     "name": "run_rate_per_month",
+     "expr": "ytd_actual / months_elapsed",
+     "unit": "INPUT"
+    },
+    {
+     "name": "required_per_month",
+     "expr": "(plan_full - ytd_actual) / months_remaining",
+     "unit": "INPUT"
+    },
+    {
+     "name": "required_uplift",
+     "expr": "((plan_full - ytd_actual) / months_remaining) / (ytd_actual / months_elapsed) - 1",
+     "unit": "PERCENT"
+    }
+   ],
+   "note": "Plan for the full year against year-to-date actual: what the remaining months must deliver."
+  },
+  {
+   "id": "CMP-MOMENTUM",
+   "kinds": [
+    "implication",
+    "trend"
+   ],
+   "inputs": [
+    "prior_ytd",
+    "ytd",
+    "prior_full",
+    "plan_full"
+   ],
+   "outputs": [
+    {
+     "name": "ytd_growth",
+     "expr": "ytd / prior_ytd - 1",
+     "unit": "PERCENT"
+    },
+    {
+     "name": "plan_growth",
+     "expr": "plan_full / prior_full - 1",
+     "unit": "PERCENT"
+    },
+    {
+     "name": "momentum_gap",
+     "expr": "(ytd / prior_ytd - 1) - (plan_full / prior_full - 1)",
+     "unit": "PERCENT"
+    },
+    {
+     "name": "momentum_full",
+     "expr": "prior_full * ytd / prior_ytd",
+     "unit": "INPUT"
+    },
+    {
+     "name": "momentum_vs_plan",
+     "expr": "prior_full * ytd / prior_ytd - plan_full",
+     "unit": "INPUT"
+    }
+   ],
+   "note": "Momentum case: the prior full year grown at the year-to-date rate, against plan."
+  },
+  {
+   "id": "CMP-ASSUME",
+   "kinds": [
+    "comparison",
+    "contradiction",
+    "implication"
+   ],
+   "inputs": [
+    "assumed",
+    "actual"
+   ],
+   "outputs": [
+    {
+     "name": "gap",
+     "expr": "actual - assumed",
+     "unit": "INPUT"
+    },
+    {
+     "name": "gap_pct",
+     "expr": "(actual - assumed) / abs(assumed)",
+     "unit": "PERCENT"
+    }
+   ],
+   "note": "A model assumption (price, volume, rate) against the billed or observed value."
+  },
+  {
+   "id": "CMP-SENS",
+   "kinds": [
+    "implication"
+   ],
+   "inputs": [
+    "base"
+   ],
+   "params": [
+    "shock"
+   ],
+   "outputs": [
+    {
+     "name": "impact",
+     "expr": "base * shock",
+     "unit": "INPUT"
+    },
+    {
+     "name": "flexed",
+     "expr": "base * (1 + shock)",
+     "unit": "INPUT"
+    }
+   ],
+   "note": "Sensitivity of a value that is linear in one assumption, flexed by the configured shock."
+  },
+  {
+   "id": "CMP-MULTIPLE-TREND",
+   "kinds": [
+    "trend",
+    "comparison"
+   ],
+   "inputs": [
+    "numerator_base",
+    "denominator_base",
+    "numerator_current",
+    "denominator_current"
+   ],
+   "outputs": [
+    {
+     "name": "multiple_base",
+     "expr": "numerator_base / denominator_base",
+     "unit": "MULTIPLE"
+    },
+    {
+     "name": "multiple_current",
+     "expr": "numerator_current / denominator_current",
+     "unit": "MULTIPLE"
+    },
+    {
+     "name": "change",
+     "expr": "numerator_current / denominator_current - numerator_base / denominator_base",
+     "unit": "MULTIPLE"
+    }
+   ],
+   "note": "A cover or multiple (current ratio, leverage, rent cover) in two periods and its change."
+  },
+  {
+   "id": "CMP-GROW-BY",
+   "kinds": [
+    "implication"
+   ],
+   "inputs": [
+    "base",
+    "rate"
+   ],
+   "outputs": [
+    {
+     "name": "grown",
+     "expr": "base * (1 + rate)",
+     "unit": "FIRST"
+    },
+    {
+     "name": "increase",
+     "expr": "base * rate",
+     "unit": "FIRST"
+    }
+   ],
+   "note": "A value after a stated rate is applied (rent escalator, price uplift, indexation)."
+  },
+  {
+   "id": "CMP-IMPLIED-MULTIPLE",
+   "kinds": [
+    "comparison",
+    "contradiction"
+   ],
+   "inputs": [
+    "value",
+    "base",
+    "stated"
+   ],
+   "outputs": [
+    {
+     "name": "implied",
+     "expr": "value / base",
+     "unit": "MULTIPLE"
+    },
+    {
+     "name": "gap",
+     "expr": "value / base - stated",
+     "unit": "MULTIPLE"
+    },
+    {
+     "name": "gap_pct",
+     "expr": "(value / base - stated) / abs(stated)",
+     "unit": "PERCENT"
+    }
+   ],
+   "note": "A multiple implied by a value and its base against the multiple stated for it."
+  },
+  {
+   "id": "CMP-GROWTH-VS-MARKET",
+   "kinds": [
+    "comparison",
+    "trend"
+   ],
+   "inputs": [
+    "company_first",
+    "market_first",
+    "company_last",
+    "market_last"
+   ],
+   "outputs": [
+    {
+     "name": "company_cagr",
+     "expr": "(company_last / company_first) ** (1 / years) - 1",
+     "unit": "PERCENT"
+    },
+    {
+     "name": "market_cagr",
+     "expr": "(market_last / market_first) ** (1 / years) - 1",
+     "unit": "PERCENT"
+    },
+    {
+     "name": "outperformance",
+     "expr": "(company_last / company_first) ** (1 / years) - (market_last / market_first) ** (1 / years)",
+     "unit": "PERCENT"
+    },
+    {
+     "name": "share_first",
+     "expr": "company_first / market_first",
+     "unit": "PERCENT"
+    },
+    {
+     "name": "share_last",
+     "expr": "company_last / market_last",
+     "unit": "PERCENT"
+    },
+    {
+     "name": "years",
+     "expr": "years",
+     "unit": "YEARS"
+    }
+   ],
+   "note": "Company growth against market growth over the same years, with the implied share at each end."
+  },
+  {
+   "id": "CMP-EXPOSURE",
+   "kinds": [
+    "implication",
+    "comparison"
+   ],
+   "inputs": [
+    "share",
+    "base"
+   ],
+   "outputs": [
+    {
+     "name": "exposed",
+     "expr": "share * base",
+     "unit": "LAST"
+    },
+    {
+     "name": "rest_share",
+     "expr": "1 - share",
+     "unit": "PERCENT"
+    }
+   ],
+   "note": "The part of a value exposed to a stated share (switching intent, a payer, a contract type)."
+  },
+  {
+   "id": "CMP-ASK",
+   "kinds": [
+    "ask"
+   ],
+   "inputs": [],
+   "outputs": [],
+   "note": "No computation. An ask links the request it raises."
+  },
+  {
+   "id": "CMP-FACILITY-EXCEPTION",
+   "kinds": [
+    "comparison",
+    "contradiction"
+   ],
+   "inputs": [
+    "base",
+    "current"
+   ],
+   "outputs": [
+    {
+     "name": "change",
+     "expr": "current - base",
+     "unit": "INPUT"
+    },
+    {
+     "name": "change_pct",
+     "expr": "(current - base) / abs(base)",
+     "unit": "PERCENT"
+    }
+   ],
+   "note": "Facility balance against the reconciled balance."
+  },
+  {
+   "id": "CMP-LEASE-COVER",
+   "kinds": [
+    "comparison"
+   ],
+   "inputs": [
+    "base",
+    "current"
+   ],
+   "outputs": [
+    {
+     "name": "change",
+     "expr": "current - base",
+     "unit": "INPUT"
+    },
+    {
+     "name": "change_pct",
+     "expr": "(current - base) / abs(base)",
+     "unit": "PERCENT"
+    }
+   ],
+   "note": "Contractual rent against rent expense."
+  },
+  {
+   "id": "CMP-CAP-DILUTION",
+   "kinds": [
+    "comparison"
+   ],
+   "inputs": [
+    "base",
+    "current"
+   ],
+   "outputs": [
+    {
+     "name": "change",
+     "expr": "current - base",
+     "unit": "INPUT"
+    },
+    {
+     "name": "change_pct",
+     "expr": "(current - base) / abs(base)",
+     "unit": "PERCENT"
+    }
+   ],
+   "note": "Issued shares against fully diluted shares."
+  },
+  {
+   "id": "CMP-ASSET-TIE",
+   "kinds": [
+    "comparison",
+    "contradiction"
+   ],
+   "inputs": [
+    "base",
+    "current"
+   ],
+   "outputs": [
+    {
+     "name": "change",
+     "expr": "current - base",
+     "unit": "INPUT"
+    },
+    {
+     "name": "change_pct",
+     "expr": "(current - base) / abs(base)",
+     "unit": "PERCENT"
+    }
+   ],
+   "note": "Asset-register carrying value against the balance sheet."
+  }
+ ],
+ "insight_policy": {
+  "statuses_usable_as_input": [
+   "SELECTED",
+   "DERIVED",
+   "COMPARATIVE"
+  ],
+  "variables": {
+   "years": "Years between the period_end of the first and the last input.",
+   "months_elapsed": "months_covered of the first input.",
+   "months_remaining": "months_covered of the last input less months_covered of the first."
+  },
+  "units": {
+   "INPUT": "Same unit and currency as the inputs; the inputs must share them.",
+   "FIRST": "Unit and currency of the first input.",
+   "LAST": "Unit and currency of the last input.",
+   "RATE": "CURRENCY_PER_UNIT in the first input's currency when it is a currency, else RATIO.",
+   "CURRENCY": "CURRENCY in the currency of the first input that has one (also CURRENCY_PER_UNIT)."
+  },
+  "materiality": {
+   "schedule_id": "FDD-01",
+   "concept_id": "qoe.materiality_threshold",
+   "amount": "Largest absolute currency result, else the largest absolute currency input.",
+   "fallback_pct_of_ebitda": 0.05,
+   "fallback_concept_id": "fin.pl.ebitda"
+  },
+  "recompute_tolerance": {
+   "abs_tol": 1e-09,
+   "rel_tol": 1e-09
+  },
+  "params": "A recipe that lists params takes them from the comparison config (or the selector) and stores them on the insight."
+ },
+ "comparison_policy": {
+  "actual_bases": [
+   "ACTUAL"
+  ],
+  "plan_bases": [
+   "BUDGET",
+   "FORECAST",
+   "MGMT_CASE"
+  ],
+  "observed_bases": [
+   "ACTUAL",
+   "ADJUSTED",
+   "MARKET_ESTIMATE",
+   "SURVEY"
+  ],
+  "statuses": [
+   "SELECTED",
+   "DERIVED"
+  ],
+  "second_source_statuses": [
+   "COMPARATIVE"
+  ],
+  "entity_preference": [
+   "CONSOLIDATED"
+  ],
+  "total_view_preference": [
+   "REPORTED",
+   "MANAGEMENT",
+   "DILIGENCE",
+   "ADVISER",
+   "CIM",
+   "PRO_FORMA"
+  ],
+  "latest_period_types": {
+   "duration": [
+    "FY",
+    "LTM",
+    "YTD"
+   ],
+   "instant": [
+    "AS_AT"
+   ],
+   "none": [
+    "POINT",
+    "FY",
+    "AS_AT"
+   ]
+  },
+  "default_top": 3,
+  "split_dimension_token": "split",
+  "largest_member_token": "LARGEST",
+  "plan_basis_token": "PLAN",
+  "spec_keys": [
+   "id",
+   "recipe",
+   "kind",
+   "select",
+   "concept",
+   "concepts",
+   "dimension",
+   "members",
+   "bases",
+   "top",
+   "params"
+  ],
+  "role_keys": [
+   "concept",
+   "bases",
+   "dimension",
+   "member"
+  ],
+  "note": "Comparisons name recipes, selectors, concepts, dimensions and closed members only. Numbers appear only in params and top."
+ },
+ "comparison_selectors": [
+  {
+   "id": "FY_LAST_TWO",
+   "slots": [
+    "earlier",
+    "later"
+   ],
+   "args": [
+    "concept",
+    "bases"
+   ],
+   "note": "The two latest fiscal years (fiscal year-end balances for instant concepts)."
+  },
+  {
+   "id": "FY_PRIOR_TWO",
+   "slots": [
+    "earlier",
+    "later"
+   ],
+   "args": [
+    "concept",
+    "bases"
+   ],
+   "note": "The fiscal year before the latest and the year before that."
+  },
+  {
+   "id": "FY_FIRST_LAST",
+   "slots": [
+    "first",
+    "last"
+   ],
+   "args": [
+    "concept",
+    "bases"
+   ],
+   "note": "The first and the latest fiscal year on record."
+  },
+  {
+   "id": "YTD_VS_PRIOR_YTD",
+   "slots": [
+    "prior_ytd",
+    "ytd"
+   ],
+   "args": [
+    "concept",
+    "bases"
+   ],
+   "note": "Latest year to date against the same months of the prior year."
+  },
+  {
+   "id": "LTM_VS_FY",
+   "slots": [
+    "fy",
+    "ltm"
+   ],
+   "args": [
+    "concept",
+    "bases"
+   ],
+   "note": "Latest LTM against the latest fiscal year, when the LTM ends later."
+  },
+  {
+   "id": "AS_AT_YOY",
+   "slots": [
+    "year_ago",
+    "latest"
+   ],
+   "args": [
+    "concept",
+    "bases"
+   ],
+   "note": "Latest month-end balance against the balance twelve months earlier."
+  },
+  {
+   "id": "ACTUAL_VS_PLAN_FY",
+   "slots": [
+    "actual",
+    "plan"
+   ],
+   "args": [
+    "concept",
+    "bases"
+   ],
+   "note": "Latest fiscal year actual against the plan for the same year."
+  },
+  {
+   "id": "ACTUAL_VS_PLAN_YTD",
+   "slots": [
+    "actual",
+    "plan"
+   ],
+   "args": [
+    "concept",
+    "bases"
+   ],
+   "note": "Latest year-to-date actual against the plan for the same months."
+  },
+  {
+   "id": "ACTUAL_TO_PLAN_END",
+   "slots": [
+    "latest_actual",
+    "last_plan"
+   ],
+   "args": [
+    "concept",
+    "bases"
+   ],
+   "note": "Latest actual fiscal year to the last plan year."
+  },
+  {
+   "id": "YTD_VS_PLAN_FY",
+   "slots": [
+    "ytd_actual",
+    "plan_full"
+   ],
+   "args": [
+    "concept",
+    "bases"
+   ],
+   "note": "Year-to-date actual against the plan for the fiscal year it falls in."
+  },
+  {
+   "id": "MOMENTUM",
+   "slots": [
+    "prior_ytd",
+    "ytd",
+    "prior_full",
+    "plan_full"
+   ],
+   "args": [
+    "concept",
+    "bases"
+   ],
+   "note": "Year to date, prior year to date, prior full year and the current plan year."
+  },
+  {
+   "id": "RATIO_FY_LAST_TWO",
+   "slots": [
+    "numerator_earlier",
+    "denominator_earlier",
+    "numerator_later",
+    "denominator_later"
+   ],
+   "args": [
+    "concepts",
+    "bases"
+   ],
+   "note": "Two concepts in the two latest fiscal years they share."
+  },
+  {
+   "id": "RATIO_YTD_VS_PRIOR_YTD",
+   "slots": [
+    "numerator_prior",
+    "denominator_prior",
+    "numerator_ytd",
+    "denominator_ytd"
+   ],
+   "args": [
+    "concepts",
+    "bases"
+   ],
+   "note": "Two concepts year to date and in the same months of the prior year."
+  },
+  {
+   "id": "MEMBER_CHANGE_FY_LAST_TWO",
+   "slots": [
+    "member_earlier",
+    "member_later",
+    "total_earlier",
+    "total_later"
+   ],
+   "args": [
+    "concept",
+    "dimension",
+    "bases",
+    "top"
+   ],
+   "note": "Each member of a dimension in the two latest fiscal years, with the total; the members that moved most."
+  },
+  {
+   "id": "TREE_CHANGE_FY_LAST_TWO",
+   "slots": [
+    "child_earlier",
+    "child_later",
+    "parent_earlier",
+    "parent_later"
+   ],
+   "args": [
+    "concept",
+    "bases",
+    "top"
+   ],
+   "params": [
+    "weight"
+   ],
+   "note": "Each child of the concept's summation tree in the two latest fiscal years; the children that moved most. The child's tree weight is passed as a param."
+  },
+  {
+   "id": "LARGEST_MEMBER_LATEST",
+   "slots": [
+    "largest",
+    "total"
+   ],
+   "args": [
+    "concept",
+    "dimension",
+    "bases"
+   ],
+   "note": "The largest member of a dimension in the latest period, with the total."
+  },
+  {
+   "id": "LARGEST_MEMBER_FY_LAST_TWO",
+   "slots": [
+    "largest_earlier",
+    "largest_later",
+    "total_earlier",
+    "total_later"
+   ],
+   "args": [
+    "concept",
+    "dimension",
+    "bases"
+   ],
+   "note": "The member that is largest in the latest fiscal year, and the total, in the two latest fiscal years."
+  },
+  {
+   "id": "LARGEST_MEMBER_TREND",
+   "slots": [
+    "largest_earlier",
+    "largest_later"
+   ],
+   "args": [
+    "concept",
+    "dimension",
+    "bases"
+   ],
+   "note": "The member that is largest in the latest period, in the two latest periods."
+  },
+  {
+   "id": "MEMBER_VS_MEMBER",
+   "slots": [
+    "first_member",
+    "second_member"
+   ],
+   "args": [
+    "concept",
+    "dimension",
+    "members",
+    "bases"
+   ],
+   "note": "Two named members of a closed dimension in the latest period that has both."
+  },
+  {
+   "id": "SOURCE_COMPARATIVE_LATEST",
+   "slots": [
+    "selected",
+    "comparative"
+   ],
+   "args": [
+    "concept",
+    "bases",
+    "top"
+   ],
+   "note": "The latest selected figure against each second-source figure for the same key."
+  },
+  {
+   "id": "CONCEPTS_LATEST",
+   "slots": "one per role in concepts",
+   "args": [
+    "concepts"
+   ],
+   "note": "The latest figure for each role. A role is a concept id or {concept, bases, dimension, member}; member LARGEST takes the largest member."
+  },
+  {
+   "id": "LATEST",
+   "slots": [
+    "latest"
+   ],
+   "args": [
+    "concept",
+    "bases"
+   ],
+   "note": "The latest figure for the concept."
+  },
+  {
+   "id": "BASIS_VS_ACTUAL",
+   "slots": [
+    "actual",
+    "other"
+   ],
+   "args": [
+    "concept",
+    "bases"
+   ],
+   "note": "Actual against the same concept on another basis (pro forma, adjusted) in the latest period that has both; bases names the other basis."
+  },
+  {
+   "id": "FM_LATEST_VS_YEAR_AGO",
+   "slots": [
+    "year_ago",
+    "latest"
+   ],
+   "args": [
+    "concept",
+    "bases"
+   ],
+   "note": "The latest month against the same month a year earlier."
+  },
+  {
+   "id": "FM_LATEST_VS_PRIOR",
+   "slots": [
+    "prior",
+    "latest"
+   ],
+   "args": [
+    "concept",
+    "bases"
+   ],
+   "note": "The latest month against the month before."
+  },
+  {
+   "id": "MONTHLY_RANGE_LTM",
+   "slots": [
+    "lowest",
+    "highest"
+   ],
+   "args": [
+    "concept",
+    "bases"
+   ],
+   "note": "The lowest and the highest month in the twelve months to the latest (seasonality)."
+  },
+  {
+   "id": "PAIR_FY_FIRST_LAST",
+   "slots": [
+    "first_concept_first",
+    "second_concept_first",
+    "first_concept_last",
+    "second_concept_last"
+   ],
+   "args": [
+    "concepts",
+    "bases"
+   ],
+   "note": "Two concepts in the first and the last fiscal year they share."
+  },
+  {
+   "id": "TREE_LARGEST_CHILD_LATEST",
+   "slots": [
+    "largest_child",
+    "parent"
+   ],
+   "args": [
+    "concept",
+    "bases"
+   ],
+   "note": "The largest child of the concept's summation tree in the latest fiscal year, with the parent."
+  }
+ ],
+ "comparison_reason_codes": [
+  {
+   "code": "NO_INPUT",
+   "meaning": "No usable fact for a concept the comparison needs."
+  },
+  {
+   "code": "ONE_PERIOD",
+   "meaning": "Only one period is on record; there is nothing to compare it with."
+  },
+  {
+   "code": "NO_PRIOR_PERIOD",
+   "meaning": "The matching prior period is not on record."
+  },
+  {
+   "code": "SAME_PERIOD",
+   "meaning": "The two periods coincide, so the comparison says nothing."
+  },
+  {
+   "code": "NO_PLAN",
+   "meaning": "No plan, budget or management case figure for the period."
+  },
+  {
+   "code": "NO_MEMBERS",
+   "meaning": "The concept is not split by the dimension."
+  },
+  {
+   "code": "NO_SECOND_SOURCE",
+   "meaning": "No second source for the figure."
+  },
+  {
+   "code": "NO_TREE",
+   "meaning": "The concept has no summation tree, or none of its children are on record for both periods."
+  },
+  {
+   "code": "NO_BASIS",
+   "meaning": "No figure on the compared basis (pro forma, adjusted) for a period that has an actual."
+  },
+  {
+   "code": "NOT_RECONCILED",
+   "meaning": "The parts on record do not add up to the movement in the total."
+  },
+  {
+   "code": "NOT_COMPUTABLE",
+   "meaning": "Inputs are on record but the recipe has no value (zero base, mixed units)."
+  }
+ ],
  "record_field_synonyms": {
   "facility": {
    "facility_id": [
@@ -13564,12 +15580,40 @@
    "purpose": "Which periods, sources, bases and evidence tiers the work rests on.",
    "all_concepts": [
     "qoe.materiality_threshold"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-01.materiality_to_ebitda",
+     "recipe": "CMP-RATIO",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "qoe.materiality_threshold",
+      "fin.pl.ebitda"
+     ]
+    },
+    {
+     "id": "FDD-01.materiality_to_revenue",
+     "recipe": "CMP-RATIO",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "qoe.materiality_threshold",
+      "fin.pl.revenue"
+     ]
+    }
    ]
   },
   {
    "id": "FDD-02",
    "name": "Summary financials and KPIs",
    "report": "FDD",
+   "lead_concepts": [
+    "fin.pl.revenue",
+    "fin.pl.ebitda",
+    "fin.pl.net_income",
+    "fin.pl.opex"
+   ],
    "completeness_weight": 3,
    "required_periods": [
     "ALL_FY_ACTUAL",
@@ -13612,6 +15656,81 @@
     "fin.pl.revenue",
     "fin.pl.revenue_gross",
     "fin.pl.sales_discounts"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-02.revenue_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "FDD-02.ebitda_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.pl.ebitda"
+    },
+    {
+     "id": "FDD-02.gross_margin_trend",
+     "recipe": "CMP-RATIO-TREND",
+     "kind": "trend",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.pl.gross_profit",
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "FDD-02.ebitda_margin_trend",
+     "recipe": "CMP-RATIO-TREND",
+     "kind": "trend",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.pl.ebitda",
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "FDD-02.cash_conversion",
+     "recipe": "CMP-RATIO",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "fin.cf.operating",
+      "fin.pl.ebitda"
+     ]
+    },
+    {
+     "id": "FDD-02.ltm_vs_fy",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "LTM_VS_FY",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "FDD-02.opex_drivers",
+     "recipe": "CMP-TREE-DRIVER",
+     "kind": "cause",
+     "select": "TREE_CHANGE_FY_LAST_TWO",
+     "concept": "fin.pl.opex",
+     "top": 3
+    },
+    {
+     "id": "FDD-02.opex_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.pl.opex"
+    },
+    {
+     "id": "FDD-02.net_income_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.pl.net_income"
+    }
    ]
   },
   {
@@ -13650,6 +15769,110 @@
     "fin.pl.non_operating.other",
     "fin.pl.non_operating.preferred_dividend_accrual",
     "qoe.adjustment_amount"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-03.adjusted_vs_reported",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "fin.pl.ebitda",
+     "dimension": "view",
+     "members": [
+      "REPORTED",
+      "DILIGENCE"
+     ],
+     "bases": [
+      "ACTUAL",
+      "ADJUSTED"
+     ]
+    },
+    {
+     "id": "FDD-03.management_vs_diligence",
+     "recipe": "CMP-SOURCE",
+     "kind": "contradiction",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "fin.pl.ebitda",
+     "dimension": "view",
+     "members": [
+      "MANAGEMENT",
+      "DILIGENCE"
+     ],
+     "bases": [
+      "ACTUAL",
+      "ADJUSTED"
+     ]
+    },
+    {
+     "id": "FDD-03.adjusted_vs_actual",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "BASIS_VS_ACTUAL",
+     "concept": "fin.pl.ebitda",
+     "bases": [
+      "ADJUSTED"
+     ]
+    },
+    {
+     "id": "FDD-03.adjustments_to_ebitda",
+     "recipe": "CMP-RATIO",
+     "kind": "implication",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "qoe.adjustment_amount",
+       "bases": [
+        "ADJUSTED",
+        "ACTUAL"
+       ]
+      },
+      "fin.pl.ebitda"
+     ]
+    },
+    {
+     "id": "FDD-03.largest_adjustment",
+     "recipe": "CMP-CONC",
+     "kind": "comparison",
+     "select": "LARGEST_MEMBER_LATEST",
+     "concept": "qoe.adjustment_amount",
+     "dimension": "adjustment",
+     "bases": [
+      "ADJUSTED",
+      "ACTUAL"
+     ]
+    },
+    {
+     "id": "FDD-03.non_operating_drivers",
+     "recipe": "CMP-TREE-DRIVER",
+     "kind": "cause",
+     "select": "TREE_CHANGE_FY_LAST_TWO",
+     "concept": "fin.pl.non_operating",
+     "top": 3
+    },
+    {
+     "id": "FDD-03.net_income_to_ebitda",
+     "recipe": "CMP-RATIO-TREND",
+     "kind": "trend",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.pl.net_income",
+      "fin.pl.ebitda"
+     ]
+    },
+    {
+     "id": "FDD-03.ebitda_ltm_vs_fy",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "LTM_VS_FY",
+     "concept": "fin.pl.ebitda"
+    },
+    {
+     "id": "FDD-03.net_income_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.pl.net_income"
+    }
    ]
   },
   {
@@ -13677,6 +15900,88 @@
     "fin.pl.ebitda",
     "qoe.adjustment_amount",
     "qoe.sensitivity_amount"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-04.downside_case",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "fin.pl.ebitda",
+     "dimension": "scenario",
+     "members": [
+      "BASE",
+      "DOWNSIDE"
+     ],
+     "bases": [
+      "ACTUAL",
+      "MGMT_CASE",
+      "FORECAST",
+      "ADJUSTED",
+      "PRO_FORMA"
+     ]
+    },
+    {
+     "id": "FDD-04.upside_case",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "fin.pl.ebitda",
+     "dimension": "scenario",
+     "members": [
+      "BASE",
+      "UPSIDE"
+     ],
+     "bases": [
+      "ACTUAL",
+      "MGMT_CASE",
+      "FORECAST",
+      "ADJUSTED",
+      "PRO_FORMA"
+     ]
+    },
+    {
+     "id": "FDD-04.largest_sensitivity",
+     "recipe": "CMP-SHARE",
+     "kind": "implication",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "qoe.sensitivity_amount",
+       "dimension": "sensitivity",
+       "member": "LARGEST",
+       "bases": [
+        "ADJUSTED",
+        "ACTUAL"
+       ]
+      },
+      "fin.pl.ebitda"
+     ]
+    },
+    {
+     "id": "FDD-04.ebitda_shock",
+     "recipe": "CMP-SENS",
+     "kind": "implication",
+     "select": "LATEST",
+     "concept": "fin.pl.ebitda",
+     "params": {
+      "shock": -0.1
+     }
+    },
+    {
+     "id": "FDD-04.leverage_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "drv.leverage"
+    },
+    {
+     "id": "FDD-04.rent_cover_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "drv.rent_cover"
+    }
    ]
   },
   {
@@ -13701,6 +16006,62 @@
     "fin.pl.ebitda",
     "fin.pl.revenue",
     "qoe.adjustment_amount"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-05.pro_forma_ebitda_view",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "fin.pl.ebitda",
+     "dimension": "view",
+     "members": [
+      "REPORTED",
+      "PRO_FORMA"
+     ],
+     "bases": [
+      "ACTUAL",
+      "PRO_FORMA",
+      "ADJUSTED"
+     ]
+    },
+    {
+     "id": "FDD-05.pro_forma_ebitda",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "BASIS_VS_ACTUAL",
+     "concept": "fin.pl.ebitda",
+     "bases": [
+      "PRO_FORMA"
+     ]
+    },
+    {
+     "id": "FDD-05.pro_forma_revenue",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "BASIS_VS_ACTUAL",
+     "concept": "fin.pl.revenue",
+     "bases": [
+      "PRO_FORMA"
+     ]
+    },
+    {
+     "id": "FDD-05.adjustments_to_ebitda",
+     "recipe": "CMP-RATIO",
+     "kind": "implication",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "qoe.adjustment_amount",
+       "bases": [
+        "PRO_FORMA",
+        "ADJUSTED",
+        "ACTUAL"
+       ]
+      },
+      "fin.pl.ebitda"
+     ]
+    }
    ]
   },
   {
@@ -13781,6 +16142,86 @@
     "fin.pl.revenue",
     "fin.pl.revenue_gross",
     "fin.pl.sales_discounts"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-06.revenue_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "FDD-06.gross_profit_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.pl.gross_profit"
+    },
+    {
+     "id": "FDD-06.operating_income_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.pl.operating_income"
+    },
+    {
+     "id": "FDD-06.net_income_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.pl.net_income"
+    },
+    {
+     "id": "FDD-06.net_margin_trend",
+     "recipe": "CMP-RATIO-TREND",
+     "kind": "trend",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.pl.net_income",
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "FDD-06.discount_trend",
+     "recipe": "CMP-RATIO-TREND",
+     "kind": "trend",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.pl.sales_discounts",
+      "fin.pl.revenue_gross"
+     ]
+    },
+    {
+     "id": "FDD-06.cost_of_sales_drivers",
+     "recipe": "CMP-TREE-DRIVER",
+     "kind": "cause",
+     "select": "TREE_CHANGE_FY_LAST_TWO",
+     "concept": "fin.pl.cost_of_sales",
+     "top": 3
+    },
+    {
+     "id": "FDD-06.opex_drivers",
+     "recipe": "CMP-TREE-DRIVER",
+     "kind": "cause",
+     "select": "TREE_CHANGE_FY_LAST_TWO",
+     "concept": "fin.pl.opex",
+     "top": 3
+    },
+    {
+     "id": "FDD-06.revenue_ytd",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "YTD_VS_PRIOR_YTD",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "FDD-06.net_income_ytd",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "YTD_VS_PRIOR_YTD",
+     "concept": "fin.pl.net_income"
+    }
    ]
   },
   {
@@ -13812,6 +16253,75 @@
     "kpi.concentration_top_n_pct",
     "kpi.contracted_revenue_pct",
     "kpi.customer_revenue"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-07.revenue_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "FDD-07.revenue_cagr",
+     "recipe": "CMP-CAGR",
+     "kind": "trend",
+     "select": "FY_FIRST_LAST",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "FDD-07.revenue_ytd",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "YTD_VS_PRIOR_YTD",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "FDD-07.segment_drivers",
+     "recipe": "CMP-DRIVER",
+     "kind": "cause",
+     "select": "MEMBER_CHANGE_FY_LAST_TWO",
+     "concept": "fin.pl.revenue",
+     "dimension": [
+      "split",
+      "segment",
+      "product",
+      "geography",
+      "site"
+     ],
+     "top": 3
+    },
+    {
+     "id": "FDD-07.customer_concentration",
+     "recipe": "CMP-CONC",
+     "kind": "comparison",
+     "select": "LARGEST_MEMBER_LATEST",
+     "concept": "fin.pl.revenue",
+     "dimension": [
+      "customer",
+      "customer_type"
+     ]
+    },
+    {
+     "id": "FDD-07.growth_without_largest",
+     "recipe": "CMP-EX-LARGEST",
+     "kind": "comparison",
+     "select": "LARGEST_MEMBER_FY_LAST_TWO",
+     "concept": "fin.pl.revenue",
+     "dimension": [
+      "customer",
+      "split",
+      "segment"
+     ]
+    },
+    {
+     "id": "FDD-07.second_source",
+     "recipe": "CMP-SOURCE",
+     "kind": "contradiction",
+     "select": "SOURCE_COMPARATIVE_LATEST",
+     "concept": "fin.pl.revenue",
+     "top": 1
+    }
    ]
   },
   {
@@ -13900,6 +16410,81 @@
     "sec.rc.routes_per_week",
     "sec.rc.tons_collected",
     "sec.rc.vehicles"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-08.cost_of_sales_ratio",
+     "recipe": "CMP-RATIO-TREND",
+     "kind": "trend",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.pl.cost_of_sales",
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "FDD-08.opex_ratio",
+     "recipe": "CMP-RATIO-TREND",
+     "kind": "trend",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.pl.opex",
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "FDD-08.labour_ratio",
+     "recipe": "CMP-RATIO-TREND",
+     "kind": "trend",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.pl.opex.labour",
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "FDD-08.gross_margin_ytd",
+     "recipe": "CMP-RATIO-TREND",
+     "kind": "trend",
+     "select": "RATIO_YTD_VS_PRIOR_YTD",
+     "concepts": [
+      "fin.pl.gross_profit",
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "FDD-08.cost_of_sales_drivers",
+     "recipe": "CMP-TREE-DRIVER",
+     "kind": "cause",
+     "select": "TREE_CHANGE_FY_LAST_TWO",
+     "concept": "fin.pl.cost_of_sales",
+     "top": 3
+    },
+    {
+     "id": "FDD-08.opex_drivers",
+     "recipe": "CMP-TREE-DRIVER",
+     "kind": "cause",
+     "select": "TREE_CHANGE_FY_LAST_TWO",
+     "concept": "fin.pl.opex",
+     "top": 3
+    },
+    {
+     "id": "FDD-08.largest_opex_line",
+     "recipe": "CMP-CONC",
+     "kind": "comparison",
+     "select": "TREE_LARGEST_CHILD_LATEST",
+     "concept": "fin.pl.opex"
+    },
+    {
+     "id": "FDD-08.revenue_per_fte",
+     "recipe": "CMP-PRICE-VOLUME",
+     "kind": "cause",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.pl.revenue",
+      "ops.fte"
+     ]
+    }
    ]
   },
   {
@@ -13927,6 +16512,74 @@
     "fin.pl.net_income",
     "fin.pl.opex",
     "fin.pl.revenue"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-09.revenue_ytd",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "YTD_VS_PRIOR_YTD",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "FDD-09.gross_profit_ytd",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "YTD_VS_PRIOR_YTD",
+     "concept": "fin.pl.gross_profit"
+    },
+    {
+     "id": "FDD-09.ebitda_ytd",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "YTD_VS_PRIOR_YTD",
+     "concept": "fin.pl.ebitda"
+    },
+    {
+     "id": "FDD-09.gross_margin_ytd",
+     "recipe": "CMP-RATIO-TREND",
+     "kind": "trend",
+     "select": "RATIO_YTD_VS_PRIOR_YTD",
+     "concepts": [
+      "fin.pl.gross_profit",
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "FDD-09.revenue_vs_budget_ytd",
+     "recipe": "CMP-PLAN",
+     "kind": "comparison",
+     "select": "ACTUAL_VS_PLAN_YTD",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "FDD-09.revenue_required_to_go",
+     "recipe": "CMP-RTG",
+     "kind": "implication",
+     "select": "YTD_VS_PLAN_FY",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "FDD-09.ebitda_required_to_go",
+     "recipe": "CMP-RTG",
+     "kind": "implication",
+     "select": "YTD_VS_PLAN_FY",
+     "concept": "fin.pl.ebitda"
+    },
+    {
+     "id": "FDD-09.revenue_momentum",
+     "recipe": "CMP-MOMENTUM",
+     "kind": "implication",
+     "select": "MOMENTUM",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "FDD-09.revenue_ltm_vs_fy",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "LTM_VS_FY",
+     "concept": "fin.pl.revenue"
+    }
    ]
   },
   {
@@ -13956,6 +16609,50 @@
     "fin.pl.opex",
     "fin.pl.revenue",
     "qoe.adjustment_amount"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-10.revenue_month_yoy",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "FM_LATEST_VS_YEAR_AGO",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "FDD-10.ebitda_month_yoy",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "FM_LATEST_VS_YEAR_AGO",
+     "concept": "fin.pl.ebitda"
+    },
+    {
+     "id": "FDD-10.revenue_month_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FM_LATEST_VS_PRIOR",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "FDD-10.revenue_seasonality",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "MONTHLY_RANGE_LTM",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "FDD-10.ebitda_seasonality",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "MONTHLY_RANGE_LTM",
+     "concept": "fin.pl.ebitda"
+    },
+    {
+     "id": "FDD-10.ebitda_ltm_vs_fy",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "LTM_VS_FY",
+     "concept": "fin.pl.ebitda"
+    }
    ]
   },
   {
@@ -14011,6 +16708,68 @@
     "fin.cf.operating.working_capital",
     "fin.cf.related_party_flows",
     "fin.cf.taxes_paid"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-11.cash_conversion_trend",
+     "recipe": "CMP-RATIO-TREND",
+     "kind": "trend",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.cf.operating",
+      "fin.pl.ebitda"
+     ]
+    },
+    {
+     "id": "FDD-11.capex_intensity_trend",
+     "recipe": "CMP-RATIO-TREND",
+     "kind": "trend",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.cf.capex",
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "FDD-11.capex_to_da",
+     "recipe": "CMP-RATIO",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "fin.cf.capex",
+      "fin.pl.da"
+     ]
+    },
+    {
+     "id": "FDD-11.operating_cash_drivers",
+     "recipe": "CMP-TREE-DRIVER",
+     "kind": "cause",
+     "select": "TREE_CHANGE_FY_LAST_TWO",
+     "concept": "fin.cf.operating",
+     "top": 3
+    },
+    {
+     "id": "FDD-11.investing_drivers",
+     "recipe": "CMP-TREE-DRIVER",
+     "kind": "cause",
+     "select": "TREE_CHANGE_FY_LAST_TWO",
+     "concept": "fin.cf.investing",
+     "top": 3
+    },
+    {
+     "id": "FDD-11.free_cash_flow_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "drv.free_cash_flow"
+    },
+    {
+     "id": "FDD-11.operating_cash_ytd",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "YTD_VS_PRIOR_YTD",
+     "concept": "fin.cf.operating"
+    }
    ]
   },
   {
@@ -14083,6 +16842,70 @@
     "fin.bs.total_assets_less_current_liabilities",
     "fin.bs.total_liabilities",
     "fin.bs.total_liabilities_and_equity"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-12.current_ratio_trend",
+     "recipe": "CMP-MULTIPLE-TREND",
+     "kind": "trend",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.bs.current_assets",
+      "fin.bs.current_liabilities"
+     ]
+    },
+    {
+     "id": "FDD-12.current_asset_drivers",
+     "recipe": "CMP-TREE-DRIVER",
+     "kind": "cause",
+     "select": "TREE_CHANGE_FY_LAST_TWO",
+     "concept": "fin.bs.current_assets",
+     "top": 3
+    },
+    {
+     "id": "FDD-12.current_liability_drivers",
+     "recipe": "CMP-TREE-DRIVER",
+     "kind": "cause",
+     "select": "TREE_CHANGE_FY_LAST_TWO",
+     "concept": "fin.bs.current_liabilities",
+     "top": 3
+    },
+    {
+     "id": "FDD-12.non_current_asset_drivers",
+     "recipe": "CMP-TREE-DRIVER",
+     "kind": "cause",
+     "select": "TREE_CHANGE_FY_LAST_TWO",
+     "concept": "fin.bs.non_current_assets",
+     "top": 3
+    },
+    {
+     "id": "FDD-12.total_assets_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.bs.total_assets"
+    },
+    {
+     "id": "FDD-12.equity_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.bs.equity"
+    },
+    {
+     "id": "FDD-12.cash_yoy",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "AS_AT_YOY",
+     "concept": "fin.bs.cash"
+    },
+    {
+     "id": "FDD-12.net_current_assets_yoy",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "AS_AT_YOY",
+     "concept": "fin.bs.net_current_assets"
+    }
    ]
   },
   {
@@ -14140,6 +16963,82 @@
     "fin.divpay.closing",
     "fin.divpay.opening",
     "fin.divpay.paid"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-13.net_debt_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "drv.net_financial_debt"
+    },
+    {
+     "id": "FDD-13.net_debt_yoy",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "AS_AT_YOY",
+     "concept": "drv.net_financial_debt"
+    },
+    {
+     "id": "FDD-13.leverage",
+     "recipe": "CMP-RATIO",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "drv.net_financial_debt",
+      "fin.pl.ebitda"
+     ]
+    },
+    {
+     "id": "FDD-13.debt_like_share",
+     "recipe": "CMP-SHARE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "drv.debt_like_items",
+      "drv.net_debt_incl_debt_like"
+     ]
+    },
+    {
+     "id": "FDD-13.largest_facility",
+     "recipe": "CMP-CONC",
+     "kind": "comparison",
+     "select": "LARGEST_MEMBER_LATEST",
+     "concept": "debt.balance",
+     "dimension": "facility"
+    },
+    {
+     "id": "FDD-13.book_vs_lender",
+     "recipe": "CMP-SOURCE",
+     "kind": "contradiction",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "debt.balance",
+     "dimension": "balance_source",
+     "members": [
+      "BOOK",
+      "LENDER_STATEMENT"
+     ]
+    },
+    {
+     "id": "FDD-13.interest_cover",
+     "recipe": "CMP-RATIO",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "fin.pl.ebitda",
+      "debt.interest_expense"
+     ]
+    },
+    {
+     "id": "FDD-13.cash_interest_cover",
+     "recipe": "CMP-RATIO",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "fin.pl.ebitda",
+      "fin.cf.interest_paid"
+     ]
+    }
    ]
   },
   {
@@ -14181,6 +17080,89 @@
     "lease.rent_expense_gaap",
     "lease.security_deposit",
     "lease.term_years"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-14.rent_cover",
+     "recipe": "CMP-RATIO",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "fin.pl.ebitdar",
+      "lease.rent_cash"
+     ]
+    },
+    {
+     "id": "FDD-14.gaap_vs_cash_rent",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "lease.rent_expense_gaap",
+      "lease.rent_cash"
+     ]
+    },
+    {
+     "id": "FDD-14.contractual_vs_cash_rent",
+     "recipe": "CMP-ASSUME",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "lease.rent_contractual",
+      "lease.rent_cash"
+     ]
+    },
+    {
+     "id": "FDD-14.rent_to_revenue",
+     "recipe": "CMP-RATIO",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "lease.rent_cash",
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "FDD-14.rent_escalation",
+     "recipe": "CMP-GROW-BY",
+     "kind": "implication",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "lease.rent_contractual",
+      "lease.escalator"
+     ]
+    },
+    {
+     "id": "FDD-14.lease_liability_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "lease.lease_liability"
+    },
+    {
+     "id": "FDD-14.rent_cover_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "drv.rent_cover"
+    },
+    {
+     "id": "FDD-14.contractual_rent_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "lease.rent_contractual"
+    },
+    {
+     "id": "FDD-14.contractual_vs_opex_rent",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "lease.rent_contractual",
+      "fin.pl.opex.rent"
+     ]
+    }
    ]
   },
   {
@@ -14222,6 +17204,88 @@
     "fin.bs.other_current_assets",
     "fin.bs.payroll_liabilities",
     "fin.bs.prepaid_expenses"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-15.trade_wc_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "drv.trade_working_capital"
+    },
+    {
+     "id": "FDD-15.trade_wc_yoy",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "AS_AT_YOY",
+     "concept": "drv.trade_working_capital"
+    },
+    {
+     "id": "FDD-15.receivable_days",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "drv.receivable_days"
+    },
+    {
+     "id": "FDD-15.payable_days",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "drv.payable_days"
+    },
+    {
+     "id": "FDD-15.inventory_days",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "drv.inventory_days"
+    },
+    {
+     "id": "FDD-15.wc_to_revenue",
+     "recipe": "CMP-RATIO",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "drv.trade_working_capital",
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "FDD-15.latest_vs_average",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "drv.nwc_average_ltm",
+      "drv.operating_working_capital"
+     ]
+    },
+    {
+     "id": "FDD-15.receivable_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "AS_AT_YOY",
+     "concept": "fin.bs.accounts_receivable"
+    },
+    {
+     "id": "FDD-15.liability_drivers",
+     "recipe": "CMP-TREE-DRIVER",
+     "kind": "cause",
+     "select": "TREE_CHANGE_FY_LAST_TWO",
+     "concept": "fin.bs.current_liabilities",
+     "top": 3
+    },
+    {
+     "id": "FDD-15.receivable_concentration",
+     "recipe": "CMP-CONC",
+     "kind": "comparison",
+     "select": "LARGEST_MEMBER_LATEST",
+     "concept": "fin.bs.accounts_receivable",
+     "dimension": [
+      "customer"
+     ]
+    }
    ]
   },
   {
@@ -14269,7 +17333,57 @@
     "fin.eq.distributions",
     "fin.eq.net_income",
     "fin.eq.opening",
-    "fin.eq.other_movements"
+    "fin.eq.other_movements",
+    "fin.eq.shares_issued",
+    "fin.eq.shares_fully_diluted"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-16.equity_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.bs.equity"
+    },
+    {
+     "id": "FDD-16.equity_drivers",
+     "recipe": "CMP-TREE-DRIVER",
+     "kind": "cause",
+     "select": "TREE_CHANGE_FY_LAST_TWO",
+     "concept": "fin.bs.equity",
+     "top": 3
+    },
+    {
+     "id": "FDD-16.payout_ratio",
+     "recipe": "CMP-RATIO",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "fin.cf.distributions",
+      "fin.pl.net_income"
+     ]
+    },
+    {
+     "id": "FDD-16.distributions_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.cf.distributions"
+    },
+    {
+     "id": "FDD-16.due_from_related_yoy",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "AS_AT_YOY",
+     "concept": "fin.bs.due_from_related_parties"
+    },
+    {
+     "id": "FDD-16.due_to_related_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.bs.due_to_related_parties"
+    }
    ]
   },
   {
@@ -14309,6 +17423,57 @@
     "fin.fa.other",
     "fin.pl.da",
     "fin.pl.da.depreciation"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-17.capex_to_depreciation",
+     "recipe": "CMP-RATIO",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "fin.cf.capex",
+      "fin.pl.da.depreciation"
+     ]
+    },
+    {
+     "id": "FDD-17.asset_age",
+     "recipe": "CMP-RATIO",
+     "kind": "implication",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "fin.bs.accumulated_depreciation",
+      "fin.bs.ppe_gross"
+     ]
+    },
+    {
+     "id": "FDD-17.largest_asset_class",
+     "recipe": "CMP-CONC",
+     "kind": "comparison",
+     "select": "LARGEST_MEMBER_LATEST",
+     "concept": "fin.bs.ppe_net",
+     "dimension": "asset_class"
+    },
+    {
+     "id": "FDD-17.ppe_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.bs.ppe_net"
+    },
+    {
+     "id": "FDD-17.capex_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.cf.capex"
+    },
+    {
+     "id": "FDD-17.rou_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.bs.rou_assets"
+    }
    ]
   },
   {
@@ -14347,6 +17512,142 @@
     "debt.debt_like_item",
     "drv.equity_value",
     "drv.net_debt_incl_debt_like"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-18.implied_ev_ebitda",
+     "recipe": "CMP-IMPLIED-MULTIPLE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "deal.enterprise_value",
+       "bases": [
+        "ACTUAL",
+        "MGMT_CASE",
+        "PRO_FORMA",
+        "ADJUSTED"
+       ]
+      },
+      "fin.pl.ebitda",
+      {
+       "concept": "deal.ev_ebitda_multiple",
+       "bases": [
+        "ACTUAL",
+        "MGMT_CASE",
+        "PRO_FORMA",
+        "ADJUSTED"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "FDD-18.implied_ev_revenue",
+     "recipe": "CMP-IMPLIED-MULTIPLE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "deal.enterprise_value",
+       "bases": [
+        "ACTUAL",
+        "MGMT_CASE",
+        "PRO_FORMA",
+        "ADJUSTED"
+       ]
+      },
+      "fin.pl.revenue",
+      {
+       "concept": "deal.ev_revenue_multiple",
+       "bases": [
+        "ACTUAL",
+        "MGMT_CASE",
+        "PRO_FORMA",
+        "ADJUSTED"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "FDD-18.price_vs_appraisal",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "deal.appraised_value",
+       "bases": [
+        "ACTUAL",
+        "MGMT_CASE",
+        "PRO_FORMA",
+        "ADJUSTED"
+       ]
+      },
+      {
+       "concept": "deal.purchase_price",
+       "bases": [
+        "ACTUAL",
+        "MGMT_CASE",
+        "PRO_FORMA",
+        "ADJUSTED"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "FDD-18.equity_share_of_ev",
+     "recipe": "CMP-SHARE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "drv.equity_value",
+      {
+       "concept": "deal.enterprise_value",
+       "bases": [
+        "ACTUAL",
+        "MGMT_CASE",
+        "PRO_FORMA",
+        "ADJUSTED"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "FDD-18.net_debt_share_of_ev",
+     "recipe": "CMP-SHARE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "drv.net_debt_incl_debt_like",
+      {
+       "concept": "deal.enterprise_value",
+       "bases": [
+        "ACTUAL",
+        "MGMT_CASE",
+        "PRO_FORMA",
+        "ADJUSTED"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "FDD-18.downside_irr",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "deal.irr",
+     "dimension": "scenario",
+     "members": [
+      "BASE",
+      "DOWNSIDE"
+     ],
+     "bases": [
+      "ACTUAL",
+      "MGMT_CASE",
+      "PRO_FORMA",
+      "ADJUSTED"
+     ]
+    }
    ]
   },
   {
@@ -14370,6 +17671,64 @@
     "fin.pl.ebitda",
     "fin.pl.net_income",
     "fin.pl.revenue"
+   ],
+   "required_comparisons": [
+    {
+     "id": "FDD-19.revenue_sources",
+     "recipe": "CMP-SOURCE",
+     "kind": "contradiction",
+     "select": "SOURCE_COMPARATIVE_LATEST",
+     "concept": "fin.pl.revenue",
+     "top": 3
+    },
+    {
+     "id": "FDD-19.ebitda_sources",
+     "recipe": "CMP-SOURCE",
+     "kind": "contradiction",
+     "select": "SOURCE_COMPARATIVE_LATEST",
+     "concept": "fin.pl.ebitda",
+     "top": 3
+    },
+    {
+     "id": "FDD-19.net_income_sources",
+     "recipe": "CMP-SOURCE",
+     "kind": "contradiction",
+     "select": "SOURCE_COMPARATIVE_LATEST",
+     "concept": "fin.pl.net_income",
+     "top": 3
+    },
+    {
+     "id": "FDD-19.management_vs_reported_ebitda",
+     "recipe": "CMP-SOURCE",
+     "kind": "contradiction",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "fin.pl.ebitda",
+     "dimension": "view",
+     "members": [
+      "REPORTED",
+      "MANAGEMENT"
+     ],
+     "bases": [
+      "ACTUAL",
+      "ADJUSTED"
+     ]
+    },
+    {
+     "id": "FDD-19.cim_vs_reported_ebitda",
+     "recipe": "CMP-SOURCE",
+     "kind": "contradiction",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "fin.pl.ebitda",
+     "dimension": "view",
+     "members": [
+      "REPORTED",
+      "CIM"
+     ],
+     "bases": [
+      "ACTUAL",
+      "ADJUSTED"
+     ]
+    }
    ]
   },
   {
@@ -14415,6 +17774,80 @@
     "fin.pl.sales_discounts",
     "ops.fte",
     "ops.sites"
+   ],
+   "required_comparisons": [
+    {
+     "id": "CDD-01.revenue_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "CDD-01.revenue_prior_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_PRIOR_TWO",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "CDD-01.revenue_cagr",
+     "recipe": "CMP-CAGR",
+     "kind": "trend",
+     "select": "FY_FIRST_LAST",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "CDD-01.gross_margin_trend",
+     "recipe": "CMP-RATIO-TREND",
+     "kind": "trend",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.pl.gross_profit",
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "CDD-01.ebitda_margin_trend",
+     "recipe": "CMP-RATIO-TREND",
+     "kind": "trend",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.pl.ebitda",
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "CDD-01.revenue_ytd",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "YTD_VS_PRIOR_YTD",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "CDD-01.fte_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "ops.fte"
+    },
+    {
+     "id": "CDD-01.sites_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "ops.sites"
+    },
+    {
+     "id": "CDD-01.revenue_per_fte",
+     "recipe": "CMP-PRICE-VOLUME",
+     "kind": "cause",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.pl.revenue",
+      "ops.fte"
+     ]
+    }
    ]
   },
   {
@@ -14440,6 +17873,63 @@
     "drv.revenue_cagr",
     "drv.revenue_growth_pct",
     "fin.pl.revenue"
+   ],
+   "required_comparisons": [
+    {
+     "id": "CDD-02.revenue_cagr",
+     "recipe": "CMP-CAGR",
+     "kind": "trend",
+     "select": "FY_FIRST_LAST",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "CDD-02.plan_cagr",
+     "recipe": "CMP-CAGR",
+     "kind": "trend",
+     "select": "ACTUAL_TO_PLAN_END",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "CDD-02.revenue_vs_plan",
+     "recipe": "CMP-PLAN",
+     "kind": "comparison",
+     "select": "ACTUAL_VS_PLAN_FY",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "CDD-02.segment_drivers",
+     "recipe": "CMP-DRIVER",
+     "kind": "cause",
+     "select": "MEMBER_CHANGE_FY_LAST_TWO",
+     "concept": "fin.pl.revenue",
+     "dimension": [
+      "split",
+      "segment",
+      "product",
+      "geography",
+      "site"
+     ],
+     "top": 3
+    },
+    {
+     "id": "CDD-02.largest_segment",
+     "recipe": "CMP-CONC",
+     "kind": "comparison",
+     "select": "LARGEST_MEMBER_LATEST",
+     "concept": "fin.pl.revenue",
+     "dimension": [
+      "split",
+      "segment",
+      "product"
+     ]
+    },
+    {
+     "id": "CDD-02.required_to_go",
+     "recipe": "CMP-RTG",
+     "kind": "implication",
+     "select": "YTD_VS_PLAN_FY",
+     "concept": "fin.pl.revenue"
+    }
    ]
   },
   {
@@ -14487,6 +17977,77 @@
     "kpi.mrr",
     "kpi.nrr_pct",
     "kpi.payment_success_pct"
+   ],
+   "required_comparisons": [
+    {
+     "id": "CDD-03.customers_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "kpi.customers_active"
+    },
+    {
+     "id": "CDD-03.customers_yoy",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "AS_AT_YOY",
+     "concept": "kpi.customers_active"
+    },
+    {
+     "id": "CDD-03.nrr_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "kpi.nrr_pct"
+    },
+    {
+     "id": "CDD-03.grr_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "kpi.grr_pct"
+    },
+    {
+     "id": "CDD-03.logo_churn_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "kpi.logo_churn_pct"
+    },
+    {
+     "id": "CDD-03.arr_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "kpi.arr"
+    },
+    {
+     "id": "CDD-03.concentration_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "kpi.concentration_top_n_pct"
+    },
+    {
+     "id": "CDD-03.new_vs_churned",
+     "recipe": "CMP-RATIO",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "kpi.customers_new",
+      "kpi.customers_churned"
+     ]
+    },
+    {
+     "id": "CDD-03.revenue_per_customer",
+     "recipe": "CMP-PRICE-VOLUME",
+     "kind": "cause",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.pl.revenue",
+      "kpi.customers_active"
+     ]
+    }
    ]
   },
   {
@@ -14509,6 +18070,52 @@
     "kpi.arpu",
     "kpi.cac",
     "kpi.ltv"
+   ],
+   "required_comparisons": [
+    {
+     "id": "CDD-04.ltv_to_cac",
+     "recipe": "CMP-RATIO",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "kpi.ltv",
+      "kpi.cac"
+     ]
+    },
+    {
+     "id": "CDD-04.cac_payback",
+     "recipe": "CMP-RATIO",
+     "kind": "implication",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "kpi.cac",
+      "kpi.arpu"
+     ]
+    },
+    {
+     "id": "CDD-04.cac_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "kpi.cac"
+    },
+    {
+     "id": "CDD-04.arpu_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "kpi.arpu"
+    },
+    {
+     "id": "CDD-04.arpu_to_cac_trend",
+     "recipe": "CMP-MULTIPLE-TREND",
+     "kind": "trend",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "kpi.arpu",
+      "kpi.cac"
+     ]
+    }
    ]
   },
   {
@@ -14543,6 +18150,125 @@
     "mkt.som",
     "mkt.tam",
     "mkt.volume_driver"
+   ],
+   "required_comparisons": [
+    {
+     "id": "CDD-05.sam_share_of_tam",
+     "recipe": "CMP-SHARE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "mkt.sam",
+       "bases": [
+        "MARKET_ESTIMATE",
+        "ACTUAL"
+       ]
+      },
+      {
+       "concept": "mkt.tam",
+       "bases": [
+        "MARKET_ESTIMATE",
+        "ACTUAL"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "CDD-05.som_share_of_sam",
+     "recipe": "CMP-SHARE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "mkt.som",
+       "bases": [
+        "MARKET_ESTIMATE",
+        "ACTUAL"
+       ]
+      },
+      {
+       "concept": "mkt.sam",
+       "bases": [
+        "MARKET_ESTIMATE",
+        "ACTUAL"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "CDD-05.implied_share",
+     "recipe": "CMP-SHARE",
+     "kind": "implication",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "fin.pl.revenue",
+      {
+       "concept": "mkt.sam",
+       "bases": [
+        "MARKET_ESTIMATE",
+        "ACTUAL"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "CDD-05.market_growth",
+     "recipe": "CMP-CAGR",
+     "kind": "trend",
+     "select": "FY_FIRST_LAST",
+     "concept": "mkt.market_size",
+     "bases": [
+      "MARKET_ESTIMATE",
+      "ACTUAL"
+     ]
+    },
+    {
+     "id": "CDD-05.sizing_sources",
+     "recipe": "CMP-SOURCE",
+     "kind": "contradiction",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "mkt.sam",
+     "dimension": "source_basis",
+     "members": [
+      "MANAGEMENT",
+      "THIRD_PARTY"
+     ],
+     "bases": [
+      "MARKET_ESTIMATE",
+      "ACTUAL"
+     ]
+    },
+    {
+     "id": "CDD-05.scope_expansion",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "mkt.tam",
+     "dimension": "market_scope",
+     "members": [
+      "CURRENT",
+      "EXPANDED"
+     ],
+     "bases": [
+      "MARKET_ESTIMATE",
+      "ACTUAL"
+     ]
+    },
+    {
+     "id": "CDD-05.som_price_sensitivity",
+     "recipe": "CMP-SENS",
+     "kind": "implication",
+     "select": "LATEST",
+     "concept": "mkt.som",
+     "bases": [
+      "MARKET_ESTIMATE",
+      "ACTUAL"
+     ],
+     "params": {
+      "shock": -0.1
+     }
+    }
    ]
   },
   {
@@ -14569,6 +18295,74 @@
     "mkt.growth_rate_pct",
     "mkt.historical_growth_vs_gdp",
     "mkt.market_size"
+   ],
+   "required_comparisons": [
+    {
+     "id": "CDD-06.market_cagr",
+     "recipe": "CMP-CAGR",
+     "kind": "trend",
+     "select": "FY_FIRST_LAST",
+     "concept": "mkt.market_size",
+     "bases": [
+      "MARKET_ESTIMATE",
+      "ACTUAL"
+     ]
+    },
+    {
+     "id": "CDD-06.company_vs_market",
+     "recipe": "CMP-GROWTH-VS-MARKET",
+     "kind": "comparison",
+     "select": "PAIR_FY_FIRST_LAST",
+     "concepts": [
+      "fin.pl.revenue",
+      {
+       "concept": "mkt.market_size",
+       "bases": [
+        "MARKET_ESTIMATE",
+        "ACTUAL"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "CDD-06.growth_vs_market_rate",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "mkt.growth_rate_pct",
+       "bases": [
+        "MARKET_ESTIMATE",
+        "ACTUAL"
+       ]
+      },
+      "drv.revenue_growth_pct"
+     ]
+    },
+    {
+     "id": "CDD-06.downside_market_growth",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "mkt.growth_rate_pct",
+     "dimension": "scenario",
+     "members": [
+      "BASE",
+      "DOWNSIDE"
+     ],
+     "bases": [
+      "MARKET_ESTIMATE",
+      "ACTUAL"
+     ]
+    },
+    {
+     "id": "CDD-06.revenue_cagr",
+     "recipe": "CMP-CAGR",
+     "kind": "trend",
+     "select": "FY_FIRST_LAST",
+     "concept": "fin.pl.revenue"
+    }
    ]
   },
   {
@@ -14592,6 +18386,71 @@
     "kpi.price_per_unit",
     "mkt.competitor_metric",
     "mkt.market_share_pct"
+   ],
+   "required_comparisons": [
+    {
+     "id": "CDD-07.relative_share",
+     "recipe": "CMP-RATIO",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "mkt.market_share_pct",
+       "bases": [
+        "MARKET_ESTIMATE",
+        "ACTUAL"
+       ]
+      },
+      {
+       "concept": "mkt.market_share_pct",
+       "dimension": "competitor",
+       "member": "LARGEST",
+       "bases": [
+        "MARKET_ESTIMATE",
+        "ACTUAL"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "CDD-07.price_vs_competitor",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "kpi.price_per_unit",
+     "dimension": "price_type",
+     "members": [
+      "COMPETITOR",
+      "REALISED"
+     ],
+     "bases": [
+      "ACTUAL",
+      "MARKET_ESTIMATE"
+     ]
+    },
+    {
+     "id": "CDD-07.share_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "mkt.market_share_pct",
+     "bases": [
+      "MARKET_ESTIMATE",
+      "ACTUAL"
+     ]
+    },
+    {
+     "id": "CDD-07.largest_competitor_trend",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "LARGEST_MEMBER_TREND",
+     "concept": "mkt.market_share_pct",
+     "dimension": "competitor",
+     "bases": [
+      "MARKET_ESTIMATE",
+      "ACTUAL"
+     ]
+    }
    ]
   },
   {
@@ -14628,6 +18487,75 @@
     "svy.satisfaction",
     "svy.switching_intent_pct",
     "svy.willingness_to_pay_pct"
+   ],
+   "required_comparisons": [
+    {
+     "id": "CDD-08.nps_vs_best_provider",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "svy.nps",
+       "dimension": "provider",
+       "member": "LARGEST",
+       "bases": [
+        "SURVEY"
+       ]
+      },
+      {
+       "concept": "svy.nps",
+       "bases": [
+        "SURVEY"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "CDD-08.company_nps_vs_survey",
+     "recipe": "CMP-SOURCE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "kpi.nps_company",
+      {
+       "concept": "svy.nps",
+       "bases": [
+        "SURVEY"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "CDD-08.revenue_at_risk",
+     "recipe": "CMP-EXPOSURE",
+     "kind": "implication",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "svy.switching_intent_pct",
+       "bases": [
+        "SURVEY"
+       ]
+      },
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "CDD-08.willing_to_pay_more",
+     "recipe": "CMP-EXPOSURE",
+     "kind": "implication",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "svy.willingness_to_pay_pct",
+       "bases": [
+        "SURVEY"
+       ]
+      },
+      "fin.pl.revenue"
+     ]
+    }
    ]
   },
   {
@@ -14654,6 +18582,107 @@
     "kpi.price_per_unit",
     "kpi.price_uplift_pct",
     "mkt.price_driver"
+   ],
+   "required_comparisons": [
+    {
+     "id": "CDD-09.realised_vs_list",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "kpi.price_per_unit",
+     "dimension": "price_type",
+     "members": [
+      "LIST",
+      "REALISED"
+     ],
+     "bases": [
+      "ACTUAL",
+      "MGMT_CASE",
+      "MARKET_ESTIMATE"
+     ]
+    },
+    {
+     "id": "CDD-09.plan_vs_realised",
+     "recipe": "CMP-ASSUME",
+     "kind": "comparison",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "kpi.price_per_unit",
+     "dimension": "price_type",
+     "members": [
+      "PLAN",
+      "REALISED"
+     ],
+     "bases": [
+      "ACTUAL",
+      "MGMT_CASE",
+      "FORECAST",
+      "BUDGET"
+     ]
+    },
+    {
+     "id": "CDD-09.competitor_vs_realised",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "kpi.price_per_unit",
+     "dimension": "price_type",
+     "members": [
+      "COMPETITOR",
+      "REALISED"
+     ],
+     "bases": [
+      "ACTUAL",
+      "MARKET_ESTIMATE"
+     ]
+    },
+    {
+     "id": "CDD-09.arpu_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "kpi.arpu"
+    },
+    {
+     "id": "CDD-09.market_price_vs_realised",
+     "recipe": "CMP-ASSUME",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "mkt.price_driver",
+       "bases": [
+        "MARKET_ESTIMATE",
+        "MGMT_CASE",
+        "ACTUAL"
+       ]
+      },
+      {
+       "concept": "kpi.price_per_unit",
+       "dimension": "price_type",
+       "member": "REALISED",
+       "bases": [
+        "ACTUAL"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "CDD-09.uplift_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "kpi.price_uplift_pct"
+    },
+    {
+     "id": "CDD-09.price_sensitivity",
+     "recipe": "CMP-SENS",
+     "kind": "implication",
+     "select": "LATEST",
+     "concept": "fin.pl.revenue",
+     "params": {
+      "shock": -0.05
+     }
+    }
    ]
   },
   {
@@ -14683,6 +18712,60 @@
     "kpi.pipeline",
     "ops.sales_quota",
     "ops.sales_reps"
+   ],
+   "required_comparisons": [
+    {
+     "id": "CDD-10.plan_cagr",
+     "recipe": "CMP-CAGR",
+     "kind": "trend",
+     "select": "ACTUAL_TO_PLAN_END",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "CDD-10.history_cagr",
+     "recipe": "CMP-CAGR",
+     "kind": "trend",
+     "select": "FY_FIRST_LAST",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "CDD-10.revenue_vs_plan",
+     "recipe": "CMP-PLAN",
+     "kind": "comparison",
+     "select": "ACTUAL_VS_PLAN_FY",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "CDD-10.momentum",
+     "recipe": "CMP-MOMENTUM",
+     "kind": "implication",
+     "select": "MOMENTUM",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "CDD-10.required_to_go",
+     "recipe": "CMP-RTG",
+     "kind": "implication",
+     "select": "YTD_VS_PLAN_FY",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "CDD-10.pipeline_cover",
+     "recipe": "CMP-RATIO",
+     "kind": "implication",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "kpi.pipeline",
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "CDD-10.sales_capacity_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "ops.sales_reps"
+    }
    ]
   },
   {
@@ -14698,7 +18781,76 @@
     "risk"
    ],
    "purpose": "Risks with evidence, impact, likelihood and score.",
-   "all_concepts": []
+   "all_concepts": [],
+   "required_comparisons": [
+    {
+     "id": "CDD-11.customer_concentration",
+     "recipe": "CMP-CONC",
+     "kind": "comparison",
+     "select": "LARGEST_MEMBER_LATEST",
+     "concept": "fin.pl.revenue",
+     "dimension": [
+      "customer",
+      "customer_type"
+     ]
+    },
+    {
+     "id": "CDD-11.growth_without_largest",
+     "recipe": "CMP-EX-LARGEST",
+     "kind": "comparison",
+     "select": "LARGEST_MEMBER_FY_LAST_TWO",
+     "concept": "fin.pl.revenue",
+     "dimension": [
+      "customer",
+      "split",
+      "segment"
+     ]
+    },
+    {
+     "id": "CDD-11.ebitda_margin_trend",
+     "recipe": "CMP-RATIO-TREND",
+     "kind": "trend",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.pl.ebitda",
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "CDD-11.leverage",
+     "recipe": "CMP-RATIO",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "drv.net_financial_debt",
+      "fin.pl.ebitda"
+     ]
+    },
+    {
+     "id": "CDD-11.revenue_shock",
+     "recipe": "CMP-SENS",
+     "kind": "implication",
+     "select": "LATEST",
+     "concept": "fin.pl.revenue",
+     "params": {
+      "shock": -0.1
+     }
+    },
+    {
+     "id": "CDD-11.momentum",
+     "recipe": "CMP-MOMENTUM",
+     "kind": "implication",
+     "select": "MOMENTUM",
+     "concept": "fin.pl.revenue"
+    },
+    {
+     "id": "CDD-11.revenue_ytd",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "YTD_VS_PRIOR_YTD",
+     "concept": "fin.pl.revenue"
+    }
+   ]
   },
   {
    "id": "CDD-12",
@@ -14720,6 +18872,50 @@
    "all_concepts": [
     "fin.pl.cost_of_sales",
     "fin.pl.opex"
+   ],
+   "required_comparisons": [
+    {
+     "id": "CDD-12.cost_of_sales_share",
+     "recipe": "CMP-SHARE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "fin.pl.cost_of_sales",
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "CDD-12.opex_share",
+     "recipe": "CMP-SHARE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      "fin.pl.opex",
+      "fin.pl.revenue"
+     ]
+    },
+    {
+     "id": "CDD-12.largest_cost_of_sales_line",
+     "recipe": "CMP-CONC",
+     "kind": "comparison",
+     "select": "TREE_LARGEST_CHILD_LATEST",
+     "concept": "fin.pl.cost_of_sales"
+    },
+    {
+     "id": "CDD-12.largest_opex_line",
+     "recipe": "CMP-CONC",
+     "kind": "comparison",
+     "select": "TREE_LARGEST_CHILD_LATEST",
+     "concept": "fin.pl.opex"
+    },
+    {
+     "id": "CDD-12.cost_of_sales_drivers",
+     "recipe": "CMP-TREE-DRIVER",
+     "kind": "cause",
+     "select": "TREE_CHANGE_FY_LAST_TWO",
+     "concept": "fin.pl.cost_of_sales",
+     "top": 3
+    }
    ]
   },
   {
@@ -14769,6 +18965,47 @@
     "sec.rc.routes_per_week",
     "sec.rc.tons_collected",
     "sec.rc.vehicles"
+   ],
+   "required_comparisons": [
+    {
+     "id": "CDD-13.sites_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "ops.sites"
+    },
+    {
+     "id": "CDD-13.service_level_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "kpi.service_level_pct"
+    },
+    {
+     "id": "CDD-13.fte_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "ops.fte"
+    },
+    {
+     "id": "CDD-13.revenue_per_site",
+     "recipe": "CMP-PRICE-VOLUME",
+     "kind": "cause",
+     "select": "RATIO_FY_LAST_TWO",
+     "concepts": [
+      "fin.pl.revenue",
+      "ops.sites"
+     ]
+    },
+    {
+     "id": "CDD-13.largest_site",
+     "recipe": "CMP-CONC",
+     "kind": "comparison",
+     "select": "LARGEST_MEMBER_LATEST",
+     "concept": "fin.pl.revenue",
+     "dimension": "site"
+    }
    ]
   },
   {
@@ -14803,6 +19040,157 @@
     "deal.rent_first_year",
     "deal.stake_pct",
     "drv.rent_cover"
+   ],
+   "required_comparisons": [
+    {
+     "id": "CDD-14.implied_ev_ebitda",
+     "recipe": "CMP-IMPLIED-MULTIPLE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "deal.enterprise_value",
+       "bases": [
+        "ACTUAL",
+        "MGMT_CASE",
+        "PRO_FORMA",
+        "ADJUSTED"
+       ]
+      },
+      "fin.pl.ebitda",
+      {
+       "concept": "deal.ev_ebitda_multiple",
+       "bases": [
+        "ACTUAL",
+        "MGMT_CASE",
+        "PRO_FORMA",
+        "ADJUSTED"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "CDD-14.implied_ev_revenue",
+     "recipe": "CMP-IMPLIED-MULTIPLE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "deal.enterprise_value",
+       "bases": [
+        "ACTUAL",
+        "MGMT_CASE",
+        "PRO_FORMA",
+        "ADJUSTED"
+       ]
+      },
+      "fin.pl.revenue",
+      {
+       "concept": "deal.ev_revenue_multiple",
+       "bases": [
+        "ACTUAL",
+        "MGMT_CASE",
+        "PRO_FORMA",
+        "ADJUSTED"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "CDD-14.downside_irr",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "deal.irr",
+     "dimension": "scenario",
+     "members": [
+      "BASE",
+      "DOWNSIDE"
+     ],
+     "bases": [
+      "ACTUAL",
+      "MGMT_CASE",
+      "PRO_FORMA",
+      "ADJUSTED"
+     ]
+    },
+    {
+     "id": "CDD-14.downside_moic",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "MEMBER_VS_MEMBER",
+     "concept": "deal.moic",
+     "dimension": "scenario",
+     "members": [
+      "BASE",
+      "DOWNSIDE"
+     ],
+     "bases": [
+      "ACTUAL",
+      "MGMT_CASE",
+      "PRO_FORMA",
+      "ADJUSTED"
+     ]
+    },
+    {
+     "id": "CDD-14.entry_vs_exit_cap_rate",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "deal.cap_rate",
+       "bases": [
+        "ACTUAL",
+        "MGMT_CASE",
+        "PRO_FORMA",
+        "ADJUSTED"
+       ]
+      },
+      {
+       "concept": "deal.exit_cap_rate",
+       "bases": [
+        "ACTUAL",
+        "MGMT_CASE",
+        "PRO_FORMA",
+        "ADJUSTED"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "CDD-14.price_vs_appraisal",
+     "recipe": "CMP-CHANGE",
+     "kind": "comparison",
+     "select": "CONCEPTS_LATEST",
+     "concepts": [
+      {
+       "concept": "deal.appraised_value",
+       "bases": [
+        "ACTUAL",
+        "MGMT_CASE",
+        "PRO_FORMA",
+        "ADJUSTED"
+       ]
+      },
+      {
+       "concept": "deal.purchase_price",
+       "bases": [
+        "ACTUAL",
+        "MGMT_CASE",
+        "PRO_FORMA",
+        "ADJUSTED"
+       ]
+      }
+     ]
+    },
+    {
+     "id": "CDD-14.rent_cover_change",
+     "recipe": "CMP-CHANGE",
+     "kind": "trend",
+     "select": "FY_LAST_TWO",
+     "concept": "drv.rent_cover"
+    }
    ]
   },
   {
@@ -14961,5 +19349,615 @@
    "code": "COMPUTED_IN_CODE",
    "meaning": "Ratio or derived metric recomputed by the calculation engine; the source value is kept as a check"
   }
- ]
+ ],
+ "composer_policy": {
+  "note": "A page is composed from its schedules' insights. Sentence wording lives here by insight kind and recipe; sector packs add templates for their own recipes. Page ids map engine layouts to schedules.",
+  "pages": {
+   "CDD": {
+    "S083_l7_ma": [
+     "CDD-14"
+    ],
+    "S080_l4_pricing": [
+     "CDD-09"
+    ],
+    "S011_value_chain": [
+     "CDD-12"
+    ],
+    "S037_tam_walkdown": [
+     "CDD-05"
+    ],
+    "S049_risk_assessment": [
+     "CDD-11"
+    ],
+    "S009_company_snapshot": [
+     "CDD-01"
+    ],
+    "S046_sam_growth_build": [
+     "CDD-10"
+    ],
+    "S069_target_strengths": [
+     "CDD-08"
+    ],
+    "S073_l1_new_customers": [
+     "CDD-04"
+    ],
+    "S023_h1_growth_drivers": [
+     "CDD-02"
+    ],
+    "S079_l3_expand_accounts": [
+     "CDD-03"
+    ],
+    "S048_downturn_resilience": [
+     "CDD-06"
+    ],
+    "S060_competitor_archetypes": [
+     "CDD-07"
+    ]
+   },
+   "FDD": {
+    "ch_bs_nwc": [
+     "FDD-15"
+    ],
+    "ch_cash_1": [
+     "FDD-11"
+    ],
+    "ch_es_kpi": [
+     "FDD-02"
+    ],
+    "ch_intro_1": [
+     "FDD-01"
+    ],
+    "ch_qoe_cim": [
+     "FDD-19"
+    ],
+    "ch_qoe_sens": [
+     "FDD-04"
+    ],
+    "ch_tx_terms": [
+     "FDD-18"
+    ],
+    "ch_bs_equity": [
+     "FDD-16"
+    ],
+    "ch_bs_leases": [
+     "FDD-14"
+    ],
+    "ch_bs_summary": [
+     "FDD-12"
+    ],
+    "ch_qoe_bridge": [
+     "FDD-03"
+    ],
+    "ch_bs_net_debt": [
+     "FDD-13"
+    ],
+    "ch_trading_mix": [
+     "FDD-07"
+    ],
+    "ch_trading_ytd": [
+     "FDD-09"
+    ],
+    "ch_trading_costs": [
+     "FDD-08"
+    ],
+    "ch_qoe_candidates": [
+     "FDD-05"
+    ],
+    "ch_trading_margin": [
+     "FDD-06"
+    ]
+   }
+  },
+  "questions": [
+   {
+    "id": "changed",
+    "kinds": [
+     "trend"
+    ],
+    "label": "What changed"
+   },
+   {
+    "id": "why",
+    "kinds": [
+     "cause"
+    ],
+    "label": "Why"
+   },
+   {
+    "id": "against",
+    "kinds": [
+     "comparison",
+     "contradiction"
+    ],
+    "label": "Against what"
+   },
+   {
+    "id": "so_what",
+    "kinds": [
+     "implication",
+     "ask"
+    ],
+    "label": "So what"
+   }
+  ],
+  "panel_head": "What the figures show",
+  "basis_words": {
+   "BUDGET": "budget",
+   "ADJUSTED": "adjusted",
+   "FORECAST": "forecast",
+   "MGMT_CASE": "management-case",
+   "PRO_FORMA": "pro forma"
+  },
+  "driver_items": 2,
+  "member_words": {
+   "view": "{member} view",
+   "scenario": "{member} case"
+  },
+  "partial_line": "Partial page, {missing}.",
+  "partial_text": {
+   "comparison": "no comparison could be run",
+   "implication": "no so-what result"
+  },
+  "period_words": {
+   "FY": {
+    "when": "in FY{yy}",
+    "label": "FY{yy}"
+   },
+   "LTM": {
+    "when": "in the LTM to {mon}-{yy}",
+    "label": "LTM {mon}-{yy}"
+   },
+   "YTD": {
+    "when": "in the YTD to {mon}-{yy}",
+    "label": "YTD {mon}-{yy}"
+   },
+   "AS_AT": {
+    "when": "at {mon}-{yy}",
+    "label": "{mon}-{yy}"
+   },
+   "POINT": {
+    "when": "",
+    "label": ""
+   },
+   "default": {
+    "when": "in {mon}-{yy}",
+    "label": "{mon}-{yy}"
+   }
+  },
+  "max_sentences": 6,
+  "member_labels": {
+   "CIM": "CIM",
+   "SAM": "SAM",
+   "BOOK": "per books",
+   "SERVICED": "serviced",
+   "PRO_FORMA": "pro forma",
+   "SELLER_CASE": "seller",
+   "LENDER_STATEMENT": "per lender statement"
+  },
+  "complete_needs": {
+   "comparison": [
+    "trend",
+    "comparison",
+    "contradiction"
+   ],
+   "implication": [
+    "implication",
+    "ask"
+   ]
+  },
+  "max_page_lines": 6,
+  "sentence_templates": {
+   "cause": {
+    "CMP-DRIVER": {
+     "item": "{name:driver_current} ({?driver_change|adding|taking off|moving} {abs:driver_change})",
+     "lead": "{Name:total_current} moved from {v:total_base} {when:total_base} to {v:total_current} {when:total_current}, driven by {items}.",
+     "tail": "{pct:share_of_change} of the movement",
+     "weigh": "result:driver_change",
+     "amount": "driver_change",
+     "headline": "{Name:driver_current} {?driver_change|added|took|moved} {abs:driver_change} {?driver_change|to|off|in} {name:total_current}",
+     "item_same": "{member:driver_current} ({?driver_change|adding|taking off|moving} {abs:driver_change})",
+     "tail_offset": "while {name:total_current} went from {v:total_base} to {v:total_current}",
+     "headline_same": "{Member:driver_current} {?driver_change|added|took|moved} {abs:driver_change} {?driver_change|to|off|in} {name:total_current}"
+    },
+    "CMP-TREE-DRIVER": {
+     "item": "{name:driver_current} ({?contribution|adding|taking off|moving} {abs:contribution})",
+     "lead": "{Name:total_current} moved from {v:total_base} {when:total_base} to {v:total_current} {when:total_current}, driven by {items}.",
+     "tail": "{pct:share_of_change} of the movement",
+     "weigh": "result:contribution",
+     "amount": "contribution",
+     "headline": "{Name:driver_current} {?contribution|added|took|moved} {abs:contribution} {?contribution|to|off|in} {name:total_current}",
+     "tail_offset": "while {name:total_current} went from {v:total_base} to {v:total_current}"
+    },
+    "CMP-PRICE-VOLUME": {
+     "tail": "{?rate_effect|plus|less|plus} {abs:rate_effect} from value per unit",
+     "claim": "{Name:value_current} went from {v:value_base} to {v:value_current} as {name:volume_current} {?volume_change_pct|rose|fell|held} {abs:volume_change_pct} ({?volume_effect|adding|removing|changing} {abs:volume_effect}) and value per unit {?rate_change_pct|rose|fell|held} {abs:rate_change_pct} ({?rate_effect|adding|removing|changing} {abs:rate_effect}).",
+     "weigh": "result:volume_effect",
+     "headline": "{Name:value_current} {?volume_effect|gained|lost|held} {abs:volume_effect} from volume"
+    },
+    "CMP-CHANGE": {
+     "tail": "from {v:base} {when:base}",
+     "claim": "{Name:current} moved from {v:base} {when:base} to {v:current} {when:current}, driven by the {abs:change} change over that period.",
+     "weigh": "result:change",
+     "headline": "{Name:current} {?change|up|down|unchanged} {abs:change} to {v:current} {when:current}"
+    }
+   },
+   "trend": {
+    "CMP-CAGR": {
+     "tail": "from {v:first} {when:first} to {v:last} {when:last}",
+     "claim": "{Name:last} {?cagr|compounded at|fell at|was flat at} {abs:cagr} a year, from {v:first} {when:first} to {v:last} {when:last}.",
+     "sign_of": "cagr",
+     "headline": "{Name:last} {?cagr|compounding at|declining at|flat at} {abs:cagr} a year"
+    },
+    "CMP-CHANGE": {
+     "tail": "from {v:base} {when:base}",
+     "claim": "{Name:current} {?change|rose|fell|held} {abs:change} ({abs:change_pct}) to {v:current} {when:current}, from {v:base} {when:base}.",
+     "weigh": "result:change",
+     "headline": "{Name:current} {?change|up|down|unchanged} {abs:change_pct} to {v:current} {when:current}",
+     "claim_flat": "{Name:current} held at {v:current} {when:current}, a change of {abs:change_pct} from {p:base}.",
+     "claim_rate": "{Name:current} {?change|rose|fell|held} to {v:current} {when:current} from {v:base} {when:base}, a move of {pts:change}.",
+     "claim_turned": "{Name:current} {?change|rose|fell|held} by {abs:change}, from {v:base} {when:base} to {v:current} {when:current}.",
+     "headline_flat": "{Name:current} holds at {v:current}, a {abs:change_pct} change",
+     "headline_rate": "{Name:current} {?change|up|down|unchanged} {pts:change} to {v:current} {when:current}",
+     "headline_turned": "{Name:current} {?change|up|down|unchanged} {abs:change} to {v:current} {when:current}"
+    },
+    "CMP-RATIO-TREND": {
+     "tail": "from {r:ratio_base} {when:numerator_base}",
+     "claim": "{Name:numerator_current} {?change|rose|fell|held} from {r:ratio_base} to {r:ratio_current} of {name:denominator_current} between {p:numerator_base} and {p:numerator_current}.",
+     "sign_of": "change",
+     "headline": "{Name:numerator_current} {?change|up|down|unchanged} to {r:ratio_current} of {name:denominator_current}",
+     "claim_flat": "{Name:numerator_current} held at {r:ratio_current} of {name:denominator_current} between {p:numerator_base} and {p:numerator_current}.",
+     "headline_flat": "{Name:numerator_current} holds at {r:ratio_current} of {name:denominator_current}"
+    },
+    "CMP-MULTIPLE-TREND": {
+     "tail": "from {r:multiple_base} {when:numerator_base}",
+     "claim": "{Name:numerator_current} over {name:denominator_current} moved from {r:multiple_base} {when:numerator_base} to {r:multiple_current} {when:numerator_current}.",
+     "sign_of": "change",
+     "headline": "{Name:numerator_current} cover of {name:denominator_current} at {r:multiple_current}"
+    }
+   },
+   "default": {
+    "tail": "{results}",
+    "claim": "{Name:first}: {results}.",
+    "headline": "{Name:first}"
+   },
+   "comparison": {
+    "CMP-CONC": {
+     "tail": "{pct:rest_share} sits elsewhere",
+     "claim": "{Member:largest} accounted for {pct:largest_share} of {name:total} {when:total} ({v:largest} of {v:total}), leaving {r:rest} elsewhere.",
+     "headline": "{pct:largest_share} of {name:total} sits in {member:largest}"
+    },
+    "CMP-PLAN": {
+     "tail": "{v:actual} against {v:plan}",
+     "claim": "{Name:actual} of {v:actual} {when:actual} was {abs:variance} ({abs:variance_pct}) {?variance|ahead of|behind|in line with} the {name:plan} of {v:plan}.",
+     "weigh": "result:variance",
+     "headline": "{Name:actual} {abs:variance_pct} {?variance|ahead of|behind|in line with} {name:plan}"
+    },
+    "CMP-RATIO": {
+     "tail": "{v:numerator} against {v:denominator}",
+     "claim": "{Name:numerator} came to {v:numerator} {when:numerator}, {r:ratio} the {name:denominator} of {v:denominator}.",
+     "headline": "{Name:numerator} at {r:ratio} {name:denominator}",
+     "claim_percent": "{Name:numerator} came to {v:numerator} {when:numerator}, {pct:ratio} of {name:denominator} ({v:denominator}).",
+     "headline_percent": "{Name:numerator} at {pct:ratio} of {name:denominator}"
+    },
+    "CMP-SHARE": {
+     "tail": "{v:part} against {v:whole}",
+     "claim": "{Name:part} came to {v:part} {when:part}, equal to {pct:share} of {name:whole} ({v:whole}).",
+     "headline": "{Name:part} at {pct:share} of {name:whole}"
+    },
+    "CMP-ASSUME": {
+     "tail": "{v:assumed} against {v:actual}",
+     "claim": "{Name:assumed} of {v:assumed} stood {abs:gap} ({abs:gap_pct}) {?gap|below|above|level with} {name:actual} of {v:actual}.",
+     "weigh": "result:gap",
+     "headline": "{Name:assumed} {abs:gap_pct} {?gap|below|above|level with} {name:actual}"
+    },
+    "CMP-CHANGE": {
+     "tail": "{v:current} against {v:base}",
+     "claim": "{Name:current} came to {v:current} {when:current}, {abs:change} {?change|above|below|level with} {name:base} ({v:base}).",
+     "weigh": "result:change",
+     "headline": "{Name:current} {?change|above|below|level with} {name:base} by {abs:change}",
+     "tail_flat": "at {v:current}",
+     "tail_same": "{v:current} {when:current}",
+     "claim_flat": "{Name:current} came to {v:current} {when:current}, {abs:change} apart from {name:base}.",
+     "claim_rate": "{Name:current} came to {v:current} {when:current}, {pts:change} {?change|above|below|level with} {name:base} ({v:base}).",
+     "claim_same": "{Name:current} came to {v:current} {when:current}, {abs:change_pct} {?change|higher|lower|different} than {when:base} ({v:base}).",
+     "claim_turned": "{Name:current} came to {v:current} {when:current}, {abs:change} {?change|above|below|level with} {when:base} ({v:base}).",
+     "headline_flat": "{Name:current} within {abs:change} of {name:base}",
+     "headline_rate": "{Name:current} {?change|above|below|level with} {name:base} by {pts:change}",
+     "headline_same": "{Name:current} {?change|up|down|unchanged} {abs:change_pct} on {p:base}",
+     "headline_turned": "{Name:current} {?change|up|down|unchanged} {abs:change} on {p:base}"
+    },
+    "CMP-SOURCE": {
+     "tail": "{v:selected} against {v:other}",
+     "claim": "{Name:selected} came to {v:selected} {when:selected}, {abs:difference} {?difference|below|above|level with} {name:other} ({v:other}); the two need reconciling.",
+     "weigh": "result:difference",
+     "headline": "{Name:selected} sources differ by {abs:difference}",
+     "tail_flat": "at {v:selected}, matching the second figure",
+     "claim_flat": "{Name:selected} of {v:selected} {when:selected} tied to {name:other}, within {abs:difference}.",
+     "claim_same": "{Name:selected} {when:selected} came to {v:selected} in the selected source and {v:other} in a second source, a difference of {abs:difference}.",
+     "headline_flat": "{Name:selected} ties across sources within {abs:difference}",
+     "claim_flat_same": "{Name:selected} of {v:selected} {when:selected} tied to a second source, within {abs:difference}."
+    },
+    "CMP-EX-LARGEST": {
+     "tail": "against {abs:growth} {?growth|growth|decline|change} including it",
+     "claim": "{Name:total_current} {?growth|grew|fell|held} {abs:growth}; without {member:largest_current} it {?growth_without_largest|grew|fell|held} {abs:growth_without_largest}.",
+     "sign_of": "growth",
+     "headline": "{Name:total_current} {?growth_without_largest|up|down|flat} {abs:growth_without_largest} without {member:largest_current}"
+    },
+    "CMP-GROWTH-VS-MARKET": {
+     "tail": "{r:company_cagr} against {r:market_cagr} a year",
+     "claim": "{Name:company_last} compounded at {r:company_cagr} a year against {r:market_cagr} for the market, {?outperformance|gaining|losing|holding} share ({r:share_first} to {r:share_last}).",
+     "headline": "{Name:company_last} growth {?outperformance|beats|trails|matches} the market by {pts:outperformance}"
+    },
+    "CMP-IMPLIED-MULTIPLE": {
+     "tail": "against a stated {v:stated}",
+     "claim": "{Name:value} of {v:value} implied {r:implied} {name:base}, {abs:gap} {?gap|above|below|level with} the stated {v:stated}.",
+     "headline": "{Name:value} implies {r:implied} {name:base}"
+    }
+   },
+   "implication": {
+    "CMP-RTG": {
+     "tail": "against {r:run_rate_per_month} to date",
+     "claim": "Reaching the {name:plan_full} of {v:plan_full} {when:plan_full} needs a further {r:required_to_go}, which is {r:required_per_month} a month against {r:run_rate_per_month} delivered so far.",
+     "short": "the plan needs {r:required_per_month} a month",
+     "weigh": "result:required_to_go",
+     "sign_of": "required_to_go",
+     "headline": "{Name:plan_full} needs {r:required_per_month} a month",
+     "tail_met": "by {v:ytd_actual} to date",
+     "claim_met": "{Name:ytd_actual} to date already covers the {name:plan_full} of {v:plan_full}, with {abs:required_to_go} to spare.",
+     "short_met": "the plan is already covered",
+     "headline_met": "{Name:plan_full} already covered, with {abs:required_to_go} to spare"
+    },
+    "CMP-PLAN": {
+     "tail": "{times} the materiality threshold",
+     "claim": "The {abs:variance} gap to {name:plan} is {times} the deal's materiality threshold, so the plan needs support.",
+     "short": "a plan gap {times} the materiality threshold",
+     "weigh": "result:variance",
+     "headline": "{Name:actual} gap to plan of {abs:variance}"
+    },
+    "CMP-SENS": {
+     "tail": "from {v:base}",
+     "claim": "A {abs:param_shock} {?param_shock|rise|fall|move} in {name:base} would {?impact|add|remove|change} {abs:impact}, leaving {r:flexed}.",
+     "short": "a {abs:param_shock} shock {?impact|adds|removes|moves} {abs:impact}",
+     "weigh": "result:impact",
+     "sign_of": "impact",
+     "headline": "{Name:base} moves to {r:flexed} under a {abs:param_shock} shock"
+    },
+    "CMP-RATIO": {
+     "tail": "{v:numerator} against {v:denominator}",
+     "claim": "{Name:numerator} came to {v:numerator} {when:numerator}, {r:ratio} the {name:denominator} of {v:denominator}.",
+     "headline": "{Name:numerator} at {r:ratio} {name:denominator}",
+     "claim_percent": "{Name:numerator} came to {v:numerator} {when:numerator}, {pct:ratio} of {name:denominator} ({v:denominator}).",
+     "headline_percent": "{Name:numerator} at {pct:ratio} of {name:denominator}"
+    },
+    "CMP-SHARE": {
+     "tail": "{v:part} against {v:whole}",
+     "claim": "{Name:part} came to {v:part} {when:part}, equal to {pct:share} of {name:whole} ({v:whole}).",
+     "headline": "{Name:part} at {pct:share} of {name:whole}"
+    },
+    "CMP-CHANGE": {
+     "tail": "{times} the materiality threshold",
+     "claim": "The {abs:change} movement in {name:current} is {times} the deal's materiality threshold, which means it changes the earnings case.",
+     "short": "a movement {times} the materiality threshold",
+     "weigh": "result:change",
+     "headline": "{Name:current} movement of {abs:change}"
+    },
+    "CMP-CONC": {
+     "tail": "{pct:rest_share} sits elsewhere",
+     "claim": "{Member:largest} accounted for {pct:largest_share} of {name:total} {when:total}, which means concentration changes the deal case.",
+     "short": "concentration in {member:largest}",
+     "weigh": "result:largest_share",
+     "headline": "{pct:largest_share} of {name:total} sits in {member:largest}"
+    },
+    "CMP-SHARE": {
+     "tail": "{v:part} against {v:whole}",
+     "claim": "{Name:part} came to {pct:share} of {name:whole}, which means that share changes the earnings case.",
+     "weigh": "result:share",
+     "headline": "{Name:part} at {pct:share} of {name:whole}"
+    },
+    "CMP-GROW-BY": {
+     "tail": "{?increase|an increase|a reduction|a change} of {abs:increase}",
+     "claim": "Applying the {name:rate} of {v:rate} to {name:base} of {v:base} gives {r:grown}, {?increase|up|down|unchanged by} {abs:increase}.",
+     "weigh": "result:increase",
+     "headline": "{Name:base} steps to {r:grown} after the {name:rate}"
+    },
+    "CMP-EXPOSURE": {
+     "tail": "{v:share} of {v:base}",
+     "claim": "{Name:share} of {v:share} equated to {r:exposed} of {name:base}.",
+     "weigh": "result:exposed",
+     "headline": "{r:exposed} of {name:base} sits behind {name:share}"
+    },
+    "CMP-MOMENTUM": {
+     "tail": "{r:momentum_full} against {v:plan_full}",
+     "claim": "At the year-to-date {?ytd_growth|growth|decline|run rate} of {abs:ytd_growth}, {name:ytd} would reach {r:momentum_full} {when:plan_full}, {abs:momentum_vs_plan} {?momentum_vs_plan|above|below|level with} the {name:plan_full} of {v:plan_full}.",
+     "short": "momentum lands {abs:momentum_vs_plan} {?momentum_vs_plan|above|below|level with} plan",
+     "weigh": "result:momentum_vs_plan",
+     "sign_of": "momentum_vs_plan",
+     "headline": "{Name:ytd} momentum lands {abs:momentum_vs_plan} {?momentum_vs_plan|above|below|level with} plan"
+    }
+   },
+   "contradiction": {
+    "CMP-SOURCE": {
+     "tail": "{v:selected} against {v:other}",
+     "claim": "{Name:selected} came to {v:selected} {when:selected}, {abs:difference} {?difference|below|above|level with} {name:other} ({v:other}); the two need reconciling.",
+     "weigh": "result:difference",
+     "headline": "{Name:selected} sources differ by {abs:difference}",
+     "tail_flat": "at {v:selected}, matching the second figure",
+     "claim_flat": "{Name:selected} of {v:selected} {when:selected} tied to {name:other}, within {abs:difference}.",
+     "claim_same": "{Name:selected} {when:selected} came to {v:selected} in the selected source and {v:other} in a second source, a difference of {abs:difference}.",
+     "headline_flat": "{Name:selected} ties across sources within {abs:difference}",
+     "claim_flat_same": "{Name:selected} of {v:selected} {when:selected} tied to a second source, within {abs:difference}."
+    }
+   }
+  },
+  "drop_label_suffixes": [
+   "(total)",
+   "(net cash if negative)",
+   "(list or realised)"
+  ],
+  "materiality_recipes": [
+   "CMP-CHANGE",
+   "CMP-PLAN"
+  ],
+  "percent_comparisons": [
+   "FDD-01.materiality_to_ebitda",
+   "FDD-01.materiality_to_revenue",
+   "FDD-02.cash_conversion",
+   "FDD-03.adjustments_to_ebitda",
+   "FDD-05.adjustments_to_ebitda",
+   "FDD-14.rent_to_revenue",
+   "FDD-15.wc_to_revenue",
+   "FDD-16.payout_ratio",
+   "FDD-17.asset_age",
+   "CDD-07.relative_share"
+  ],
+  "materiality_title_recipes": [
+   "CMP-CHANGE",
+   "CMP-PLAN",
+   "CMP-DRIVER",
+   "CMP-TREE-DRIVER"
+  ],
+  "zero_below": {
+   "PERCENT": 0.0005,
+   "CURRENCY": 0.5,
+   "RATIO": 0.005,
+   "MULTIPLE": 0.005
+  }
+ },
+ "layout_policy": {
+  "rule": "Observations are labelled paragraphs, fitted by measuring the text. What does not fit moves to the slide notes, lowest rank first; no string is shortened.",
+  "max_paragraphs": 6,
+  "paragraph_labels": {
+   "trend": "What changed",
+   "cause": "Why",
+   "comparison": "Against what",
+   "contradiction": "Conflict",
+   "implication": "So what",
+   "ask": "Ask"
+  },
+  "panel_font_pt": [
+   10.5,
+   9
+  ],
+  "moved_note": "Moved from the page: {text}",
+  "see_notes": "See the slide notes."
+ },
+ "review_policy": {
+  "note": "An independent reviewer scores each analysis page from the page, its exhibit and its insights. Tests are about reasoning, not deal content. Report type may drop or retune a test.",
+  "max_reworks": 2,
+  "partial_line": "Partial page, failed review: {tests}.",
+  "request_token": "req",
+  "request_id_pattern": "\\bR\\d{2,}\\b",
+  "ask_label": "Ask",
+  "up_words": [
+   "rose",
+   "grew",
+   "increased",
+   "higher",
+   "ahead",
+   "above",
+   "expanded",
+   "improved",
+   "up from"
+  ],
+  "down_words": [
+   "fell",
+   "declined",
+   "decreased",
+   "lower",
+   "behind",
+   "below",
+   "contracted",
+   "deteriorated",
+   "down from"
+  ],
+  "agree_words": [
+   "matches",
+   "agrees with",
+   "in line with",
+   "reconciles to",
+   "equals"
+  ],
+  "tests": [
+   {
+    "id": "finding",
+    "label": "states a finding",
+    "kinds": [
+     "trend",
+     "cause",
+     "comparison",
+     "implication",
+     "contradiction"
+    ]
+   },
+   {
+    "id": "cause",
+    "label": "explains a cause",
+    "kinds": [
+     "cause"
+    ]
+   },
+   {
+    "id": "comparison",
+    "label": "makes a comparison",
+    "kinds": [
+     "comparison",
+     "trend",
+     "contradiction"
+    ]
+   },
+   {
+    "id": "implication",
+    "label": "states the implication",
+    "kinds": [
+     "implication"
+    ]
+   },
+   {
+    "id": "ask",
+    "label": "names the ask",
+    "kinds": [
+     "ask"
+    ]
+   },
+   {
+    "id": "exhibit",
+    "label": "nothing contradicts the exhibit",
+    "kinds": []
+   }
+  ],
+  "by_report": {
+   "FDD": {
+    "required": [
+     "finding",
+     "cause",
+     "comparison",
+     "implication",
+     "ask",
+     "exhibit"
+    ]
+   },
+   "CDD": {
+    "required": [
+     "finding",
+     "cause",
+     "comparison",
+     "implication",
+     "ask",
+     "exhibit"
+    ]
+   }
+  }
+ },
+ "release_policy": {
+  "note": "Deck-level release tests and the multi-deal proof. Answer keys are test data, never code.",
+  "recall_threshold": 0.8,
+  "title_separator": " — ",
+  "partial_prefix": "Partial page",
+  "truncated_endings": [
+   "…",
+   "..."
+  ],
+  "figure_rel_tol": 0.05,
+  "figure_abs_tol": 0.05
+ }
 }

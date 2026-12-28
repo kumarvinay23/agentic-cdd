@@ -53,6 +53,9 @@ def test_format_pptx_money_table_and_prose() -> None:
     assert format_pptx_money(13.282, prose=False) == "13,282"
     assert format_pptx_money(0.572, prose=False) == "572"
     assert format_pptx_money(-0.65, prose=False) == "(650)"
+    # A9 — sub-$1k table cells round to whole thousands (no 0.65 / 0.04).
+    assert format_pptx_money(0.00065, prose=False) == "1"
+    assert format_pptx_money(0.00004, prose=False) == "0"
     assert format_pptx_money(13.282, prose=True) == "$13.28m"
     assert format_pptx_money(0.572, prose=True) == "$572k"
     assert format_pptx_money(-0.65, prose=True) == "($650k)"

@@ -72,20 +72,71 @@ def _discover_product_streams(
         # Normalise common "X Sales" → short channel-style label when unused.
         m = re.match(r"(?i)^(.+?)\s+sales$", cap)
         stem = m.group(1).strip() if m else ""
-        if stem and stem.lower() not in seen:
-            # Drop stripped stem when a longer product label already covers it
-            # (e.g. "Compost Sales" → "Compost" duplicates "Compost & products").
-            if any(
-                existing.startswith(stem.lower()) and existing != stem.lower()
-                for existing in seen
-            ):
+
+        def _merge_caption_into(target_label: str) -> bool:
+            """B3 — merge caption onto an existing row; never drop YTD sources."""
+            for i, (existing_label, caps) in enumerate(out):
+                if existing_label.lower() != target_label.lower():
+                    continue
+                if cap not in caps:
+                    out[i] = (existing_label, tuple([*caps, cap]))
                 seen.add(cap.lower())
+                if stem:
+                    seen.add(stem.lower())
+                return True
+            return False
+
+        if stem:
+            # Longer sibling already present (e.g. "Compost & products") —
+            # merge "Compost Sales" into that row instead of adding "Compost"
+            # as a second additive stream (which double-counts FY by ~$250k).
+            sibling = next(
+                (
+                    existing
+                    for existing in list(seen)
+                    if existing.startswith(stem.lower()) and existing != stem.lower()
+                ),
+                None,
+            )
+            if sibling is not None:
+                # Find the display label that matches this sibling key.
+                for existing_label, _caps in out:
+                    if existing_label.lower() == sibling or existing_label.lower().startswith(
+                        stem.lower()
+                    ):
+                        _merge_caption_into(existing_label)
+                        break
+                else:
+                    seen.add(cap.lower())
+                continue
+            if stem.lower() in seen:
+                _merge_caption_into(stem)
                 continue
             label = stem
         if label.lower() in seen:
+            _merge_caption_into(label)
             continue
         # Verify at least one FY amount resolves.
         if _fy_amount(rows, (cap,), years[-1] if years else 2025, scale) is None:
+            continue
+        # If a shorter stem row already exists (Compost) and this caption is the
+        # longer sibling (Compost & products), promote/merge into the longer label.
+        absorbed = False
+        for i, (existing_label, caps) in enumerate(list(out)):
+            el = existing_label.lower()
+            cl = label.lower()
+            if cl.startswith(el) and cl != el:
+                merged = tuple(dict.fromkeys([*caps, cap, existing_label]))
+                out[i] = (label, merged)  # promote to longer display label
+                seen.add(cl)
+                seen.add(cap.lower())
+                absorbed = True
+                break
+            if el.startswith(cl) and cl != el:
+                _merge_caption_into(existing_label)
+                absorbed = True
+                break
+        if absorbed:
             continue
         out.append((label, (cap,)))
         seen.add(label.lower())
@@ -132,7 +183,11 @@ class TradingPack:
     top5_muni_share: float | None = None
     top10_commercial_share: float | None = None
     top20_commercial_share: float | None = None
+    # A10 — municipal billings population (same source as top-contract billings).
+    muni_billings_total: float | None = None
     revenue_fy: dict[int, float] = field(default_factory=dict)
+    workbook_revenue_fy: dict[int, float] = field(default_factory=dict)
+    workbook_dc_billings: float | None = None
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -322,6 +377,70 @@ def _apply_concentration_from_extract(
         pack.dc_billings = float(top_amt)
         pack.top_contract_label = top_label
 
+    # A10 — same-population municipal billings total.
+    # Prefer an explicit total caption, else sum unique Municipal Account NN rows
+    # from investor/workbook sources (accounts MA municipal revenue is a different
+    # population and must not be the denominator for Account 01 billings).
+    total_caps = (
+        "Total municipal billings",
+        "Municipal billings total",
+        "Total Municipal Contracts",
+        "Municipal contracts total",
+        "Total municipal contract billings",
+    )
+    total_amt, _ = _extract_caption_amount(
+        rows,
+        captions=total_caps,
+        year=year,
+        target_scale=scale,
+        prefer_source=("investor", "workbook", "cim"),
+    )
+    if total_amt is not None and abs(float(total_amt)) > 1e-12:
+        pack.muni_billings_total = float(total_amt)
+    else:
+        by_acct: dict[str, tuple[float, int]] = {}
+        for r in rows:
+            cap = str(getattr(r, "caption", "") or "").strip()
+            m = re.search(r"(?i)^municipal\s+account\s+(\d+)", cap)
+            if not m:
+                continue
+            if getattr(r, "fiscal_year", None) != year:
+                continue
+            if getattr(r, "value", None) is None:
+                continue
+            src = str(
+                getattr(r, "source", None)
+                or getattr(r, "source_file", None)
+                or getattr(r, "document", None)
+                or ""
+            ).lower()
+            # Prefer investor/workbook; still accept unknown source if no IW peers.
+            rank = 0
+            if any(h in src for h in ("investor", "workbook", "cim", "contract")):
+                rank = 2
+            elif any(h in src for h in ("monthly", "management", "financial", "qbo")):
+                rank = 0
+            else:
+                rank = 1
+            val = _value_in_scale(
+                float(r.value), from_scale=getattr(r, "scale", None), to_scale=scale
+            )
+            if val is None:
+                continue
+            key = m.group(1).lstrip("0") or "0"
+            prior = by_acct.get(key)
+            if prior is None or rank > prior[1] or (
+                rank == prior[1] and abs(float(val)) > abs(prior[0])
+            ):
+                by_acct[key] = (float(val), rank)
+        # Prefer workbook-ranked accounts when any exist.
+        if any(rank >= 2 for _v, rank in by_acct.values()):
+            chosen = [v for v, rank in by_acct.values() if rank >= 2]
+        else:
+            chosen = [v for v, _rank in by_acct.values()]
+        if len(chosen) >= 2:
+            pack.muni_billings_total = float(sum(chosen))
+
     # Ratio-style captions discovered by wording, not fixed customer names.
     # Match top-N first so "Top 5 % of municipal" (88.1%) never lands on Account 01.
     ratio_specs = [
@@ -434,10 +553,28 @@ def build_trading_pack(
             pack.fy.setdefault(label, {})[year] = amt
             if label == "Revenue":
                 pack.revenue_fy[year] = amt
+                wb_amt, _ = _extract_caption_amount(
+                    rows,
+                    captions=caps,
+                    year=year,
+                    target_scale=scale,
+                    prefer_source=("investor", "workbook"),
+                )
+                if wb_amt is not None:
+                    pack.workbook_revenue_fy[year] = float(wb_amt)
 
     # Concentration captions discovered from the extract (no fixed customer names).
     year_c = years[-1] if years else 2025
     _apply_concentration_from_extract(pack, rows, year=year_c, scale=scale)
+    wb_bill, _ = _extract_caption_amount(
+        rows,
+        captions=(pack.top_contract_label,) if pack.top_contract_label else ("Municipal Account 01",),
+        year=year_c,
+        target_scale=scale,
+        prefer_source=("investor", "workbook", "cim"),
+    )
+    if wb_bill is not None:
+        pack.workbook_dc_billings = float(wb_bill)
 
     # YTD: prefer extract YTD rows; fill gaps from monthly workbook sums.
     xlsx = _monthly_xlsx(deal_slug)
@@ -516,6 +653,27 @@ def build_trading_pack(
                 f"YTD {y} EBITDA stripped bad-debt add-back "
                 f"({abs(float(bad_ytd)):.4g} {scale})"
             )
+
+    # A5 / B2 — drop scale-outlier EBITDA cells before they reach chapter tables.
+    try:
+        from agetic_cdd_api.services_fdd_ebitda import sanitize_ebitda_value
+
+        for series_name in ("EBITDA", "EBITDA (management)"):
+            for series in (pack.fy.get(series_name), pack.ytd.get(series_name)):
+                if not series:
+                    continue
+                for y, val in list(series.items()):
+                    clean = sanitize_ebitda_value(val)
+                    if clean is None:
+                        series.pop(y, None)
+                        pack.notes.append(
+                            f"Dropped scale-outlier {series_name} {y} "
+                            f"({val}) — extraction_failed"
+                        )
+                    else:
+                        series[y] = clean
+    except Exception:
+        pass
 
     if pack.has_streams:
         pack.notes.append("Stream mix from monthly management accounts")
@@ -614,21 +772,57 @@ def concentration_rows(pack: TradingPack, *, year: int = 2025) -> list[tuple[str
         if rev is not None and abs(float(rev)) > 1e-12:
             rows.append(
                 (
-                    f"{contract} share of total revenue",
+                    f"{contract} share of total revenue (accounts)",
                     100.0 * float(pack.dc_billings) / float(rev),
                     "pct",
                 )
             )
-    # Prefer billings ÷ municipal when both exist (Account 01 $3.08m / $4.87m = 63.2%).
-    # Extract dc_share_of_muni is fallback only — it was polluted by Top-5 88.1%.
-    if pack.dc_billings is not None and muni is not None and abs(float(muni)) > 1e-12:
+    wb_rev = pack.workbook_revenue_fy.get(year)
+    wb_bill = pack.workbook_dc_billings if pack.workbook_dc_billings is not None else pack.dc_billings
+    if (
+        wb_bill is not None
+        and wb_rev is not None
+        and abs(float(wb_rev)) > 1e-12
+    ):
         rows.append(
             (
-                f"{contract} share of municipal billings",
-                100.0 * float(pack.dc_billings) / float(muni),
+                f"{contract} share of total revenue (workbook)",
+                100.0 * float(wb_bill) / float(wb_rev),
                 "pct",
             )
         )
+    # A10 — share metrics declare rank_set + denominator concept on one population.
+    # Prefer billings ÷ municipal *billings* when a billings total is known; else
+    # accounts municipal revenue with an explicit label.
+    from agetic_cdd_api.services_fdd_evidence_objects import share_metric
+
+    muni_billings_total = getattr(pack, "muni_billings_total", None)
+    if (
+        pack.dc_billings is not None
+        and muni_billings_total is not None
+        and abs(float(muni_billings_total)) > 1e-12
+    ):
+        sm = share_metric(
+            label=f"{contract} share of municipal billings",
+            numerator=float(pack.dc_billings),
+            denominator=float(muni_billings_total),
+            rank_set="top_contract_billings",
+            denominator_concept="municipal_billings",
+            source="investor workbook",
+        )
+        if sm is not None:
+            rows.append(sm.as_row())
+    elif pack.dc_billings is not None and muni is not None and abs(float(muni)) > 1e-12:
+        sm = share_metric(
+            label=f"{contract} share of municipal revenue (accounts)",
+            numerator=float(pack.dc_billings),
+            denominator=float(muni),
+            rank_set="top_contract_billings",
+            denominator_concept="accounts_municipal_revenue",
+            source="monthly accounts",
+        )
+        if sm is not None:
+            rows.append(sm.as_row())
     elif pack.dc_share_of_muni is not None:
         share = float(pack.dc_share_of_muni)
         if share <= 1.5:

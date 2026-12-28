@@ -6,7 +6,7 @@ import json
 from collections.abc import Iterator
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -137,6 +137,21 @@ def databook_publish(
     deal = get_deal(db, org_id=auth.organization.id, deal_id=deal_id)
     published = publish_databook(deal, confirmed_by=auth.user.email)
     return {"success": True, "data": published}
+
+
+@router.get("/portfolios/{deal_id}/databook/comparisons")
+def databook_comparisons(
+    deal_id: str,
+    schedule_id: list[str] | None = Query(default=None),
+    auth: AuthContext = Depends(get_current_auth),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Each schedule's required comparisons: insights built, or why they could not be."""
+    from agetic_cdd_api.services_comparisons import run_comparisons
+
+    deal = get_deal(db, org_id=auth.organization.id, deal_id=deal_id)
+    run = run_comparisons(str(deal.id), schedule_ids=schedule_id or None)
+    return {"success": True, "data": run.as_dict()}
 
 
 @router.post("/portfolios/{deal_id}/pipeline/run", status_code=status.HTTP_202_ACCEPTED)

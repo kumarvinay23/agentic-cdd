@@ -119,6 +119,37 @@ def test_eight_labels_complete_and_incomplete() -> None:
     assert eight_labels_from_cell(thin).missing_fields()
 
 
+def test_eight_labels_soft_defaults_money_unit() -> None:
+    """Money cells that omit unit still satisfy the unit label (G6)."""
+    cell = ReleasedCell(
+        metric_key="revenue",
+        fiscal_year=2024,
+        status=ReleaseCellStatus.PROVEN,
+        value=10.0,
+        scope="company",
+        statement="IS",
+        period_end="2024-12-31",
+        period_length="FY",
+        source_basis=SourceBasis.MANAGEMENT,
+        source_ref=SourceRef(doc="accounts.xlsx", page=1),
+        proof_level=ProofLevel.L2,
+        captions=["Revenue"],
+    )
+    labels = eight_labels_from_cell(cell)
+    assert "unit" not in labels.missing_fields()
+    assert labels.unit
+    release = DatabookRelease(
+        release_id="rel_unit",
+        version=1,
+        created_at="2026-10-06T00:00:00Z",
+        deal_slug="unit-deal",
+        source="manual",
+        cells=[cell],
+    )
+    a = assess_databook_contract(release, deal_slug="unit-deal")
+    assert a.complete and a.g6_allowed
+
+
 def test_contract_incomplete_without_release(deal_root: Path) -> None:
     a = assess_databook_contract(None, deal_slug="x")
     assert a.draft_mode and not a.complete and not a.g6_allowed

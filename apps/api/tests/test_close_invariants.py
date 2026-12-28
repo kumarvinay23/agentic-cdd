@@ -332,7 +332,7 @@ def _sql_fact(url, fact_id, *, months=12, end="2025-12-31", start="2025-01-01", 
         " period_type, period_start, period_end, months_covered, fiscal_year, basis,"
         " status, evidence_tier, source_location_ids"
         ") VALUES ("
-        f"'{fact_id}', 'close-slice3-refuse', '1.0.0', '{concept}', 1, 'CURRENCY', {currency},"
+        f"'{fact_id}', 'close-slice3-refuse', '{load_ontology().version}', '{concept}', 1, 'CURRENCY', {currency},"
         f" '{period_type}', DATE '{start}', DATE '{end}', {months}, 2025, 'ACTUAL',"
         " 'SELECTED', 'A', ARRAY['loc-1']);",
     )

@@ -60,8 +60,9 @@ def test_evaluate_sets_subject_target_verdict() -> None:
         claimed_value=14.0,
     )
     out = evaluate_financial_claim(claim, facts)
-    assert out.verdict == "contradicted"
-    assert out.test_result == "contradicted"
+    # A6 — dual evidenced sources differ → unresolved (never auto-reject).
+    assert out.verdict == "unresolved"
+    assert out.test_result == "unresolved"
     assert out.source_agent == "historical_performance"
     assert "Monthly management accounts" in out.target_document
     assert out.target_location
@@ -114,7 +115,7 @@ def test_zero_claim_vs_material_databook_is_false_gap() -> None:
     )
     assert evaluate_financial_claim(claim_neg, facts_neg).verdict == "false_gap"
 
-    # Real pack-vs-book gap stays contradicted.
+    # Real pack-vs-book gap is unresolved (A6) — both values kept, not rejected.
     real = ClaimsLedgerEntry(
         claim_id="c_real",
         source_agent="historical_performance",
@@ -124,7 +125,7 @@ def test_zero_claim_vs_material_databook_is_false_gap() -> None:
         fiscal_year=closed,
         claimed_value=13.412,
     )
-    assert evaluate_financial_claim(real, facts).verdict == "contradicted"
+    assert evaluate_financial_claim(real, facts).verdict == "unresolved"
 
 
 def test_is_zero_claim_false_gap_helper() -> None:
@@ -290,4 +291,4 @@ def test_self_comparison_dropped_from_ledger(monkeypatch, tmp_path) -> None:
     real = next(c for c in ledger.claims if c.claim_id == "real1")
     assert real.source_agent
     assert real.target_document
-    assert real.verdict in {"contradicted", "agrees", "unverifiable"}
+    assert real.verdict in {"contradicted", "unresolved", "agrees", "unverifiable"}

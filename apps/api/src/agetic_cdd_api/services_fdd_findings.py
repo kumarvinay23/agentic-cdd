@@ -114,11 +114,13 @@ def format_finding_card(finding: Finding) -> str:
 
 
 def finding_page_title(finding: Finding) -> str:
-    """Report page title — short id · headline (Compost Crew Latest style)."""
+    """Report page title — short id · headline (findings-report style)."""
+    from agetic_cdd_api.services_fdd_format import fit_text
+
     short = (finding.finding_id or "fnd")[-4:].upper()
     section = (finding.section_id or "").replace("SEC-", "")
     prefix = f"{section}{short}" if section else short
-    return f"{prefix} · {finding.title}"[:120]
+    return fit_text(f"{prefix} · {finding.title}", max_chars=120)
 
 
 def _from_claims(deal_slug: str, run_id: str) -> list[Finding]:
@@ -152,7 +154,7 @@ def _from_g3(store: ExhibitStoreDoc) -> list[Finding]:
                 section_id=section,
                 severity=FindingSeverity.HIGH if core else FindingSeverity.MODERATE,
                 title=f"Model check hold — {ex.title or ex.exhibit_id}",
-                observation=reason[:400],
+                observation=reason,
                 implication="Section commentary is held until the model check pack passes.",
                 ask_management="Confirm which source basis should drive this exhibit.",
                 evidence_refs=[ex.exhibit_id],
@@ -265,17 +267,21 @@ def _enrich_finding_record(finding: Finding, *, display_id: str) -> Finding:
     if not quant:
         for blob in (finding.implication, finding.observation):
             if blob:
-                quant = " ".join(str(blob).split())[:72]
+                quant = " ".join(str(blob).split())
                 break
         if not quant:
             quant = "Size / effect pending"
     protection = (finding.protection or "").strip()
     if not protection:
-        protection = (
-            " ".join(str(finding.ask_management).split())[:70]
-            if finding.ask_management
-            else "Confirm with management / counsel"
-        )
+        if finding.ask_management:
+            from agetic_cdd_api.services_fdd_format import fit_text
+
+            protection = fit_text(
+                " ".join(str(finding.ask_management).split()),
+                max_chars=70,
+            )
+        else:
+            protection = "Confirm with management / counsel"
     mechanism = finding.mechanism or _mechanism_for(finding)
     tier = (finding.tier_or_grade or "").strip() or _tier_for(finding)
     area = (finding.area or "").strip() or (finding.section_id or "").replace("SEC-", "")
@@ -289,10 +295,10 @@ def _enrich_finding_record(finding: Finding, *, display_id: str) -> Finding:
     return finding.model_copy(
         update={
             "display_id": display_id,
-            "area": area[:40],
-            "quantified_effect": quant[:120],
+            "area": area,
+            "quantified_effect": quant,
             "tier_or_grade": tier,
-            "protection": protection[:120],
+            "protection": protection,
             "mechanism": mechanism,
             "fact_ids": fact_ids[:8],
             "slide_ref": finding.slide_ref or "ch_es_findings",
@@ -304,28 +310,48 @@ def assign_findings_register(
     findings: list[Finding],
     *,
     population_limit: int = 12,
+    prior: list[Finding] | None = None,
 ) -> tuple[list[Finding], list[str]]:
-    """Assign stable F01… display_ids; declare the IC population."""
+    """Assign F01… display_ids once; declare the IC population.
+
+    On the first build the population is numbered in rank order. On a later build a
+    finding keeps the ID it already has, and a new finding takes the next unused
+    number so an ID is never given to a different finding.
+    """
     ranked = top_findings(findings, limit=max(population_limit, len(findings)))
-    # Population = diligence items that may appear on ES / protections (high/mod first).
     population_src = [
         f
         for f in ranked
         if f.severity in {FindingSeverity.HIGH, FindingSeverity.MODERATE}
     ] or ranked[:population_limit]
     population_src = population_src[:population_limit]
-    id_by_finding: dict[str, str] = {}
-    for i, f in enumerate(population_src, start=1):
-        id_by_finding[f.finding_id] = f"F{i:02d}"
-    # Remaining findings get F-numbers after the population for stable refs.
-    next_i = len(population_src) + 1
-    enriched: list[Finding] = []
-    for f in sort_findings(findings):
-        did = id_by_finding.get(f.finding_id)
-        if not did:
-            did = f"F{next_i:02d}"
+    prior_ids = {
+        f.finding_id: str(f.display_id)
+        for f in (prior or [])
+        if f.finding_id and str(f.display_id or "").startswith("F")
+    }
+    used = set(prior_ids.values())
+    next_i = (max((int(d[1:]) for d in used if d[1:].isdigit()), default=0) + 1)
+    id_by_finding: dict[str, str] = dict(prior_ids)
+    mint_order = (
+        list(population_src)
+        + [f for f in sort_findings(findings) if f.finding_id not in {p.finding_id for p in population_src}]
+        if not prior_ids
+        else sort_findings(findings)
+    )
+    for finding in mint_order:
+        if finding.finding_id in id_by_finding:
+            continue
+        while f"F{next_i:02d}" in used:
             next_i += 1
-        enriched.append(_enrich_finding_record(f, display_id=did))
+        display = f"F{next_i:02d}"
+        id_by_finding[finding.finding_id] = display
+        used.add(display)
+        next_i += 1
+    enriched = [
+        _enrich_finding_record(f, display_id=id_by_finding[f.finding_id])
+        for f in sort_findings(findings)
+    ]
     population = [id_by_finding[f.finding_id] for f in population_src]
     return enriched, population
 
@@ -788,7 +814,7 @@ def _from_cost_pressure(
             section_id="SEC-D",
             severity=FindingSeverity.HIGH,
             title=f"Cost growth outpaced revenue into FY{closed}",
-            observation=obs[:420],
+            observation=obs,
             implication=(
                 "Earnings compression is driven by opex intensity, not revenue "
                 "decline — diligence should test whether labour and SG&A growth "
@@ -859,9 +885,24 @@ def _from_ic_diligence(
                 if v is not None
                 and "share of total revenue" in str(lab).lower()
                 and "municipal share" not in str(lab).lower()
+                and "workbook" not in str(lab).lower()
             ),
             None,
         )
+        wb_share = next(
+            (
+                float(v)
+                for lab, v, _k in conc
+                if v is not None
+                and "share of total revenue" in str(lab).lower()
+                and "workbook" in str(lab).lower()
+            ),
+            None,
+        )
+        share_basis = "accounts"
+        if wb_share is not None:
+            top_share = wb_share
+            share_basis = "workbook"
         muni_share = next(
             (
                 float(v)
@@ -871,6 +912,8 @@ def _from_ic_diligence(
             None,
         )
         share = top_share if top_share is not None else muni_share
+        if top_share is None:
+            share_basis = "accounts"
         if share is not None and share >= 0.15:
             pct = format_fdd_number(share * 100.0 if share <= 1.5 else share)
             out.append(
@@ -880,7 +923,7 @@ def _from_ic_diligence(
                     severity=FindingSeverity.HIGH if share >= 0.20 else FindingSeverity.MODERATE,
                     title="Customer / channel concentration is material",
                     observation=(
-                        f"Largest evidenced share is {pct}% of FY25 revenue; "
+                        f"Largest evidenced share is {pct}% of FY25 {share_basis} revenue; "
                         "contract term and renewal evidence remain open."
                     ),
                     implication="Earnings and retention risk concentrate in one relationship.",
@@ -888,7 +931,7 @@ def _from_ic_diligence(
                     evidence_refs=["B", "ex_m1_trading"],
                     source=FindingSource.MODEL,
                     area="Trading",
-                    quantified_effect=f"{pct}% of FY25 revenue",
+                    quantified_effect=f"{pct}% of FY25 {share_basis} revenue",
                     protection="Obtain agreement and option evidence before pricing concentration risk",
                     mechanism="condition",
                     tier_or_grade="B",
@@ -1290,7 +1333,7 @@ def _from_ic_diligence(
                 evidence_refs=["C", "ex_m6_net_debt"],
                 source=FindingSource.MODEL,
                 area="Balance sheet",
-                quantified_effect=loan_note[:80] if loan_note else "Schedule open",
+                quantified_effect=loan_note if loan_note else "Schedule open",
                 protection="Condition — loan and asset register tie-out before IC reliance",
                 mechanism="condition",
                 tier_or_grade="C",
@@ -1418,8 +1461,9 @@ def build_findings(
     update_manifest: bool = True,
 ) -> FindingsDoc:
     """Build and persist the findings ledger for a run."""
-    from agetic_cdd_api.services_fdd_store import save_findings
+    from agetic_cdd_api.services_fdd_store import load_findings, save_findings
 
+    prior_doc = load_findings(deal_slug, run_id)
     store = store or load_exhibit_store(deal_slug, run_id)
     if store is None:
         store = ExhibitStoreDoc(
@@ -1459,7 +1503,11 @@ def build_findings(
         ):
             by_stem[stem] = f
     findings = sort_findings(list(by_stem.values()))
-    findings, population = assign_findings_register(findings, population_limit=12)
+    findings, population = assign_findings_register(
+        findings,
+        population_limit=12,
+        prior=list(prior_doc.findings) if prior_doc is not None else None,
+    )
 
     doc = FindingsDoc(
         run_id=run_id,
@@ -1471,6 +1519,11 @@ def build_findings(
         version=FINDINGS_VERSION,
     )
     save_findings(doc)
+    from agetic_cdd_api.services_fdd_register import sync_register
+
+    synced, _requests = sync_register(deal_slug, run_id)
+    if synced is not None:
+        doc = synced
 
     if update_manifest:
         manifest = load_manifest(deal_slug, run_id)

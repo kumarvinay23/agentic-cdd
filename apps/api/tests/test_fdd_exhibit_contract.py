@@ -129,10 +129,10 @@ def test_enforce_drops_failed_when_requested() -> None:
     assert [s.slide_id for s in kept] == ["ok"]
 
 
-def test_plan_trading_soft_holds_margin_when_streams_do_not_foot(
+def test_plan_trading_hard_holds_margin_when_streams_do_not_foot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Soft hold keeps GP/EBITDA matrix visible while stamping footing failed."""
+    """A2 — hard hold refuses the numeric matrix when streams do not foot."""
     pack = _pack(break_fy25=True)
     monkeypatch.setattr(
         "agetic_cdd_api.services_fdd_trading.build_trading_pack",
@@ -149,13 +149,12 @@ def test_plan_trading_soft_holds_margin_when_streams_do_not_foot(
     margin = next(s for s in slides if s.slide_id == "ch_trading_margin")
     assert margin.exhibit_contract is not None
     assert margin.exhibit_contract.footing_status == "failed"
-    assert margin.exhibit_contract.hold_mode == "soft"
-    assert margin.completeness_state == "complete"
+    assert margin.exhibit_contract.hold_mode == "hard"
+    assert margin.completeness_state == "held"
     assert margin.table is not None
-    # Matrix retained (soft) — revenue / EBITDA labels still present.
     blob = " ".join(str(c) for r in margin.table.rows for c in r).lower()
-    assert "revenue" in blob or "ebitda" in blob or "gross" in blob
-    assert slide_may_draw_matrix(margin)
+    assert "do not foot" in blob or "held" in blob
+    assert not slide_may_draw_matrix(margin)
     assert any("foot" in str(o).lower() for o in (margin.observations or []))
     assert all("ex_" not in str(o) for o in (margin.observations or []))
 

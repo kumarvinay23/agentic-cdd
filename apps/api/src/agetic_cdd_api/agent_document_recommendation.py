@@ -2093,7 +2093,7 @@ def _normalise_llm_spec(raw: dict[str, Any], *, heur: dict[str, Any]) -> dict[st
     )
     # Never invent go/no-go; keep heuristic carry
     out["aligned_go_no_go"] = heur.get("aligned_go_no_go")
-    if raw.get("insight_snapshot"):
+    if isinstance(raw.get("insight_snapshot"), str) and raw["insight_snapshot"].strip():
         out["insight_snapshot"] = _soften(_clean(raw["insight_snapshot"], 400))
     rec_qa = _recommendation_evidence_qa(
         decision_stage=out["decision_stage"],

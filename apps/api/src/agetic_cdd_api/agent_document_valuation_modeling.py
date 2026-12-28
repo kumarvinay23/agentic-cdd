@@ -34,6 +34,32 @@ _ZWSP = re.compile(r"[\u200b\u200c\u200d\ufeff\u00ad]+")
 _PDF_BULLETS = re.compile(r"[■▪●◆□◦•‣\x7f]+")
 _HEADER_LINE = re.compile(r"(?m)^\s*#{1,6}\s*\S+\s*$")
 
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _coerce_num_keys(obj: dict[str, Any], keys: tuple[str, ...]) -> None:
+    for key in keys:
+        if key not in obj or obj[key] is None:
+            continue
+        parsed = _num(obj[key])
+        if parsed is not None:
+            obj[key] = parsed
+
+
+def _arith_field(summary: Any) -> dict[str, Any]:
+    """LLM JSON sometimes returns arithmetic as a status string instead of an object."""
+    raw = _as_dict(summary).get("arithmetic")
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        status = raw.strip().lower()
+        if status not in {"pass", "fail", "unchecked"}:
+            status = "unchecked"
+        return {"status": status, "detail": raw.strip()}
+    return {}
+
 _DOCUMENT_TITLE = "Valuation Model"
 _DD_CODE = "FV-05"
 _AGENT_KEY = "valuation_modeling"
@@ -1087,14 +1113,18 @@ def _legacy_dual_write(
         football = [f for f in legacy["football_field"] if isinstance(f, dict)][:8]
 
     flags: list[str] = []
-    if dcf.get("implied_share_price_inr") is not None:
-        flags.append(f"DCF base share price: INR {dcf['implied_share_price_inr']:g}")
-    if isinstance(dcf.get("discount_rate_pct"), (int, float)):
-        flags.append(f"Base WACC {dcf['discount_rate_pct']:g}%")
-    if comps_summary.get("median_multiple") is not None:
-        flags.append(f"Comps median {comps_summary['median_multiple']:g}x")
-    if prec_summary.get("median_multiple") is not None:
-        flags.append(f"Precedent median {prec_summary['median_multiple']:g}x")
+    share = _num(dcf.get("implied_share_price_inr"))
+    if share is not None:
+        flags.append(f"DCF base share price: INR {share:g}")
+    wacc = _num(dcf.get("discount_rate_pct"))
+    if wacc is not None:
+        flags.append(f"Base WACC {wacc:g}%")
+    comps_med = _num(comps_summary.get("median_multiple"))
+    if comps_med is not None:
+        flags.append(f"Comps median {comps_med:g}x")
+    prec_med = _num(prec_summary.get("median_multiple"))
+    if prec_med is not None:
+        flags.append(f"Precedent median {prec_med:g}x")
     for rule in (_EARNINGS_RULE, _ARITH_RULE, _RECON_RULE):
         flags.append(rule[:80])
     for r in recon:
@@ -1145,9 +1175,9 @@ def _valuation_modeling_evidence_qa(
     })
 
     ariths = [
-        (comps_summary.get("arithmetic") or {}).get("status"),
-        (prec_summary.get("arithmetic") or {}).get("status"),
-        (dcf.get("arithmetic") or {}).get("status") if dcf.get("supported") else "unchecked",
+        _arith_field(comps_summary).get("status"),
+        _arith_field(prec_summary).get("status"),
+        _arith_field(dcf).get("status") if dcf.get("supported") else "unchecked",
     ]
     arith_fail = any(s == "fail" for s in ariths)
     arith_ok = not arith_fail and (
@@ -1382,8 +1412,8 @@ def _quality_reliance(
     )
     dcf_ok = bool(dcf.get("supported"))
     ariths = [
-        (comps_summary.get("arithmetic") or {}).get("status"),
-        (dcf.get("arithmetic") or {}).get("status"),
+        _arith_field(comps_summary).get("status"),
+        _arith_field(dcf).get("status"),
     ]
     arith_pass = sum(1 for s in ariths if s == "pass")
     arith_fail = sum(1 for s in ariths if s == "fail")
@@ -1511,12 +1541,15 @@ def _heuristic_valuation_modeling_spec(
             f"earnings {earnings.get('metric')} {earnings.get('amount')} "
             f"{earnings.get('unit')} ({earnings.get('period')})"
         )
-    if comps_summary.get("median_multiple") is not None:
-        bits.append(f"comps median {comps_summary['median_multiple']:g}x")
-    if prec_summary.get("median_multiple") is not None:
-        bits.append(f"precedents median {prec_summary['median_multiple']:g}x")
-    if dcf.get("supported") and dcf.get("enterprise_value_usd_b") is not None:
-        bits.append(f"DCF EV {dcf['enterprise_value_usd_b']:g}B")
+    comps_med = _num(comps_summary.get("median_multiple"))
+    if comps_med is not None:
+        bits.append(f"comps median {comps_med:g}x")
+    prec_med = _num(prec_summary.get("median_multiple"))
+    if prec_med is not None:
+        bits.append(f"precedents median {prec_med:g}x")
+    dcf_ev = _num(dcf.get("enterprise_value_usd_b"))
+    if dcf.get("supported") and dcf_ev is not None:
+        bits.append(f"DCF EV {dcf_ev:g}B")
     elif dcf.get("enterprise_value_usd_b") is not None:
         bits.append("DCF withheld pending Cash Flow bridge")
     snapshot = _soften_invest(". ".join(bits))
@@ -1689,12 +1722,26 @@ def _normalise_llm_spec(
         if row.get("is_subject"):
             row["name"] = company
         row["name"] = _de_subject_name(row.get("name"), company)
+        _coerce_num_keys(row, ("multiple",))
     llm["comparable_companies"] = comps
 
     comps_summary = (
         llm.get("comps_summary") if isinstance(llm.get("comps_summary"), dict) else {}
     ) or heur.get("comps_summary") or {}
+    comps_summary = dict(comps_summary) if isinstance(comps_summary, dict) else {}
     comps_summary["notes"] = _COMPS_RULE
+    comps_summary["arithmetic"] = _arith_field(comps_summary) or _arith_field(heur.get("comps_summary"))
+    _coerce_num_keys(
+        comps_summary,
+        (
+            "median_multiple",
+            "average_multiple",
+            "range_multiple_low",
+            "range_multiple_high",
+            "implied_ev_usd_b_low",
+            "implied_ev_usd_b_high",
+        ),
+    )
     llm["comps_summary"] = comps_summary
 
     precedents = (
@@ -1706,12 +1753,19 @@ def _normalise_llm_spec(
     )
     for row in precedents:
         row["notes"] = _PREC_RULE
+        _coerce_num_keys(row, ("multiple", "value_usd_m", "ev_revenue_x"))
     llm["precedent_transactions"] = precedents
 
     prec_summary = (
         llm.get("precedents_summary") if isinstance(llm.get("precedents_summary"), dict) else {}
     ) or heur.get("precedents_summary") or {}
+    prec_summary = dict(prec_summary) if isinstance(prec_summary, dict) else {}
     prec_summary["notes"] = _PREC_RULE
+    prec_summary["arithmetic"] = _arith_field(prec_summary) or _arith_field(heur.get("precedents_summary"))
+    _coerce_num_keys(
+        prec_summary,
+        ("median_multiple", "implied_ev_usd_b_low", "implied_ev_usd_b_high", "transaction_count"),
+    )
     llm["precedents_summary"] = prec_summary
 
     dcf = llm.get("dcf_view") if isinstance(llm.get("dcf_view"), dict) else {}
@@ -1727,6 +1781,32 @@ def _normalise_llm_spec(
             or _info_request("Cash Flow EBITDA→cash bridge before publishing DCF")
         )
     dcf["notes"] = f"{_DCF_RULE} {_CF_GATE_RULE}"
+    dcf["arithmetic"] = _arith_field(dcf) or _arith_field(heur_dcf)
+    _coerce_num_keys(
+        dcf,
+        (
+            "discount_rate_pct",
+            "enterprise_value_usd_b",
+            "equity_value_usd_b",
+            "implied_share_price_inr",
+            "implied_exit_multiple",
+        ),
+    )
+    scenarios = dcf.get("scenarios") if isinstance(dcf.get("scenarios"), list) else []
+    cleaned_scenarios: list[dict[str, Any]] = []
+    for row in scenarios:
+        if not isinstance(row, dict):
+            continue
+        _coerce_num_keys(
+            row,
+            (
+                "enterprise_value_usd_b",
+                "equity_value_per_share_inr",
+                "premium_discount_vs_ipo_pct",
+            ),
+        )
+        cleaned_scenarios.append(row)
+    dcf["scenarios"] = cleaned_scenarios
     llm["dcf_view"] = dcf
 
     recon = (
@@ -1741,6 +1821,7 @@ def _normalise_llm_spec(
             row["notes"] = _soften_invest(row.get("notes") or _RECON_RULE)
         else:
             row["notes"] = _RECON_RULE
+        _coerce_num_keys(row, ("ev_low_usd_b", "ev_high_usd_b", "multiple_on_declared_earnings"))
     llm["method_reconciliation"] = recon
 
     dcf_out, football, flags = _legacy_dual_write(
@@ -2139,7 +2220,7 @@ def render_valuation_modeling_markdown(
                 ],
                 [
                     "Arithmetic check",
-                    _clean((comps_summary.get("arithmetic") or {}).get("detail"), 160),
+                    _clean(_arith_field(comps_summary).get("detail"), 160),
                 ],
             ],
         ))
@@ -2185,7 +2266,7 @@ def render_valuation_modeling_markdown(
             )
         parts.append(
             f"**Arithmetic check:** "
-            f"{_clean((prec_summary.get('arithmetic') or {}).get('detail'), 160)}\n\n"
+            f"{_clean(_arith_field(prec_summary).get('detail'), 160)}\n\n"
         )
     parts.append("---\n\n")
 
@@ -2235,7 +2316,7 @@ def render_valuation_modeling_markdown(
                 ],
                 [
                     "Arithmetic check",
-                    _clean((dcf.get("arithmetic") or {}).get("detail"), 160),
+                    _clean(_arith_field(dcf).get("detail"), 160),
                 ],
                 ["Source", _clean(dcf.get("source") or _NA, 40)],
             ],

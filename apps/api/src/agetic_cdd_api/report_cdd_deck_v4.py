@@ -21,7 +21,13 @@ from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import PP_ALIGN
 from pptx.util import Emu, Inches, Pt
 
-from agetic_cdd_api.report_builder_base import BuildContext, sanitize_report_prose
+from agetic_cdd_api.report_builder_base import (
+    BuildContext,
+    current_report_print_ctx,
+    polish_printed_insight,
+    recover_truncated_report_text,
+    sanitize_report_prose,
+)
 from agetic_cdd_api.report_storyline import StorylineSection
 
 _SLIDE_W = Inches(13.333)
@@ -96,17 +102,17 @@ def _company(ctx: BuildContext) -> str:
     return ctx.deal_slug or "the target"
 
 
-def _clean(text: Any, limit: int = 220) -> str:
+def _clean(text: Any) -> str:
     t = re.sub(r"\s+", " ", str(text or "")).strip()
     t = re.sub(r"\(\s*\.?\s*\)\.?", "", t)
     t = re.sub(r"\s{2,}", " ", t).strip(" ,;")
+    ctx = current_report_print_ctx()
+    t = recover_truncated_report_text(t, ctx)
     t = sanitize_report_prose(t)
-    if len(t) <= limit:
-        return t
-    cut = t[: limit - 1]
-    if " " in cut:
-        cut = cut.rsplit(" ", 1)[0]
-    return cut + "…"
+    t = recover_truncated_report_text(t, ctx)
+    if "…" in t or "..." in t or "\u2026" in t:
+        t = recover_truncated_report_text(t, ctx)
+    return polish_printed_insight(t)
 
 
 def _filled(value: Any) -> bool:
@@ -151,18 +157,30 @@ def _revenue_millions(value: float) -> float:
 
 
 def _fmt_number(value: float, *, scale: str = "") -> str:
-    scale = scale.lower()
-    if "billion" in scale or scale in {"b", "bn"}:
-        return f"${value:,.1f}B"
-    if "crore" in scale or scale in {"cr", "inr cr"}:
-        return f"INR {value:,.1f} Cr"
-    if "million" in scale or scale in {"m", "usd m", "$m", "usdm"}:
-        return f"${value:,.1f}M"
-    if abs(value) >= 1_000_000:
-        return f"${value / 1_000_000:,.1f}M"
-    if abs(value) >= 1_000:
-        return f"${value:,.0f}"
-    return f"${value:,.1f}"
+    """O4 — CDD money rendering; rejects polluted scale strings."""
+    from agetic_cdd_api.services_cdd_rules import scale_mismatch
+    from agetic_cdd_api.services_fdd_format import format_display
+
+    scale_l = (scale or "").lower()
+    if "crore" in scale_l or scale_l in {"cr", "inr cr"}:
+        rendered = f"INR {value:,.1f} Cr"
+    elif "billion" in scale_l or scale_l in {"b", "bn"}:
+        # Shared formatter validates unit metadata; CDD keeps compact $X.XB label.
+        format_display(value, money=True, scale="B", store_scale="B", display_scale="B")
+        rendered = f"${value:,.1f}B"
+    elif "million" in scale_l or scale_l in {"m", "usd m", "$m", "usdm"}:
+        format_display(value, money=True, scale="M", store_scale="M", display_scale="M")
+        rendered = f"${value:,.1f}M"
+    elif abs(value) >= 1_000_000:
+        format_display(value / 1_000_000, money=True, scale="M", store_scale="M", display_scale="M")
+        rendered = f"${value / 1_000_000:,.1f}M"
+    elif abs(value) >= 1_000:
+        rendered = f"${value:,.0f}"
+    else:
+        rendered = f"${value:,.1f}"
+    if scale_mismatch(rendered):
+        raise ValueError(f"O4: scale mismatch in rendered number {rendered!r}")
+    return rendered
 
 
 def _pct_from(value: Any) -> float | None:
@@ -367,7 +385,7 @@ def _margin_text(hist: dict[str, Any]) -> str | None:
             if pct is not None:
                 return f"{pct:.1f}% EBITDA margin" + (f" ({period})" if period else "")
             if _filled(value):
-                return _clean(f"{value} EBITDA margin", 80)
+                return _clean(f"{value} EBITDA margin")
     return None
 
 
@@ -378,7 +396,7 @@ def _source_line(ctx: BuildContext, *keys: str) -> str:
         spec = _spec(agent)
         for item in list(agent.get("sources") or []) + list(spec.get("primary_sources") or []) + list(spec.get("sources") or []):
             label = item.get("name") if isinstance(item, dict) else item
-            text = _clean(label, 80)
+            text = _clean(label)
             if text and text not in names:
                 names.append(text)
             if len(names) >= 4:
@@ -396,7 +414,7 @@ def _findings(agent: dict[str, Any], limit: int = 4) -> list[str]:
         items = raw if isinstance(raw, list) else ([raw] if _filled(raw) else [])
         for item in items:
             text = item.get("text") if isinstance(item, dict) else item
-            cleaned = _clean(text, 240)
+            cleaned = _clean(text)
             if cleaned and cleaned not in out:
                 out.append(cleaned)
             if len(out) >= limit:
@@ -524,7 +542,7 @@ def _page_mandate(ctx: BuildContext, company: str, active: list[tuple[str, str, 
     plan = _spec(_resolve(ctx, "market_volume_and_growth")).get("plan_vs_market")
     plan_bit = ""
     if isinstance(plan, dict) and _filled(plan.get("plan_rate")):
-        plan_bit = f" The management plan rate on record is {_clean(plan.get('plan_rate'), 40)}."
+        plan_bit = f" The management plan rate on record is {_clean(plan.get('plan_rate'))}."
     work = [title for _n, title, _s in active if not title.startswith("Appendix")]
     return Page(
         kind="content",
@@ -576,7 +594,7 @@ def _page_snapshot(ctx: BuildContext, company: str) -> Page | None:
         return Page(
             kind="content",
             section="BUSINESS INTRODUCTION & MARKET PRIMER",
-            title=_clean(headline[0], 160),
+            title=_clean(headline[0]),
             subtitle=f"Historical performance for {company}. A full revenue series was not in the accounts extract.",
             bullets=headline[:4],
             source=_source_line(ctx, "historical_performance"),
@@ -632,17 +650,17 @@ def _page_history(ctx: BuildContext, company: str) -> Page | None:
             kind="content",
             section="BUSINESS INTRODUCTION & MARKET PRIMER",
             title=f"{company} is described in its own product terms",
-            bullets=[_clean(p, 120) for p in products[:6] if _filled(p)],
+            bullets=[_clean(p) for p in products[:6] if _filled(p)],
             source=_source_line(ctx, "company_background"),
             note="Grade: indicated. No milestone timeline in the background spec.",
         )
     rows = []
     for event in events[:6]:
         if isinstance(event, dict):
-            when = _clean(event.get("year") or event.get("date") or event.get("when") or "—", 24)
-            what = _clean(event.get("event") or event.get("description") or event.get("text") or "", 140)
+            when = _clean(event.get("year") or event.get("date") or event.get("when") or "—")
+            what = _clean(event.get("event") or event.get("description") or event.get("text") or "")
         else:
-            when, what = "—", _clean(event, 140)
+            when, what = "—", _clean(event)
         if what and not _is_cap_table_text(f"{when} {what}"):
             rows.append([when, what])
     if not rows:
@@ -669,9 +687,9 @@ def _page_cost(ctx: BuildContext, company: str) -> Page | None:
         for line in rows_raw[:6]:
             if not isinstance(line, dict):
                 continue
-            name = _clean(line.get("line_item") or line.get("name") or line.get("bucket") or "", 40)
-            value = _fmt_money(line) or _clean(line.get("value") or line.get("amount") or "", 24)
-            share = _clean(line.get("share") or line.get("pct_of_revenue") or "", 16)
+            name = _clean(line.get("line_item") or line.get("name") or line.get("bucket") or "")
+            value = _fmt_money(line) or _clean(line.get("value") or line.get("amount") or "")
+            share = _clean(line.get("share") or line.get("pct_of_revenue") or "")
             if name and value:
                 rows.append([name, value, share or "—"])
     if not rows and not findings:
@@ -680,7 +698,7 @@ def _page_cost(ctx: BuildContext, company: str) -> Page | None:
     return Page(
         kind="content",
         section="BUSINESS INTRODUCTION & MARKET PRIMER",
-        title=_clean(title, 160),
+        title=_clean(title),
         subtitle="Cost lines from the cost-structure module. Shares are of revenue only when the spec states them.",
         headers=["Cost", "Amount", "Share"] if rows else [],
         rows=rows,
@@ -699,12 +717,12 @@ def _page_segments(ctx: BuildContext, company: str) -> Page | None:
     for seg in segments:
         if not isinstance(seg, dict):
             continue
-        name = _clean(seg.get("name") or "", 40)
+        name = _clean(seg.get("name") or "")
         if not name:
             continue
         share = seg.get("share_pct")
-        share_txt = f"{float(share):.0f}%" if isinstance(share, (int, float)) else _clean(share or seg.get("use_case") or "", 40)
-        rows.append([name, share_txt or "—", _clean(seg.get("key_driver") or seg.get("use_case") or "", 80)])
+        share_txt = f"{float(share):.0f}%" if isinstance(share, (int, float)) else _clean(share or seg.get("use_case") or "")
+        rows.append([name, share_txt or "—", _clean(seg.get("key_driver") or seg.get("use_case") or "")])
         if isinstance(share, (int, float)):
             cats.append(name)
             values.append(float(share))
@@ -748,7 +766,7 @@ def _page_thesis(ctx: BuildContext, company: str) -> Page | None:
     return Page(
         kind="content",
         section="INVESTMENT HIGHLIGHTS",
-        title=_clean(findings[0], 170),
+        title=_clean(findings[0]),
         subtitle=f"Lead finding for {company}. It is stated at the strength of the modules behind it, not as an investment recommendation.",
         bullets=findings[:4],
         source=_source_line(ctx, "executive_summary", "recommendations", "historical_performance"),
@@ -774,13 +792,24 @@ def _page_sizing(ctx: BuildContext, company: str) -> Page | None:
     note_bits = []
     for key in ("market_growth_note", "insight_snapshot"):
         if _filled(spec.get(key)):
-            note_bits.append(_clean(spec.get(key), 180))
+            note_bits.append(_clean(spec.get(key)))
     cats = [label for label, _v in metrics]
     values = []
     for _label, text in metrics:
         match = re.search(r"([\d,.]+)", text)
         values.append(float(match.group(1).replace(",", "")) if match else 0.0)
     joined = ", ".join(f"{label} {value}" for label, value in metrics)
+    from agetic_cdd_api.services_pack_basis import MISSING_CAGR_LABEL
+
+    cagr = spec.get("cagr_pct")
+    cagr_ok = False
+    if isinstance(cagr, dict):
+        cagr_ok = cagr.get("value") not in (None, "", "—", [])
+    elif isinstance(cagr, (int, float)) and not isinstance(cagr, bool):
+        cagr_ok = True
+    bullets = note_bits[:2]
+    if not cagr_ok:
+        bullets = (bullets + [MISSING_CAGR_LABEL])[:3]
     return Page(
         kind="content",
         section="INVESTMENT HIGHLIGHTS",
@@ -788,7 +817,7 @@ def _page_sizing(ctx: BuildContext, company: str) -> Page | None:
         subtitle="TAM, SAM and SOM from the market-volume module. The figure is the company's or the agent's only when that module says so.",
         kpis=[(label, value) for label, value in metrics],
         chart=ChartSpec(kind="column", categories=cats, series=[("Market", values)]),
-        bullets=note_bits[:2],
+        bullets=bullets,
         source=_source_line(ctx, "market_volume_and_growth"),
         note="Grade: indicated. Third-party sizing is not assumed.",
     )
@@ -802,10 +831,10 @@ def _page_growth(ctx: BuildContext, company: str) -> Page | None:
     for item in decomp:
         if not isinstance(item, dict):
             continue
-        driver = _clean(item.get("driver") or "", 40)
-        contrib = _clean(item.get("contribution") or "", 40)
+        driver = _clean(item.get("driver") or "")
+        contrib = _clean(item.get("contribution") or "")
         if driver and contrib:
-            rows.append([driver, contrib, _clean(item.get("evidence") or "", 80)])
+            rows.append([driver, contrib, _clean(item.get("evidence") or "")])
     points = [
         p for p in _pl_revenue_points(_resolve(ctx, "historical_performance"))
         if p[2].lower() in {"actual", "ytd", "ttm", ""}
@@ -822,7 +851,7 @@ def _page_growth(ctx: BuildContext, company: str) -> Page | None:
         return Page(
             kind="content",
             section="INVESTMENT HIGHLIGHTS",
-            title=_clean(headline, 160),
+            title=_clean(headline),
             source=_source_line(ctx, "historical_performance"),
             note="Grade: indicated. No decomposition rows.",
         )
@@ -844,10 +873,10 @@ def _page_claims(ctx: BuildContext, company: str) -> Page | None:
     if isinstance(items, list):
         for item in items[:6]:
             if isinstance(item, dict):
-                claim = _clean(item.get("claim") or item.get("name") or item.get("text") or "", 80)
-                evidence = _clean(item.get("evidence") or item.get("support") or item.get("grade") or "", 80)
+                claim = _clean(item.get("claim") or item.get("name") or item.get("text") or "")
+                evidence = _clean(item.get("evidence") or item.get("support") or item.get("grade") or "")
             else:
-                claim, evidence = _clean(item, 80), "—"
+                claim, evidence = _clean(item), "—"
             if claim:
                 rows.append([claim, evidence or "Not in the data room"])
     if not rows:
@@ -872,13 +901,13 @@ def _page_definition(ctx: BuildContext, company: str) -> Page | None:
     raw_text = perimeter if _filled(perimeter) else _findings(_resolve(ctx, "market_definition"), 1)[0]
     if _is_ownership_perimeter(str(raw_text)):
         return None
-    text = _clean(raw_text, 200)
+    text = _clean(raw_text)
     excluded = spec.get("excluded") or spec.get("out_of_perimeter") or []
     bullets = [text]
     if isinstance(excluded, list):
-        bullets.extend(_clean(x, 120) for x in excluded[:3] if _filled(x))
+        bullets.extend(_clean(x) for x in excluded[:3] if _filled(x))
     elif _filled(excluded):
-        bullets.append(_clean(excluded, 140))
+        bullets.append(_clean(excluded))
     return Page(
         kind="content",
         section="MARKET DYNAMICS & OPPORTUNITY",
@@ -900,7 +929,7 @@ def _page_sam_lines(ctx: BuildContext, company: str) -> Page | None:
         for line in lines:
             if not isinstance(line, dict):
                 continue
-            name = _clean(line.get("name") or line.get("line") or "", 40)
+            name = _clean(line.get("name") or line.get("line") or "")
             money = _fmt_money(line) or _fmt_money(line.get("sam") or line.get("value"))
             if name and money:
                 rows.append([name, money])
@@ -986,9 +1015,9 @@ def _page_plan(ctx: BuildContext, company: str) -> Page | None:
             note="Grade: asserted. No plan-versus-market rates.",
         )
     rows = [
-        ["Plan rate", _clean(plan.get("plan_rate"), 40)],
-        ["Market rate", _clean(plan.get("market_rate"), 40)],
-        ["What must be true", _clean(plan.get("what_must_be_true") or plan.get("plain_english"), 120)],
+        ["Plan rate", _clean(plan.get("plan_rate"))],
+        ["Market rate", _clean(plan.get("market_rate"))],
+        ["What must be true", _clean(plan.get("what_must_be_true") or plan.get("plain_english"))],
     ]
     for label, value, ptype in _pl_revenue_points(_resolve(ctx, "historical_performance")):
         if ptype.lower() in {"plan", "forecast", "budget", "projection"}:
@@ -997,7 +1026,7 @@ def _page_plan(ctx: BuildContext, company: str) -> Page | None:
         kind="content",
         section="MARKET DYNAMICS & OPPORTUNITY",
         title=f"{company}'s plan rate against the market rate on record",
-        subtitle=_clean(plan.get("plain_english") or "", 180),
+        subtitle=_clean(plan.get("plain_english") or ""),
         headers=["Item", "On record"],
         rows=[row for row in rows if row[1]],
         source=_source_line(ctx, "market_volume_and_growth", "strategic_direction"),
@@ -1012,11 +1041,11 @@ def _page_competitors(ctx: BuildContext, company: str) -> Page | None:
     for row in rows_raw[:6]:
         if not isinstance(row, dict):
             continue
-        name = _clean(row.get("name") or row.get("competitor") or "", 40)
+        name = _clean(row.get("name") or row.get("competitor") or "")
         if not name or name.lower() == company.lower():
             continue
-        geo = _clean(row.get("geography") or row.get("geo") or "", 28)
-        note = _clean(row.get("position") or row.get("note") or row.get("overlap") or "", 80)
+        geo = _clean(row.get("geography") or row.get("geo") or "")
+        note = _clean(row.get("position") or row.get("note") or row.get("overlap") or "")
         rows.append([name, geo or "—", note or "—"])
     if not rows:
         return None
@@ -1053,8 +1082,8 @@ def _page_price(ctx: BuildContext, company: str) -> Page | None:
     if isinstance(points, list):
         for item in points[:6]:
             if isinstance(item, dict):
-                name = _clean(item.get("name") or item.get("offer") or item.get("peer") or "", 40)
-                price = _clean(item.get("price") or item.get("value") or "", 24)
+                name = _clean(item.get("name") or item.get("offer") or item.get("peer") or "")
+                price = _clean(item.get("price") or item.get("value") or "")
             else:
                 continue
             if name and price:
@@ -1088,7 +1117,7 @@ def _page_retention(ctx: BuildContext, company: str) -> Page | None:
     if nrr is not None:
         series.append(("NRR %", [nrr]))
         kpis.append(("NRR", f"{nrr:.1f}%"))
-    population = _clean(same.get("population") or "stated population", 60)
+    population = _clean(same.get("population") or "stated population")
     return Page(
         kind="content",
         section="COMPETITIVE LANDSCAPE",
@@ -1108,10 +1137,10 @@ def _page_levers(ctx: BuildContext, company: str) -> Page | None:
     if isinstance(levers, list):
         for lever in levers[:6]:
             if isinstance(lever, dict):
-                name = _clean(lever.get("name") or lever.get("lever") or "", 40)
-                effect = _clean(lever.get("effect") or lever.get("impact") or lever.get("evidence") or "", 80)
+                name = _clean(lever.get("name") or lever.get("lever") or "")
+                effect = _clean(lever.get("effect") or lever.get("impact") or lever.get("evidence") or "")
             else:
-                name, effect = _clean(lever, 40), "—"
+                name, effect = _clean(lever), "—"
             if name:
                 rows.append([name, effect or "Untested"])
     if not rows:
@@ -1145,7 +1174,7 @@ def _page_customers(ctx: BuildContext, company: str) -> Page | None:
         for item in logos[:8]:
             name = item.get("name") if isinstance(item, dict) else item
             if _filled(name):
-                names.append(_clean(name, 40))
+                names.append(_clean(name))
     if len(names) < 2:
         return None
     return Page(
@@ -1165,10 +1194,10 @@ def _page_geography(ctx: BuildContext, company: str) -> Page | None:
     if isinstance(geos, list):
         for geo in geos[:6]:
             if isinstance(geo, dict):
-                name = _clean(geo.get("name") or geo.get("geography") or "", 40)
-                share = _clean(geo.get("share") or geo.get("share_pct") or geo.get("score") or "", 20)
+                name = _clean(geo.get("name") or geo.get("geography") or "")
+                share = _clean(geo.get("share") or geo.get("share_pct") or geo.get("score") or "")
             else:
-                name, share = _clean(geo, 40), "—"
+                name, share = _clean(geo), "—"
             if name:
                 rows.append([name, share or "—"])
     if len(rows) < 2:
@@ -1191,10 +1220,10 @@ def _page_initiatives(ctx: BuildContext, company: str) -> Page | None:
     if isinstance(items, list):
         for item in items[:6]:
             if isinstance(item, dict):
-                name = _clean(item.get("name") or item.get("initiative") or "", 40)
-                status = _clean(item.get("status") or item.get("evidence") or "", 60)
+                name = _clean(item.get("name") or item.get("initiative") or "")
+                status = _clean(item.get("status") or item.get("evidence") or "")
             else:
-                name, status = _clean(item, 60), "—"
+                name, status = _clean(item), "—"
             if name:
                 rows.append([name, status or "—"])
     if not rows:
@@ -1248,7 +1277,7 @@ def _page_method(ctx: BuildContext, company: str) -> Page | None:
         ("bottom_up_size", "Bottom-up size"),
     ):
         if _filled(bottom.get(key)) and not _is_ledger_sizing_text(str(bottom.get(key))):
-            rows.append([label, _clean(bottom.get(key), 80)])
+            rows.append([label, _clean(bottom.get(key))])
     if not rows:
         return None
     return Page(
@@ -1273,7 +1302,7 @@ def _audit_pages(ctx: BuildContext, withheld: list[tuple[str, str]]) -> list[Pag
         reliance = spec.get("reliance_verdict")
         if not _filled(quality) and not _filled(reliance):
             continue
-        rows.append([key.replace("_", " "), _clean(quality or "—", 16), _clean(reliance or "—", 16)])
+        rows.append([key.replace("_", " "), _clean(quality or "—"), _clean(reliance or "—")])
     if rows:
         pages.append(Page(
             kind="content",
@@ -1291,7 +1320,7 @@ def _audit_pages(ctx: BuildContext, withheld: list[tuple[str, str]]) -> list[Pag
         spec = _spec(agent)
         for item in list(agent.get("sources") or []) + list(spec.get("primary_sources") or [])[:8]:
             label = item.get("name") if isinstance(item, dict) else item
-            text = _clean(label, 90)
+            text = _clean(label)
             if text and text not in names:
                 names.append(text)
     if names:
@@ -1309,7 +1338,7 @@ def _audit_pages(ctx: BuildContext, withheld: list[tuple[str, str]]) -> list[Pag
         spec = _spec(agent) if isinstance(agent, dict) else {}
         for q in spec.get("questions") or []:
             if isinstance(q, dict) and _filled(q.get("question")):
-                questions.append(_clean(q.get("question"), 120))
+                questions.append(_clean(q.get("question")))
             if len(questions) >= 6:
                 break
     if exception_rows or questions:

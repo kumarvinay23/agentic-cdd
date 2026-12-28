@@ -14,6 +14,41 @@ _MONEY_RE = re.compile(
 )
 
 
+def _register_files(deal_slug: str, doc_types: tuple[str, ...]) -> set[str]:
+    """File names whose register document type is one of ``doc_types``."""
+    docs = _deals_documents(deal_slug)
+    if docs is None:
+        return set()
+    names = {path.name for path in docs.iterdir() if path.is_file()}
+    if not names:
+        return set()
+    try:
+        from agetic_cdd_api.services_databook_migrate import psql
+        from agetic_cdd_api.settings import settings
+
+        url = settings.databook_database_url.strip()
+        if not url:
+            return set()
+        listed = ", ".join("'" + name.replace("'", "''") + "'" for name in sorted(names))
+        types = ", ".join("'" + item.replace("'", "''") + "'" for item in doc_types)
+        result = psql(
+            url,
+            "SELECT coalesce(json_agg(file_name), '[]'::json)::text FROM document "
+            f"WHERE file_name IN ({listed}) AND doc_type IN ({types});",
+        )
+        if result.returncode != 0:
+            return set()
+        start, end = result.stdout.find("["), result.stdout.rfind("]")
+        if start < 0 or end < start:
+            return set()
+        import json
+
+        payload = json.loads(result.stdout[start : end + 1])
+        return {str(item) for item in payload} if isinstance(payload, list) else set()
+    except Exception:
+        return set()
+
+
 def _deals_documents(deal_slug: str) -> Path | None:
     try:
         from agetic_cdd_api.services_deals import deals_root
@@ -587,13 +622,15 @@ def build_cash_bs_pack(deal_slug: str) -> CashBsPack:
         try:
             from agetic_cdd_api.services_lease_reader import extract_evidenced_rent_m
 
+            lease_names = _register_files(deal_slug, ("LEASE_AGREEMENT", "LEASE_SCHEDULE"))
             for path in docs.glob("*.pdf"):
-                if "lease" not in path.name.lower():
+                typed = path.name in lease_names
+                if not typed and "lease" not in path.name.lower():
                     continue
                 rent_m, label, _bbox = extract_evidenced_rent_m(path)
                 if rent_m is not None:
                     pack.evidenced_lease_rent_m = float(rent_m)
-                    pack.evidenced_lease_label = label or path.name[:40]
+                    pack.evidenced_lease_label = label or path.name
                     break
         except Exception:
             pass
@@ -709,8 +746,8 @@ def list_data_room_files(deal_slug: str) -> list[dict[str, str]]:
         out.append(
             {
                 "id": f"D{i:02d}",
-                "document": path.name[:48],
-                "subject": deal_slug.replace("-", " ").title()[:28],
+                "document": path.name,
+                "subject": deal_slug.replace("-", " ").title(),
                 "basis": basis,
                 "period_end": "–",
                 "tier": tier,

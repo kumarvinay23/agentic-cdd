@@ -1,0 +1,501 @@
+
+
+===== PAGE 1/14 =====
+
+DiligenceIQ: fixes for the Umoja CDD deck
+ Nov 21, 2026  ·  @souparna
+For the technology lead. This brief sets out 24 changes to the CDD path of DiligenceIQ.
+Eleven were designed earlier but did not take effect, and thirteen are new. For each one it
+gives where the change sits, what to build, and an acceptance test on the Umoja data
+room. Table, rule and function names refer to the databook engineering pack
+(DiligenceIQ_Databook_For_Engineering_v1) and the design documents in the Design
+fixes for Vinay folder.
+How to use this brief
+Each fix has four parts: where it is defined (or, for a new fix, why the current design
+misses it), what Deck 3 shows, the change, and the acceptance test. NEW marks a table,
+field, rule, document type or reason code that does not exist in ontology v1.0.0.
+Build in this order:
+1. O1 with N1 and N2. These change what the resolver selects, so build them together.
+Most other fixes depend on them.
+2. O2 to O7, and N3. Rules and services inside the databook path.
+3. O8 to O11, and N4 to N6. Builder, readers and the release gate.
+4. N7 to N13. Page variants, recipes and sizing for a full report in the v4 template.
+Every ontology change here goes through the existing change control: edit the ontology
+source, run the build, regenerate the seed, run test_pipeline.py on every test deal, and
+release as v1.1. Never rename an id; deprecate it and add an alias. No deal-specific code:
+labels and wording go into the ontology vocabulary or a sector pack (implementation rule
+1). N10 and N12 build on the v1.1 additions already proposed in the FDD report (the
+rank_set dimension and the plan object).
+Section 1 · Old fixes that did not take effect
+These eleven fixes are already designed, but Deck 3 shows they are not working in the
+CDD path. Most of them trace back to one cause: the CDD builder still renders from the
+generic extractor and agent output rather than from the databook. O1 removes that
+cause; O2 to O7 then work through it.
+O1 · The CDD builder reads databook facts only
+Defined in: implementation step 12; FDD fix 1; the resolver (step 9).
+DiligenceIQ: ﬁxes for the Umoja CDD deck
+Page 1 of 14
+
+===== PAGE 2/14 =====
+
+Deck 3 shows: revenue, the plan and the trading case are sourced to "Summary P&L (VHP
+Forecast Model 2025-2027 _6-10-2025.xlsx) – generic extract, verify". The builder took the
+only row labelled "Revenue" with yearly columns, although "Total Net Sales – Umoja" sat in
+the same extract.
+Change:
+1. Remove every read path from the CDD builder except v_databook_fact  (numbers)
+and the record  table (records). Neither the generic extractor nor agent outputs feed
+slides directly.
+2. Send generic-extractor rows through the single write path (step 3,
+check_fact_contract ) as CANDIDATE  facts with a mapping_decision  row, so the
+resolver chooses among them.
+3. Bind every number on a slide to a fact_id . The build fails if a rendered number has no
+fact_id .
+4. Classify the VHP forecast file as FIN_MGMT_MODEL . That type is in the
+FINANCIAL_PLAN  authority order, not FINANCIAL_ACTUAL , so it can never supply
+actual revenue.
+Acceptance test: no slide cites "generic extract". Umoja revenue reads $47.8M (CY23),
+$46.0M (CY24) and $48.1M (TTM Sep-25), with fact_id s tracing to the QoE and the
+company financials.
+O2 · Check rows are never stored as chosen values
+Defined in: implementation rule 2; row_roles.check  in the ontology.
+Deck 3 shows: an EBITDA margin of 0.0% for CY23, CY24 and TTM Sep-25, read from the
+QoE databook's definitional, diligence-adjusted and pro forma adjusted "EBITDA check"
+rows.
+Root cause in the reference code: read_statement_grid  marks a row CHECK  only when
+the label equals a check word or starts with one: norm(lab) == w or
+norm(lab).startswith(w + " ") . These labels end with "check", so they pass as lines.
+Change:
+1. Replace that test with has_phrase(norm(lab), w) , which matches the word
+anywhere in the label. The helper already exists in dbk_reference.py .
+2. Apply the same row classification to the generic extractor and to PDF tables, not only
+to the Excel statement reader.
+3. Keep CHECK  rows as comparisons for R-PL-05 and R-QOE-01 only. They are never
+SELECTED .
+DiligenceIQ: ﬁxes for the Umoja CDD deck
+Page 2 of 14
+
+===== PAGE 3/14 =====
+
+Acceptance test: zero SELECTED  facts come from QoE check rows. Pro forma adjusted
+EBITDA resolves to $2.65M, $1.34M and $0.31M. A unit test with a label ending in "check"
+passes.
+O3 · Bridges compare like periods only
+Defined in: implementation rule 5; platform fix 7; CDD F2.
+Deck 3 shows: a revenue bridge built from three single months of pro forma adjusted
+revenue (Sep-23 $4.36M, Mar-24 $3.68M, Apr-25 $3.84M) and presented as a bridge
+between periods.
+Change:
+1. The bridge recipe accepts only facts with the same period_type , months_covered
+and basis . Mixed inputs are refused and logged.
+2. Annual bridges use DERIVED  FY or LTM facts from derive_periods , never FM
+points.
+Acceptance test: a bridge request with monthly inputs is refused. Umoja's revenue
+bridge runs CY23 to CY24 to TTM Sep-25.
+O4 · One number service
+Defined in: FDD fix 3.
+Deck 3 shows: "+160,216.69 million", which is raw dollars with a million label.
+Change:
+1. One function formats every rendered number from the fact's value , unit_type ,
+currency  and scale_applied .
+2. Templates receive tokens such as {fact_id:format} , never preformatted strings or
+raw numbers.
+3. The deck checker rejects a scale word (thousand, million, K, M) next to a value that is
+not in that scale.
+Acceptance test: $160,216.69 renders as $0.16M. A test that injects a raw value with
+"million" fails the build.
+O5 · PDF and slide readers in the CDD path
+Defined in: implementation step 6 ("Excel first, then PDF tables"); platform fix 3; FDD fix
+7.
+Deck 3 shows: only workbooks were read. The QoE report and the other PDFs were "cited
+only".
+DiligenceIQ: ﬁxes for the Umoja CDD deck
+Page 3 of 14
+
+===== PAGE 4/14 =====
+
+Change:
+1. Route each document by format : the PDF text layer and tables with their box saved
+in source_location.bbox , OCR for scans, and per-shape text for slides.
+2. Record READ , PARTIAL , SKIPPED  or FAILED , with status_reason , for every file in
+the document register (step 5).
+3. Gate: a CDD run cannot publish while any FIN_QOE_REPORT , FIN_AUDITED_FS ,
+FIN_REVIEWED_FS  or KPI_SYSTEM_EXTRACT  document is SKIPPED  or FAILED .
+Acceptance test: Umoja's QoE report shows READ , and its EBITDA tables produce facts
+with box-level lineage.
+O6 · No grade above its evidence
+Defined in: quick fix 3; platform fix 8.
+Deck 3 shows: Historical Performance "Stated PASS / READY, adjusted Established", on
+rows flagged "generic extract, verify".
+Change:
+1. A module's adjusted grade is the lowest grade among the facts it uses.
+2. Facts read once, or by the generic extractor, are capped at "indicated" until a second,
+independent read agrees within tolerance.
+3. "Established" needs tier A evidence, or two independent sources that agree.
+Acceptance test: on Umoja, Historical Performance cannot reach "Established" while its
+facts rest on a single generic read.
+O7 · History pages show actuals only
+Defined in: rule R-PER-04 (block): actual facts end on or before the latest actual month,
+and plan-basis facts may not sit in history views.
+Deck 3 shows: "Year-to-date 2027 Q4 is set against the same months of 2027 Q3. Actuals
+from the accounts extract." The 2027 figures are plan.
+Change:
+1. History pages query basis = 'ACTUAL'  and period_end <=
+deal.latest_actual_month  only.
+2. Run R-PER-04 in the deck release gate (FDD fix 8), so a breach stops the deck, not
+only the databook tab.
+Acceptance test: no 2026 or 2027 period appears on any Umoja history page.
+DiligenceIQ: ﬁxes for the Umoja CDD deck
+Page 4 of 14
+
+===== PAGE 5/14 =====
+
+O8 · Fall back to the databook when an agent module is blocked
+Defined in: blueprint RC-1 (table mapper) and RC-2 (databook fallback below 40%
+coverage).
+Deck 3 shows: 21 to 24 modules blocked. The engine stopped there and withheld the
+pages.
+Change:
+1. When a module is blocked or under 40% populated, the builder queries that module's
+schedules ( onto_schedule ) in v_databook_fact  and record  before withholding
+anything.
+2. Map agent answers written as prose into the module's table with the RC-1 mapper,
+and run the QA gate after mapping, not before.
+3. Log each fallback (module, schedule, facts used) in the run log and on the module
+verdicts page.
+Acceptance test: on Umoja, pages for blocked modules render from databook facts
+wherever their schedule has data, and each fallback is listed on the verdicts page.
+O9 · Governed web research when market and competitor evidence is missing
+Defined in: platform fix 4; CDD F9; blueprint RC-5.
+Deck 3 shows: no external sources, and no market or competitor pages.
+Change:
+1. Trigger the search when CDD-05, CDD-06, CDD-07 or CDD-09 is still empty after O8.
+2. Build queries from the confirmed deal profile (segments and geography). Store each
+result as an MKT_WEB_RESEARCH  document with its URL and retrieval date.
+3. Match entities by name and web domain before creating competitor  records. Never
+use web results for company financials.
+4. Grade web facts "indicated". MKT_WEB_RESEARCH  already ranks below public data and
+third-party reports in the MARKET  authority order.
+Acceptance test: each Umoja competitor and market page cites at least one dated
+external source, and no web figure appears on a financial page.
+O10 · The deck checker is a blocking release gate
+Defined in: CDD F3; blueprint RC-4; FDD fix 8.
+Deck 3 shows: the market definition printed as raw program text; leadership placed in the
+"barriers" slot.
+DiligenceIQ: ﬁxes for the Umoja CDD deck
+Page 5 of 14
+
+===== PAGE 6/14 =====
+
+Change:
+1. Run the checker and the sanitiser on the rendered deck, after the last build step, as a
+blocking gate.
+2. Add a rule: no structured value in rendered text (a dictionary or list printed as code,
+braces, key: value  pairs, "None").
+3. Each template slot declares its content type (people, barriers, metric, list), and the
+builder rejects content of the wrong type.
+Acceptance test: a test deck with a dictionary in a text box, or people in a barriers slot,
+fails release.
+O11 · Withheld pages are listed with what each needs
+Defined in: GOV-05 (data gaps) and GOV-03 (information requests); implementation step
+11; FDD fix 8.
+Deck 3 shows: about 70 pages withheld but only counted ("24 need a survey", "45 have
+nothing in the record").
+Change:
+1. Write one data_gap  record per withheld page, with affected_exhibits  set to the
+page and issue  naming the missing schedules or concepts.
+2. Link each one, through request_ref , to an info_request  record with the document
+requested, why it matters and its priority.
+3. The exceptions appendix renders one row per withheld page.
+Acceptance test: every withheld Umoja page appears in the exceptions appendix with its
+missing evidence and its request.
+Section 2 · New fixes
+None of these is covered by the earlier designs; each closes a specific gap in a design that
+already exists. N1 to N6 are needed to correct Deck 3. N7 to N13 are needed for a full
+report in the v4 template, once a survey, competitor and market data, and strategy
+documents are available.
+N1 · Entity and perimeter on every document and fact
+Why it is needed: fact.entity_id  defaults to 'CONSOLIDATED' , there is no entity table,
+the document  table has no entity column, and deal  holds a single target_entity . So
+the files of a company the target acquired (VHP, acquired 30 Sep 2025) land as the
+target's own figures.
+DiligenceIQ: ﬁxes for the Umoja CDD deck
+Page 6 of 14
+
+===== PAGE 7/14 =====
+
+Change:
+1. NEW table entity : entity_id , deal_id , name , role  ( TARGET , ACQUIRED ,
+COUNTERPARTY ), acquired_on , in_perimeter_from .
+2. NEW column document.entity_id  (foreign key, not null). Drop the default on
+fact.entity_id  and set it from the document.
+3. Deal profile (step 4): list the entities detected by platform fix 2, with role and
+acquisition date. Nothing publishes until a person confirms them.
+4. Resolver: target history schedules read target-group facts only. An acquired
+company's pre-close facts stay under its own entity_id ; a pro forma series is
+DERIVED , with basis PRO_FORMA .
+5. NEW block rule R-ENT-01: a SELECTED  fact on a target schedule must come from a
+document whose entity is the target group.
+Acceptance test: VHP's files carry entity VHP, role ACQUIRED , acquired 30 Sep 2025.
+VHP's 2024 revenue ($3.6M non-GAAP; $2.46M GAAP) never appears as Umoja revenue.
+N2 · Each document's own as-of date
+Why it is needed: actual and forecast are separated by one deal-wide
+latest_actual_month . The document  table has period_end  but no preparation date,
+and basis_default  sets one basis for the whole file. So a model's actual columns are read
+as forecast, and forecast columns dated before the deal's latest actual month pass as
+actuals.
+Change:
+1. NEW column document.as_of_date , with as_of_source . Take it from a dated "as of"
+or "report date" cell (reuse sheet_as_at ), then the date in the title or file name, then
+the file properties.
+2. Set basis per column: period_end <= as_of_date  is ACTUAL ; later columns are
+FORECAST . A header marked budget, forecast or plan overrides this; add those words
+to the ontology vocabulary.
+3. NEW block rule R-PER-05: an ACTUAL  fact cannot end after its document's
+as_of_date .
+Acceptance test: in the VHP forecast model, columns up to the file's date are ACTUAL  for
+entity VHP, and every later column is FORECAST . No forecast quarter appears as a result.
+DiligenceIQ: ﬁxes for the Umoja CDD deck
+Page 7 of 14
+
+===== PAGE 8/14 =====
+
+N3 · A large gap between sources blocks the deck
+Why it is needed: the resolver picks by authority and writes a reconciliation  row, but
+nothing escalates by size. P-05 only tests a figure against the company's revenue scale
+(0.001x to 1,000x), and only as a flag.
+Change:
+1. NEW block rule R-REC-01: for headline concepts ( fin.pl.revenue ,
+fin.pl.gross_profit , fin.pl.ebitda ) at FY and LTM, raise a block flag on CDD-01
+and FDD-02 when a SELECTED  fact and a COMPARATIVE  fact for the same period differ
+by more than 3x. Make the multiple a deal setting.
+2. The flag message names both documents and the two likely causes: the wrong entity
+or the wrong scale.
+Acceptance test: with R-ENT-01 switched off in a test, VHP's $3.6M against Umoja's
+$46.0M stops the deck.
+N4 · Org charts and a management page
+Why it is needed: there is no document type for org charts, and readers take text in
+reading order, so names attach to the wrong titles. The management_profile  record
+exists, but no schedule uses it (CDD-01 lists only milestone, value chain step and
+stakeholder), and the template has no management page.
+Change:
+1. NEW document type ORG_CHART , with recognition hints such as "organisation chart",
+"org chart" and "reports to".
+2. Reader: group text by shape or box. Each box gives one name and one title, and its box
+is saved in source_location.bbox .
+3. Write management_profile  records as CANDIDATE . A record becomes SELECTED  only
+when a second document (the CIM, management bios or board minutes) gives the
+same name and role. Otherwise it goes to the post-run review with severity flag .
+4. Add management_profile  to CDD-01's record classes, and a management page to
+section 01.
+Acceptance test: Todd Avery CEO, Hugh Williams Chairman, Hank Morton CTO, Kevin
+Costello CFO, Jordan Laccetti President. A test file with two titles swapped goes to
+review.
+DiligenceIQ: ﬁxes for the Umoja CDD deck
+Page 8 of 14
+
+===== PAGE 9/14 =====
+
+N5 · Milestone types and the start date
+Why it is needed: the milestone  record holds date , milestone , what_it_added  and
+grade , with no type. So legal filings become the company's history: Deck 3's history is
+four filings from 2025 and 2026.
+Change:
+1. NEW field milestone_type : FOUNDED , FIRST_REVENUE , ACQUISITION ,
+REGISTRATION , FINANCING , CONTRACT , PLAN . Milestones taken from
+CORPORATE_DOCS  default to REGISTRATION .
+2. NEW warn rule R-MIL-01: the earliest FOUNDED  or FIRST_REVENUE  date cannot be later
+than the first actual revenue fact. If there is no such milestone, create
+FIRST_REVENUE  from the facts.
+3. PLAN  milestones never appear on the history page.
+Acceptance test: Umoja's history starts by 2021, when the sales export shows $18.8M of
+sales, and the January 2025 New Jersey filing shows as a registration.
+N6 · Pages that do not apply
+Why it is needed: every page is either built or withheld as a gap; there is no state for
+"does not apply". About 15 pages written for software and platform businesses count as
+missing on Umoja.
+Change:
+1. NEW attribute applies_to  (a list of business models) on each page spec from
+platform fix 9.
+2. NEW profile field business_model  per division, confirmed with the rest of the deal
+profile.
+3. Pages outside the model get NEW reason code NOT_APPLICABLE . They are listed once
+in the exceptions appendix, kept out of GOV-05 gaps and left out of the
+completeness score.
+Acceptance test: on Umoja, partner whitespace, feature benchmarking, full-suite
+willingness to pay and platform roadmap show as not applicable, and the gap count falls
+by about 15.
+N7 · Page variants by revenue model, and a food supply sector pack
+Why it is needed: each page has one spec, built around recurring-service measures: ARR,
+price per location per month, net revenue retention and ZIP scores. The four sector packs
+( recurring_collection , fuel_retail , healthcare_clinic , payments ) add KPIs, not
+page variants, and none fits Umoja.
+DiligenceIQ: ﬁxes for the Umoja CDD deck
+Page 9 of 14
+
+===== PAGE 10/14 =====
+
+Change:
+1. Extend each page spec with variants keyed by revenue model: recurring_service ,
+order_led_supply , programme_contract , event , reimbursed_health . Each variant
+lists its concepts, recipe and exhibit. The page's question and slot stay the same.
+2. The builder picks the variant for each division from business_model  (N6).
+3. NEW sector pack food_supply_programmes , with KPIs and label synonyms for this
+kind of business: for example orders, volume shipped, revenue per unit, active
+customers by type, programme contracts and renewals, events held and meals
+delivered.
+Acceptance test: Umoja's segment, competitor, price, sales capacity and geography
+pages render with order, programme and event measures. Compost Crew still reproduces
+v4, page for page.
+N8 · Market pages for each market
+Why it is needed: market_definition  records can hold several markets, but the page
+plan renders one market section. Its scope  allows CURRENT  or EXPANDED  only.
+Change:
+1. Confirm the market_definition  records on the deal profile screen.
+2. Render the definition, size, serviceable market, growth and sizing-method pages once
+per market_id , then one combined page.
+3. NEW scope value ADJACENT . Adjacent markets get one context page and no sizing.
+Acceptance test: food-bank and government purchasing, and Food as Health, each get
+their own pages; 3PL and wholesale appear as context.
+N9 · Top-down market sizing
+Why it is needed: R-MKT-03 and the v4 sizing pages assume the company's own bottom-
+up model (volume times price times participation). Umoja has no such model; its only
+figure is a "profit pool" with no stated basis. CDD F9 also limits web research to
+competitors and prices.
+Change:
+1. Add a top-down build to market_build_step : the volume buyers procure, then the
+share bought from vendors (rather than donated or supplied by government), then
+price, giving the serviceable market. Each step carries its source and grade.
+2. Compute penetration (company revenue for the division divided by the serviceable
+market) and show it on the sizing page. R-MKT-02 already flags a market smaller than
+company revenue.
+DiligenceIQ: ﬁxes for the Umoja CDD deck
+Page 10 of 14
+
+===== PAGE 11/14 =====
+
+3. Widen F9 to allow market size and growth from government statistics and industry
+bodies, stored as MKT_PUBLIC_DATA  or MKT_WEB_RESEARCH  with a date. The MARKET
+authority order already ranks them below third-party reports.
+Acceptance test: each Umoja market has a serviceable market, a growth rate and a
+penetration figure for its division, and every step has a dated source.
+N10 · Plan versions and a confirmed base case
+Why it is needed: the resolver keeps one plan value per figure. The FINANCIAL_PLAN
+authority order puts FIN_MGMT_MODEL  first, and the other plans become COMPARATIVE
+with LOWER_AUTHORITY . The spread between plans, which is itself a finding, disappears,
+and no one confirms the base case. PLAN_YEARS  reads "the latest management plan".
+Change:
+1. NEW open dimension plan_version : one member per plan document, with its date
+and audience (management, investor or lender).
+2. Resolve plan facts within their version, so each plan keeps its own SELECTED  values.
+3. The deal lead confirms the base-case version on the profile screen, and PLAN_YEARS
+reads that version.
+4. The plan bridge and trading-against-plan pages run on the base case. One page
+reconciles all versions.
+Acceptance test: 2030 revenue is shown as $143.9M (Builders Fund, Dec 2025), $195.4M
+(operating model, Mar 2026) and $250.0M (lender teaser, Spring 2026), and the base case
+is the confirmed one.
+N11 · Organic and acquired growth
+Why it is needed: no calculation splits growth by entity, and the M&A page assumes a
+proposed deal. The acquisition  record has a status , but nothing uses it.
+Change:
+1. NEW calculations: acquired revenue is the revenue of ACQUIRED  entities after
+acquired_on ; organic revenue is consolidated revenue less acquired revenue;
+growth is split into the two, year by year.
+2. Add an M&A page variant for acquisition.status = COMPLETED : what was bought,
+the consideration, its contribution since close, and integration.
+Acceptance test: Umoja's growth pages show VHP's contribution after 30 Sep 2025 apart
+from organic growth.
+DiligenceIQ: ﬁxes for the Umoja CDD deck
+Page 11 of 14
+
+===== PAGE 12/14 =====
+
+N12 · Results with and without the largest customer
+Why it is needed: the concentration and retention recipes (platform fix 5; the FDD v1.1
+rank_set) report shares, and R-KPI-04 checks that top-N concentration rises with N.
+Nothing explains why a share moved.
+Change:
+1. For every concentration and retention result, compute a second series that excludes
+the largest customer (rank 1 in rank_set ).
+2. When the largest customer's share falls, show its own revenue change beside it. Say
+whether the share fell because that customer shrank or because others grew.
+Acceptance test: CalFoods' share (61.3%, 46.8%, 23.9%) is shown with its revenue trend
+(monthly sales down 85.3% between January and August 2025), and retention is shown
+with and without CalFoods.
+N13 · Survey pages with a minimum sample
+Why it is needed: the ontology already has the CDD-08 schedule, survey  and
+interview  records, svy.*  concepts and the MKT_SURVEY_DATA  document type. But
+there are no page specs for them (v4 withheld these pages), and no rule sets a minimum
+sample.
+Change:
+1. NEW block rule R-SVY-01: no survey figure publishes for a cut where
+svy.respondents  is below 30.
+2. Page specs that set survey results against the records: svy.satisfaction  against
+actual retention, svy.switching_intent_pct  against churn, and
+svy.kpc_importance  against svy.performance_rating .
+3. Each page says where the survey and the records agree, and where they do not.
+Acceptance test: with a survey loaded, the customer pages render, and a cut with 20
+respondents is withheld.
+Acceptance on Umoja
+Umoja becomes a permanent test deal. A fix is done only when its acceptance test passes
+and test_pipeline.py  still passes on every other test deal.
+1. Add the Umoja data room to the test deals for test_pipeline.py , beside Compost
+Crew and the synthetic UK set.
+2. Run today's build first. It must fail every must-fail case below, which proves the tests
+catch the errors.
+DiligenceIQ: ﬁxes for the Umoja CDD deck
+Page 12 of 14
+
+===== PAGE 13/14 =====
+
+3. After each fix, rerun all test deals. Compost Crew must still reproduce v4.
+4. Add a CI check that the codebase contains no deal names (Umoja, VHP, CalFoods,
+Compost Crew), in line with implementation rule 1.
+Must-fail cases
+Expected values
+Each value below was checked against the QoE report, the company financials, the sales
+export, the three plans and the org chart.
+Case, as Deck 3 shows it Closed by
+VHP revenue ($3.6M, $4.4M) shown as Umoja's O1, N1, N3
+EBITDA margin of 0.0% for CY23 to TTM Sep-25 O2
+"+160,216.69 million" revenue bridge O3, O4
+2027 Q4 described as year-to-date actuals O7, N2
+Historical Performance graded "Established" on
+generic-extract rows
+O6
+Market definition printed as program text O10
+"Hank Morton, CFO" and "Hugh Williams, CTO" N4
+Company history starting with a 2025 filing N5
+Withheld pages counted but not listed O11
+Figure Expected
+Reported net revenue, CY23 / CY24 / TTM
+Sep-25
+$47.8M / $46.0M / $48.1M
+Pro forma adjusted EBITDA, same periods $2.65M / $1.34M / $0.31M
+Reported EBITDA, same periods $0.74M / $0.16M / -$0.29M
+Pro forma adjusted gross margin, same
+periods
+15.7% / 13.6% / 11.2%
+CalFoods share of revenue, same periods 61.3% / 46.8% / 23.9%
+Five largest customers' share, TTM Sep-25 39.9%
+DiligenceIQ: ﬁxes for the Umoja CDD deck
+Page 13 of 14
+
+===== PAGE 14/14 =====
+
+Perturbations
+The results above must not change when "Total Net Sales – Umoja" is renamed to a
+generic label, or when VHP's files are moved into the main financials folder. When the VHP
+forecast file's date is changed, only the split between actual and forecast should move
+with it.
+Figure Expected
+Sales in 2021 $18.8M
+2030 revenue: Builders Fund / operating
+model / lender teaser
+$143.9M / $195.4M / $250.0M
+Management Todd Avery CEO, Hugh Williams Chairman,
+Hank Morton CTO, Kevin Costello CFO,
+Jordan Laccetti President
+DiligenceIQ: ﬁxes for the Umoja CDD deck
+Page 14 of 14

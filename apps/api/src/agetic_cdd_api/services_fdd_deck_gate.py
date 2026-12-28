@@ -137,8 +137,13 @@ def evaluate_deck_release_gate(
     deal_slug: str,
     *,
     schedule_ids: Iterable[str] | None = None,
+    extra_flags: Iterable[dict[str, Any]] | None = None,
 ) -> DeckReleaseGate:
-    """Return whether the FDD deck may be produced for this deal."""
+    """Return whether the FDD deck may be produced for this deal.
+
+    ``extra_flags`` (A3) lets callers inject footing / basis / plausibility
+    block flags discovered during chapter planning so they gate PPTX release.
+    """
     from agetic_cdd_api.services_published_pages import _deal_id
 
     slug = str(deal_slug or "").strip()
@@ -148,7 +153,9 @@ def evaluate_deck_release_gate(
         for s in (schedule_ids if schedule_ids is not None else CORE_FDD_SCHEDULES)
         if str(s).strip()
     )
-    flags = load_open_flags_for_deal(slug or deal_id)
+    flags = list(load_open_flags_for_deal(slug or deal_id) or [])
+    if extra_flags:
+        flags.extend(list(extra_flags))
     blocks: list[NamedBlockFlag] = []
     for flag in flags:
         if str(flag.get("severity") or "").lower() != "block":
@@ -192,9 +199,12 @@ def assert_deck_release_allowed(
     deal_slug: str,
     *,
     schedule_ids: Iterable[str] | None = None,
+    extra_flags: Iterable[dict[str, Any]] | None = None,
 ) -> DeckReleaseGate:
     """Raise ``GateBlockedError`` naming every open block flag when deck is refused."""
-    gate = evaluate_deck_release_gate(deal_slug, schedule_ids=schedule_ids)
+    gate = evaluate_deck_release_gate(
+        deal_slug, schedule_ids=schedule_ids, extra_flags=extra_flags
+    )
     if gate.allowed:
         return gate
     names = gate.named_flags()
@@ -235,7 +245,7 @@ def held_completeness_table(
         headers=["Item", "Status"],
         rows=[
             ["Completeness", label],
-            ["Detail", (detail or "—")[:180]],
+            ["Detail", (detail or "—")],
         ],
         source="Deck release gate",
         evidence_tier="C",
@@ -290,11 +300,9 @@ def stamp_slide_completeness(
                 detail=named,
             )
             updates["kpis"] = []
-            obs = [
-                f"Blocked by open block flag(s): {named}",
-                *(slide.observations or [])[:3],
-            ]
-            updates["observations"] = obs[:6]
+            updates["rules_fired"] = list(
+                dict.fromkeys([*(slide.rules_fired or []), *(f.code for f in chapter_blocks)])
+            )
             if "held —" not in (slide.headline or "").lower() and "blocked" not in (
                 slide.headline or ""
             ).lower():
@@ -302,7 +310,7 @@ def stamp_slide_completeness(
             footnotes = list(slide.footnotes or [])
             note = f"Completeness: blocked — {named}"
             if note not in footnotes:
-                footnotes = [note, *footnotes][:4]
+                footnotes = [note, *footnotes]
             updates["footnotes"] = footnotes
         elif current == "complete" and _table_is_silent_hole(slide.table):
             # Content layouts with empty/pending tables → explicit empty state.
@@ -330,7 +338,7 @@ def stamp_slide_completeness(
                 footnotes = list(slide.footnotes or [])
                 note = "Completeness: empty — no published figures"
                 if note not in footnotes:
-                    footnotes = [note, *footnotes][:4]
+                    footnotes = [note, *footnotes]
                 updates["footnotes"] = footnotes
         elif current in {"held", "blocked", "empty"}:
             # Preserve planner-set state; ensure footnote chrome exists.
@@ -351,7 +359,7 @@ def stamp_slide_completeness(
                 f" — {detail_clean}" if detail_clean else ""
             )
             if note and note not in footnotes:
-                footnotes = [note, *footnotes][:4]
+                footnotes = [note, *footnotes]
             updates["footnotes"] = footnotes
         else:
             updates.setdefault("completeness_state", "complete")

@@ -1482,14 +1482,32 @@ def iter_final_verdict_progress(
             "fv_code": role.code,
         }
 
-        payload = _build_agent_output(
-            deal,
-            role=role,
-            index=index,
-            foundation=foundation,
-            findings=findings,
-            prior=outputs,
-        )
+        try:
+            payload = _build_agent_output(
+                deal,
+                role=role,
+                index=index,
+                foundation=foundation,
+                findings=findings,
+                prior=outputs,
+            )
+        except Exception as exc:  # noqa: BLE001 — isolate composer faults
+            logger.exception("Final Verdict agent %s failed", role.slug)
+            payload = _build_stub_output(
+                deal,
+                role=role,
+                foundation=foundation,
+                findings=findings,
+                prior=outputs,
+            )
+            payload["status"] = "failed"
+            payload["error"] = str(exc) or exc.__class__.__name__
+            payload["summary"] = f"{role.name} failed: {payload['error']}"
+            yield {
+                "type": "log",
+                "message": f"Agent failed: {role.name} ({exc})",
+                "level": "ERROR",
+            }
         if role.slug in rerun_slugs and cascade_triggers:
             reason = (
                 "missing_upstream"

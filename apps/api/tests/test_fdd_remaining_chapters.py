@@ -236,6 +236,7 @@ def test_plan_bs_five_slides(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ids == [
         "ch_bs_summary",
         "ch_bs_net_debt",
+        "ch_bs_facilities",
         "ch_bs_leases",
         "ch_bs_nwc",
         "ch_bs_equity",
@@ -287,15 +288,18 @@ def test_plan_deal_splits_requests() -> None:
     assert "ch_deal_requests_1" in ids and "ch_deal_requests_2" in ids
     assert slides[1].table is not None
     assert "Why it matters" in slides[1].table.headers
-    assert "21 information requests" in slides[1].headline
-    assert "8 high" in slides[1].headline.lower()
+    # The high finding's ask is a linked request, so the register holds 22.
+    assert "Showing 22 of 22" in slides[1].headline
+    assert "9 high" in slides[1].headline.lower()
     all_req = []
     for s in slides[1:]:
         if s.table and s.slide_id.startswith("ch_deal_requests"):
             all_req.extend(s.table.rows)
-    # Priorities come from blocking_sections — not forced to a Project Crew count.
-    assert len(all_req) == 21
-    assert sum(1 for r in all_req if r[4] == "High") == 8
+    # Priorities come from blocking_sections and linked high findings.
+    assert len(all_req) == 22
+    assert sum(1 for r in all_req if r[4] == "High") == 9
+    assert any("Deduct or waive arrears" in r[1] for r in all_req)
+    assert all(str(r[0]).startswith("R") for r in all_req)
 
 
 def test_plan_appendix_paginates_claims_and_register(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -517,6 +521,6 @@ def test_plan_chapter_slides_remaining_counts(monkeypatch: pytest.MonkeyPatch) -
         by.setdefault(s.chapter, []).append(s.slide_id)
     assert len(by["transaction"]) == 2
     assert len(by["cash"]) == 2
-    assert len(by["bs"]) == 5
+    assert len(by["bs"]) == 6
     assert len(by["deal"]) == 3
     assert len(by["appendix"]) >= 4

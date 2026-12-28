@@ -125,7 +125,7 @@ def _write_fdd_pdf(
     findings_counts: dict[str, int] | None = None,
     top_findings: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Landscape findings-report PDF matching Compost Crew Latest formatting."""
+    """Landscape findings-report PDF matching the standard FDD formatting."""
     write_fdd_findings_pdf(
         path=path,
         title=title,
@@ -570,12 +570,37 @@ def _export_chapter_pptx(
     ctx.pdf_artifact_path = None
     out_dir = report_artifact_dir(ctx.deal_slug, report_type)
     path = out_dir / filename
-    # Fix 8 — refuse deck production while open block flags sit on FDD schedules.
+    # Fix 8 / A3 — refuse deck production while open block flags sit on FDD
+    # schedules, including hard footing failures discovered on chapter slides.
     from agetic_cdd_api.services_fdd_deck_gate import assert_deck_release_allowed
 
+    # Fast path: ontology block flags alone are enough to refuse before render.
     assert_deck_release_allowed(str(getattr(ctx, "deal_slug", "") or ""))
     manifest, store, spec, rendered = _cached_bundle_and_render(ctx, kind="deck")
     chapter_slides = list(getattr(spec, "slides", None) or [])
+    extra_flags: list[dict] = []
+    if chapter_slides:
+        try:
+            from agetic_cdd_api.services_fdd_regression import (
+                collect_footing_block_flags,
+            )
+
+            extra_flags = collect_footing_block_flags(chapter_slides)
+        except Exception:
+            extra_flags = []
+    if extra_flags:
+        assert_deck_release_allowed(
+            str(getattr(ctx, "deal_slug", "") or ""),
+            extra_flags=extra_flags,
+        )
+    if chapter_slides:
+        from agetic_cdd_api.services_release import assert_reasoning_release
+
+        assert_reasoning_release(
+            str(getattr(ctx, "deal_slug", "") or ""),
+            report_type="FDD",
+            slides=chapter_slides,
+        )
     if chapter_slides:
         from agetic_cdd_api.services_fdd_chapters import default_chrome
         from agetic_cdd_api.services_fdd_pptx import write_fdd_presentation

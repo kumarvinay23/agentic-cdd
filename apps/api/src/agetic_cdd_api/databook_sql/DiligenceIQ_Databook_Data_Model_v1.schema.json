@@ -640,7 +640,9 @@
       "sec.pay.merchants_active",
       "sec.pay.partners_active",
       "sec.pay.merchant_attrition_pct",
-      "sec.pay.residuals"
+      "sec.pay.residuals",
+      "fin.eq.shares_issued",
+      "fin.eq.shares_fully_diluted"
      ],
      "description": "must be an ontology concept"
     },

@@ -62,6 +62,11 @@ _VDR_POINTER_RE = re.compile(r"(?i)please\s+see")
 _REPORT_COMPANY: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "report_company", default=None
 )
+_REPORT_PRINT_CTX: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "report_print_ctx", default=None
+)
+_RECOVERY_CORPUS: dict[int, list[str]] = {}
+_RECOVERY_RESULT: dict[tuple[int, str], str] = {}
 # Data-room source rows for upgrading generic DOC: tags during report build.
 _REPORT_SOURCES: contextvars.ContextVar[list[Any] | None] = contextvars.ContextVar(
     "report_sources", default=None
@@ -366,6 +371,7 @@ def coerce_percent_points(value: float, *, family: str = "", unit: str = "") -> 
         or "margin" in fam
         or fam in {"nrr", "grr", "retention", "wacc"}
         or fam.endswith("_pct")
+        or "share" in fam
     )
     if not is_pct:
         return v
@@ -505,6 +511,810 @@ def _sanitize_ownership_totals(text: str) -> str:
     return fixed if fixed else t
 
 
+def bind_report_print_ctx(ctx: Any) -> Any:
+    """Bind the active BuildContext so printers can recover truncated source strings."""
+    _RECOVERY_CORPUS.clear()
+    _RECOVERY_RESULT.clear()
+    return _REPORT_PRINT_CTX.set(ctx)
+
+
+def current_report_print_ctx() -> Any:
+    return _REPORT_PRINT_CTX.get()
+
+
+def _iter_recovery_strings(value: Any, *, depth: int = 0) -> Iterator[str]:
+    if depth > 7 or value is None:
+        return
+    if isinstance(value, str):
+        text = re.sub(r"\s+", " ", value).strip()
+        if text:
+            yield text
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _iter_recovery_strings(item, depth=depth + 1)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_recovery_strings(item, depth=depth + 1)
+
+
+def _ingest_recovery_text(text: str, seen: set[str], out: list[str]) -> None:
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not text:
+        return
+    if "…" in text or "\u2026" in text:
+        head = re.split(r"…|\u2026", text, maxsplit=1)[0].strip(" -*\t")
+        if head and len(head) >= 36 and head not in seen:
+            seen.add(head)
+            out.append(head)
+        for part in re.split(r"(?<=[.!?])\s+", text):
+            part = part.strip(" -*\t")
+            if part and "…" not in part and len(part) >= 36 and part not in seen:
+                seen.add(part)
+                out.append(part)
+        return
+    if len(text) >= 36 and text not in seen:
+        seen.add(text)
+        out.append(text)
+    for part in re.split(r"(?<=[.!?])\s+", text):
+        part = part.strip(" -*\t")
+        if part and "…" not in part and len(part) >= 36 and part not in seen:
+            seen.add(part)
+            out.append(part)
+
+
+def _library_recovery_blobs(ctx: Any) -> Iterator[Any]:
+    slug = str(getattr(ctx, "deal_slug", "") or "").strip()
+    if not slug:
+        return
+    try:
+        from agetic_cdd_api.services_deals import deals_root
+
+        root = deals_root() / slug / "library" / "documents"
+    except Exception:
+        return
+    if not root.is_dir():
+        return
+    for path in sorted(root.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        chunks = data.get("chunks")
+        if isinstance(chunks, list) and chunks:
+            for chunk in chunks:
+                if isinstance(chunk, dict):
+                    yield chunk.get("text")
+                elif isinstance(chunk, str):
+                    yield chunk
+        elif data.get("excerpt"):
+            yield data.get("excerpt")
+        elif data.get("text"):
+            yield data.get("text")
+
+
+def recovery_corpus(ctx: Any) -> list[str]:
+    if ctx is None:
+        return []
+    key = id(ctx)
+    cached = _RECOVERY_CORPUS.get(key)
+    if cached is not None:
+        return cached
+    seen: set[str] = set()
+    out: list[str] = []
+    outputs = getattr(ctx, "agent_outputs", None) or {}
+    for agent in outputs.values():
+        if not isinstance(agent, dict):
+            continue
+        blobs: list[Any] = [
+            agent.get("findings"),
+            agent.get("document"),
+            agent.get("summary"),
+            agent.get("spec"),
+        ]
+        for blob in blobs:
+            for text in _iter_recovery_strings(blob):
+                _ingest_recovery_text(text, seen, out)
+    for blob in _library_recovery_blobs(ctx):
+        for text in _iter_recovery_strings(blob):
+            _ingest_recovery_text(text, seen, out)
+    _RECOVERY_CORPUS[key] = out
+    return out
+
+
+def _repair_truncated_agent_slugs(text: str, ctx: Any | None) -> str:
+    if ctx is None:
+        return text
+    outputs = getattr(ctx, "agent_outputs", None) or {}
+    keys = [str(k) for k in outputs.keys() if "_" in str(k)]
+    repaired = text
+    for key in sorted(keys, key=len, reverse=True):
+        for n in range(len(key) - 1, 11, -1):
+            frag = key[:n]
+            if frag in repaired and key not in repaired:
+                repaired = repaired.replace(frag, key)
+                break
+    return repaired
+
+
+def _close_truncated_brackets(text: str) -> str:
+    return re.sub(r"\[([A-Za-z][A-Za-z0-9_ ]+)$", r"[\1]", str(text or "").rstrip())
+
+
+def _is_sentence_stop(cand: str, index: int) -> bool:
+    ch = cand[index]
+    if ch in "!?":
+        return True
+    if ch != ".":
+        return False
+    prev = cand[index - 1] if index else ""
+    nxt = cand[index + 1] if index + 1 < len(cand) else ""
+    if prev.isdigit() and nxt.isdigit():
+        return False
+    if prev.isalpha() and nxt.isalpha():
+        return False
+    if prev.isupper() and (index < 2 or not cand[index - 2].isalpha()):
+        return False
+    if nxt and not nxt.isspace() and nxt not in {")", '"', "'", "]"}:
+        return False
+    token = re.search(r"([A-Za-z0-9/]+)$", cand[:index])
+    last = token.group(1) if token else ""
+    if last and ("/" in last or last.lower() in {"yr", "mo", "qtr", "approx"}):
+        rest = cand[index + 1 :].lstrip()
+        if rest and (rest[0].isalnum() or rest[0] in {"(", "$"}):
+            return False
+    return True
+
+
+def _continue_truncated_clause(stem: str, cand: str) -> str:
+    idx = cand.find(stem)
+    if idx < 0:
+        return ""
+    end = idx + len(stem)
+    while end < len(cand) and (cand[end].isalnum() or cand[end] in {"'", "’", "-"}):
+        end += 1
+    while end < len(cand):
+        ch = cand[end]
+        if _is_sentence_stop(cand, end):
+            end += 1
+            break
+        if end > idx + len(stem) and cand[end - 1] == " " and ch.isupper():
+            prev = cand[idx:end].rstrip()
+            last = prev.split()[-1] if prev.split() else ""
+            nxt_words = cand[end:].split()
+            nxt = nxt_words[0] if nxt_words else ""
+            nxt2 = nxt_words[1] if len(nxt_words) > 1 else ""
+            nxt_core = re.sub(r"[^A-Za-z]", "", nxt)
+            nxt2_core = re.sub(r"[^A-Za-z]", "", nxt2)
+            last_core = last.strip(".,;:")
+            if last_core.lower() in {
+                "and", "or", "of", "the", "for", "to", "in", "on", "a", "an", "with",
+                "through", "into", "onto", "from", "by", "until", "via", "across",
+                "toward", "towards", "covering", "including",
+            } or "/" in last_core or last_core.lower() in {"yr", "mo"}:
+                pass
+            elif (
+                last
+                and last[0].islower()
+                and last[-1].islower()
+                and nxt_core[:1].isupper()
+                and bool(nxt_core[1:])
+                and nxt_core[1:].islower()
+                and (not nxt2_core or nxt2_core[0].islower())
+            ):
+                break
+        end += 1
+        if end - (idx + len(stem)) > 280:
+            break
+    return cand[idx:end].strip()
+
+
+def _recovery_candidate_ok(cand: str) -> bool:
+    text = str(cand or "")
+    if not text or len(text) > 2500:
+        return False
+    if _RECOVERY_DUMP_RE.search(text):
+        return False
+    if re.search(r"(?i)(?:\*\*\s*sector\s*:|\*\*\s*geography\s*:|##\s+\d)", text):
+        return False
+    return True
+
+
+def _clip_recovery_markup(text: str) -> str:
+    cleaned = str(text or "")
+    cleaned = re.split(r"\s+\*\*[A-Za-z][^*]{0,40}\*\*", cleaned, maxsplit=1)[0]
+    cleaned = re.split(r"\s+##\s+\d", cleaned, maxsplit=1)[0]
+    cleaned = re.sub(
+        r"(?i)\s+Sector:\s*\S+(?:\s+Geography:\s+\S+)?(?:\s+##\s*\d+\.?)?.*$",
+        "",
+        cleaned,
+    )
+    return cleaned.strip(" -;")
+
+
+def _unclosed_print_cut(text: str) -> bool:
+    """True when a printed clause stops inside an open parenthesis or decimal."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw:
+        return False
+    if raw.count("(") > raw.count(")") or raw.count("[") > raw.count("]"):
+        return True
+    return bool(re.search(r"[,(\[]\s*\$?\d+(?:\.\d+)?\.?$", raw))
+
+
+def _period_terminated_cut(text: str) -> bool:
+    """True when a trailing period hides a dangling or unclosed print cut."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw:
+        return False
+    stem = raw.rstrip(" .!?")
+    if _unclosed_print_cut(raw) or _unclosed_print_cut(stem):
+        return True
+    if _DANGLING_END_RE.search(stem) or _INTERNAL_GAP_RE.search(raw):
+        return True
+    return False
+
+
+def _stored_sentence_continues(stem: str, corpus: list[str]) -> bool:
+    """True when a stored sentence keeps going after this printed stem."""
+    raw = re.sub(r"\s+", " ", str(stem or "")).strip().rstrip(" .")
+    if len(raw) < 28 or not corpus:
+        return False
+    last = raw.split()[-1]
+    last_core = last.strip(").]")
+    suspicious = (
+        last_core.lower() in {"through", "yr", "ton/yr"}
+        or last.endswith(")")
+        or "/" in last_core
+    )
+    if not suspicious:
+        return False
+    for cand in corpus:
+        idx = cand.find(raw)
+        if idx < 0:
+            continue
+        rest = cand[idx + len(raw) :].lstrip()
+        if rest.startswith("."):
+            rest = rest[1:].lstrip()
+        if rest and (rest[0].isalnum() or rest[0] in {"(", "$"}):
+            return True
+    return False
+
+
+def _midword_print_cut(stem: str, corpus: list[str]) -> bool:
+    """True when the last token is a prefix of a longer stored word."""
+    raw = re.sub(r"\s+", " ", str(stem or "")).strip()
+    if not raw or not corpus:
+        return False
+    last = raw.split()[-1]
+    if len(last) < 4 or not last.isalpha():
+        return False
+    complete = False
+    continued = False
+    for cand in corpus:
+        idx = cand.find(raw)
+        if idx < 0:
+            continue
+        nxt = cand[idx + len(raw) : idx + len(raw) + 1]
+        if not nxt or not nxt.isalpha():
+            complete = True
+        elif nxt.isalpha():
+            continued = True
+    return continued and not complete
+
+
+def _recover_gapped_clause(stem: str, corpus: list[str]) -> str:
+    """Fill a printed clause that skips the object after a preposition."""
+    raw = re.sub(r"\s+", " ", str(stem or "")).strip()
+    if not raw or not _INTERNAL_GAP_RE.search(raw) or not corpus:
+        return ""
+    stem_words = re.findall(r"[A-Za-z0-9$%+-]+", raw.lower())
+    if len(stem_words) < 4:
+        return ""
+    best = ""
+    for cand in corpus:
+        if len(cand) > 2500 or _RECOVERY_DUMP_RE.search(cand):
+            continue
+        for sentence in _recovery_sentence_candidates(cand):
+            if len(sentence) > 420 or _RECOVERY_DUMP_RE.search(sentence):
+                continue
+            words = re.findall(r"[A-Za-z0-9$%+-]+", sentence.lower())
+            cursor = 0
+            matched = 0
+            for word in words:
+                if cursor < len(stem_words) and word == stem_words[cursor]:
+                    cursor += 1
+                    matched += 1
+            if cursor < len(stem_words) or len(sentence) <= len(raw) + 3:
+                continue
+            cleaned = sentence if sentence.endswith((".", "!", "?")) else sentence.rstrip(" ,;") + "."
+            if len(cleaned) > len(best):
+                best = cleaned
+    return best
+
+
+def _restates_stem(stem: str, cand: str) -> bool:
+    """True when recovery would paste the same clause back under a second label."""
+    needle = re.sub(r"\s+", " ", str(stem or "")).strip().rstrip(" .")
+    hay = re.sub(r"\s+", " ", str(cand or "")).strip()
+    if len(needle) < 24 or not hay:
+        return False
+    if hay.lower().count(needle.lower()) >= 2:
+        return True
+    return bool(
+        re.search(
+            re.escape(needle) + r"\s+[—–-]\s+[^:]{3,48}:\s+" + re.escape(needle),
+            hay,
+            flags=re.I,
+        )
+    )
+
+
+def collapse_restated_label(text: str) -> str:
+    """Drop a trailing restatement such as 'X — Competitive moat: X'."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    match = re.match(
+        r"^(.+?)\s+[—–-]\s+[^:]{3,48}:\s+\1\.?$",
+        raw,
+        flags=re.I,
+    )
+    if match:
+        kept = match.group(1).strip()
+        if kept and not kept.endswith((".", "!", "?")):
+            kept = kept.rstrip(" ,;") + "."
+        return collapse_repeated_clauses(kept)
+    return collapse_repeated_clauses(raw)
+
+
+def collapse_repeated_clauses(text: str) -> str:
+    """Keep the first copy of a clause that is restated after an em dash."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if "—" not in raw and "–" not in raw:
+        return raw
+    parts = [part.strip(" .") for part in re.split(r"\s+[—–]\s+", raw) if part.strip(" .")]
+    if len(parts) < 2:
+        return raw
+    kept: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        key = part
+        for _ in range(3):
+            key = re.sub(r"(?i)^(hypothesis|competitive moat)\s*:\s*", "", key).strip()
+        key = re.sub(r"\s+", " ", key).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(part)
+    if len(kept) == len(parts):
+        return raw
+    out = " — ".join(kept)
+    if raw.endswith((".", "!", "?")) and not out.endswith((".", "!", "?")):
+        out += raw[-1]
+    return out
+
+
+def polish_printed_insight(text: str) -> str:
+    """Last-pass printer cleanup after recovery may restore stored chrome."""
+    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not t:
+        return t
+    try:
+        from agetic_cdd_api.services_metric_hygiene import (
+            drop_bracket_agent_tags,
+            humanize_missing_kpi_phrase,
+            humanize_status_tokens,
+            scrub_insight_text,
+        )
+
+        t = humanize_status_tokens(t)
+        t = drop_bracket_agent_tags(t)
+        t = humanize_missing_kpi_phrase(t)
+    except Exception:
+        t = re.sub(r"\bNOT_PROVIDED\b", "Not provided in VDR", t)
+    t = re.sub(
+        r"(?i)\bthe\s+n/?a\s*\(data room did not provide it\)\s+market sustains growth"
+        r"(?:\s+at or above\s+[\d.]+%\s+cagr)?",
+        "Market growth is N/A (data room did not provide it)",
+        t,
+    )
+    try:
+        from agetic_cdd_api.services_metric_hygiene import scrub_insight_text
+
+        t = scrub_insight_text(t) or t
+    except Exception:
+        pass
+    try:
+        from agetic_cdd_api.report_market_deck import humanize_agent_slugs
+
+        t = humanize_agent_slugs(t)
+    except Exception:
+        pass
+    t = collapse_pipe_cells(t)
+    t = collapse_restated_label(t)
+    t = re.sub(r"(?i)\bTest\s+(?:PASS|FAIL|UNTESTED|INCONCLUSIVE)\s*:\s*", "", t)
+    t = re.sub(r"\(\s*\)", "", t)
+    return re.sub(r"\s{2,}", " ", t).strip()
+
+
+def collapse_pipe_cells(text: str) -> str:
+    """Turn leaked table-cell pipes into readable clauses."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    raw = re.sub(r"\s*\|\s*(Counter:)", r". \1", raw)
+    if raw.count("|") < 2:
+        return raw
+    parts = [part.strip() for part in re.split(r"\s*\|\s*", raw) if part.strip()]
+    if len(parts) < 2:
+        return raw
+    rebuilt: list[str] = []
+    idx = 0
+    while idx < len(parts):
+        label = parts[idx]
+        nxt = parts[idx + 1] if idx + 1 < len(parts) else ""
+        if (
+            nxt
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9 /&'-]{1,40}", label)
+            and not re.search(r"[.!?]$", label)
+            and len(label.split()) <= 6
+        ):
+            rebuilt.append(f"{label}: {nxt}")
+            idx += 2
+            continue
+        rebuilt.append(label)
+        idx += 1
+    out: list[str] = []
+    for piece in rebuilt:
+        cleaned = piece.strip(" .")
+        if not cleaned:
+            continue
+        if not cleaned.endswith((".", "!", "?")):
+            cleaned += "."
+        out.append(cleaned)
+    return " ".join(out) if out else raw
+
+
+def _recovery_needles(stem: str) -> tuple[str, ...]:
+    raw = re.sub(r"\s+", " ", str(stem or "")).strip()
+    needles: list[str] = []
+    if len(raw) >= 16:
+        needles.append(raw[:32])
+        if len(raw) > 32:
+            needles.append(raw[-32:])
+    elif raw:
+        needles.append(raw)
+    return tuple(needles)
+
+
+def _candidate_may_recover(stem: str, cand: str) -> bool:
+    needles = _recovery_needles(stem)
+    if not needles:
+        return False
+    return any(needle in cand for needle in needles)
+
+
+def _best_recovery(stem: str, corpus: list[str]) -> str:
+    best = ""
+    if len(stem) < 24:
+        return ""
+    for cand in corpus:
+        if (
+            not _candidate_may_recover(stem, cand)
+            or not _recovery_candidate_ok(cand)
+            or _restates_stem(stem, cand)
+        ):
+            continue
+        if cand.startswith(stem) and len(cand) > len(stem) + 4 and len(cand) > len(best):
+            best = cand
+    if best:
+        hit = _continue_truncated_clause(stem, best)
+        if hit and len(hit) > len(stem) + 3:
+            return hit
+        if len(best) <= 420:
+            return best
+        return hit or best
+    tail = re.split(r"(?<![A-Z])\.\s+", stem)[-1].strip()
+    if len(tail) >= 24:
+        for cand in corpus:
+            if (
+                not _candidate_may_recover(tail, cand)
+                or not _recovery_candidate_ok(cand)
+                or _restates_stem(tail, cand)
+            ):
+                continue
+            if cand.startswith(tail) and len(cand) > len(tail) + 4 and len(cand) > len(best):
+                best = cand
+        if best:
+            clipped = _continue_truncated_clause(tail, best)
+            if not clipped or len(clipped) <= len(tail) + 3:
+                clipped = best if len(best) <= 420 else (clipped or best)
+            head = stem[: len(stem) - len(tail)].rstrip()
+            return f"{head} {clipped}".strip() if head else clipped
+    continued = ""
+    for cand in corpus:
+        if (
+            not _candidate_may_recover(stem, cand)
+            or not _recovery_candidate_ok(cand)
+            or _restates_stem(stem, cand)
+        ):
+            continue
+        hit = _continue_truncated_clause(stem, cand)
+        if len(hit) > len(continued):
+            continued = hit
+    if continued and len(continued) > len(stem) + 3:
+        return continued
+    suffix = stem[-56:] if len(stem) >= 56 else ""
+    if suffix and " " in suffix:
+        suffix = suffix[suffix.find(" ") + 1 :]
+    if suffix:
+        for cand in corpus:
+            if (
+                suffix not in cand
+                or not _recovery_candidate_ok(cand)
+                or _restates_stem(stem, cand)
+            ):
+                continue
+            idx = cand.find(suffix)
+            if idx < 0:
+                continue
+            tail = _continue_truncated_clause(suffix, cand)
+            if not tail:
+                continue
+            prefix = stem[: len(stem) - len(suffix)]
+            hit = (prefix + tail).strip()
+            if len(hit) > len(continued):
+                continued = hit
+    return continued
+
+
+_ELLIPSIS_RE = re.compile(r"(?:…|\u2026|\.\.\.)+")
+_DANGLING_END_RE = re.compile(
+    r"(?i)\b(from|to|of|at|in|into|onto|upon|across|for|with|by|and|or|than|"
+    r"until|unless|toward|towards|via|covering|including)\s*$"
+)
+_INTERNAL_GAP_RE = re.compile(
+    r"(?i)\b(from|to|of|with|for)\s+(could|would|will|may|can|shall|might)\b"
+)
+_RECOVERY_STOP = {
+    "from", "into", "onto", "over", "under", "with", "that", "this",
+    "than", "then", "when", "were", "been", "have", "has", "had",
+    "will", "would", "could", "should", "across", "after", "before",
+}
+_RECOVERY_DUMP_RE = re.compile(
+    r"(?i)("
+    r"questions and inputs required"
+    r"|records:\s"
+    r"|qa\s*pass"
+    r"|mandatory_pre_decision"
+    r"|---\s*##"
+    r"|\*\*"
+    r"|class:\s*`?"
+    r"|agent:\s*`?"
+    r")"
+)
+
+
+def _token_root(word: str) -> str:
+    token = re.sub(r"[^a-z]", "", str(word or "").lower())
+    for suffix in ("ing", "ed", "es", "s"):
+        if token.endswith(suffix) and len(token) > len(suffix) + 3:
+            return token[: -len(suffix)]
+    return token
+
+
+def _recovery_topic_keys(text: str) -> list[str]:
+    """Content-word roots used to match a dangling clause to a stored sentence."""
+    keys: list[str] = []
+    for word in re.findall(r"[A-Za-z]{4,}", str(text or "")):
+        root = _token_root(word)
+        if not root or root in _RECOVERY_STOP or word.lower() in _RECOVERY_STOP:
+            continue
+        if root not in keys:
+            keys.append(root)
+    return keys[-2:]
+
+
+def _recovery_sentence_candidates(text: str) -> list[str]:
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw:
+        return []
+    parts = [part.strip() for part in re.split(r"(?<=[.!?])\s+", raw) if part.strip()]
+    return parts or [raw]
+
+
+def _complete_dangling_clause(stem: str, corpus: list[str]) -> str:
+    """Finish a clause that stops on a preposition, using a stored numbered sentence."""
+    raw = re.sub(r"\s+", " ", str(stem or "")).strip()
+    if not raw or not _DANGLING_END_RE.search(raw):
+        return ""
+    head = _DANGLING_END_RE.sub("", raw).rstrip(" ,;")
+    keys = _recovery_topic_keys(head)
+    if not keys:
+        return ""
+    best = ""
+    best_score = (-1, 0, 0)
+    for cand in corpus:
+        if len(cand) > 2500 or _RECOVERY_DUMP_RE.search(cand):
+            continue
+        for sentence in _recovery_sentence_candidates(cand):
+            if len(sentence) > 420:
+                continue
+            if not re.search(r"\d", sentence) and not sentence.lower().startswith(head.lower()[:24]):
+                continue
+            if _RECOVERY_DUMP_RE.search(sentence) or sentence.count("|") >= 2:
+                continue
+            roots = {_token_root(word) for word in re.findall(r"[A-Za-z]{4,}", sentence)}
+            overlap = sum(1 for key in keys if key in roots)
+            if overlap < len(keys):
+                continue
+            cleaned = sentence if sentence.endswith((".", "!", "?")) else sentence.rstrip(" ,;") + "."
+            if cleaned.lower().rstrip(".") in raw.lower() or raw.lower().rstrip(".") in cleaned.lower():
+                continue
+            score = (overlap, -abs(len(cleaned) - 120), -len(cleaned))
+            if score > best_score:
+                best = cleaned
+                best_score = score
+    if not best:
+        return ""
+    if head and best.lower().rstrip(".") in raw.lower():
+        return ""
+    if head and not best.lower().startswith(head.lower()[:24]):
+        joined = f"{head}. {best}".strip()
+        if joined.lower().count(best.lower().rstrip(".")) > 1:
+            return ""
+        return joined
+    return best
+
+
+def _close_incomplete_clause(text: str) -> str:
+    cleaned = _ELLIPSIS_RE.sub("", str(text or "")).strip()
+    cleaned = re.sub(r"\(DOC:\s*$", "", cleaned).rstrip(" (")
+    if cleaned and not cleaned.endswith((".", "!", "?", ":")):
+        cleaned = cleaned.rstrip(" ,;") + "."
+    return cleaned
+
+
+def _recover_one_clause(text: str, ctx: Any | None, *, split_label: bool = True) -> str:
+    """Recover a single truncated clause from stored sources."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw:
+        return raw
+    owner = ""
+    owner_match = re.search(r"(\s*[·•]\s*Owner:\s+.+)$", raw, flags=re.I)
+    if owner_match:
+        owner = owner_match.group(1)
+        raw = raw[: owner_match.start()].rstrip(" ·•")
+    truncated = bool(_ELLIPSIS_RE.search(raw)) or bool(
+        re.search(r"\[[a-z][a-z0-9_]*$", raw.rstrip(" .*"))
+    )
+    incomplete = (
+        _unclosed_print_cut(raw)
+        or _period_terminated_cut(raw)
+        or bool(re.search(r"(?i)\bbecause\s*$", raw.rstrip(" .")))
+    )
+    prefix = ""
+    body = raw
+    labelled = re.match(r"^([^:]{1,80}):\s+(.*)$", raw) if split_label else None
+    if labelled and (". " in labelled.group(1) or len(labelled.group(1)) > 24):
+        labelled = None
+    if labelled:
+        prefix = labelled.group(1) + ": "
+        body = labelled.group(2)
+    stem = _ELLIPSIS_RE.sub("", body).rstrip(" .")
+    stem = re.sub(r"\s*\[[a-z][a-z0-9_]*\]?$", "", stem).rstrip(" .")
+    stem = re.sub(r"\(DOC:\s*$", "", stem).rstrip(" (")
+    corpus = recovery_corpus(ctx) if ctx is not None else []
+    midword = _midword_print_cut(stem, corpus)
+    continued = _stored_sentence_continues(stem, corpus)
+    incomplete = incomplete or continued
+    finished = (
+        str(body).rstrip().endswith((".", "!", "?"))
+        and not incomplete
+        and not midword
+    )
+    dangling = (not finished) and (
+        bool(_DANGLING_END_RE.search(stem)) or incomplete or midword
+    )
+    needs = truncated or dangling or incomplete or midword or (
+        len(stem) >= 40 and not finished
+    )
+    if not needs or len(stem) < 28:
+        closed = raw if not truncated else _close_incomplete_clause(raw)
+        return (closed + owner).strip() if owner else closed
+    if ctx is None:
+        closed = _close_incomplete_clause(raw) if truncated or incomplete else raw
+        return (closed + owner).strip() if owner else closed
+    best = _best_recovery(stem, corpus)
+    if not best:
+        best = _recover_gapped_clause(stem, corpus)
+    cleaned = _close_incomplete_clause(raw) if truncated or incomplete else raw
+    cleaned = _close_truncated_brackets(_repair_truncated_agent_slugs(cleaned, ctx))
+    recovered = ""
+    if best and len(best) > len(stem) + 3:
+        recovered = best
+        if prefix and not recovered.lower().startswith(prefix.strip().lower()):
+            recovered = prefix + recovered
+    still_dangling = bool(
+        _DANGLING_END_RE.search(_ELLIPSIS_RE.sub("", recovered or stem).rstrip(" ."))
+    )
+    if (not recovered or still_dangling) and (dangling or incomplete or still_dangling):
+        dangling_hit = _complete_dangling_clause(stem, corpus)
+        if dangling_hit and len(dangling_hit) > len(stem) + 3:
+            recovered = dangling_hit
+            if prefix and not recovered.lower().startswith(prefix.strip().lower()):
+                recovered = prefix + recovered
+    if recovered:
+        recovered = _close_truncated_brackets(_repair_truncated_agent_slugs(recovered, ctx))
+        recovered = _clip_recovery_markup(_ELLIPSIS_RE.sub("", recovered).strip())
+        recovered = collapse_restated_label(recovered)
+        if recovered and not recovered.endswith((".", "!", "?")):
+            recovered = recovered.rstrip(" ,;") + "."
+        if recovered and len(recovered) > len(_ELLIPSIS_RE.sub("", stem)):
+            return (recovered + owner).strip() if owner else recovered
+    if labelled and split_label:
+        retried = _recover_one_clause(raw, ctx, split_label=False)
+        if retried and len(retried) > len(raw) + 3:
+            return (retried + owner).strip() if owner else retried
+    if truncated or incomplete or _DANGLING_END_RE.search(stem):
+        closed = _close_incomplete_clause(prefix + stem if prefix else stem)
+        return (closed + owner).strip() if owner else closed
+    return (cleaned + owner).strip() if owner else cleaned
+
+
+def recover_truncated_report_text(text: str, ctx: Any | None = None) -> str:
+    """Replace a printer-truncated analysis string with a longer stored source sentence."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw:
+        return raw
+    ctx = ctx if ctx is not None else current_report_print_ctx()
+    cache_key = (id(ctx), raw) if ctx is not None else None
+    if cache_key is not None:
+        cached = _RECOVERY_RESULT.get(cache_key)
+        if cached is not None:
+            return cached
+    recovered = _recover_truncated_report_text_uncached(raw, ctx)
+    if cache_key is not None:
+        _RECOVERY_RESULT[cache_key] = recovered
+        if recovered and recovered != raw:
+            _RECOVERY_RESULT[(id(ctx), recovered)] = recovered
+    return recovered
+
+
+def _recover_truncated_report_text_uncached(text: str, ctx: Any | None) -> str:
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    raw = _close_truncated_brackets(_repair_truncated_agent_slugs(raw, ctx))
+    match = _ELLIPSIS_RE.search(raw)
+    if match and raw[match.end() :].strip():
+        head = raw[: match.start()].rstrip()
+        tail = raw[match.end() :].strip()
+        recovered_head = _recover_one_clause((head + "…") if head else raw, ctx)
+        recovered_tail = recover_truncated_report_text(tail, ctx)
+        if recovered_head and recovered_tail:
+            if not recovered_head.endswith((".", "!", "?", ":")):
+                recovered_head = recovered_head.rstrip(" ,;") + "."
+            return f"{recovered_head} {recovered_tail}".strip()
+        return recovered_head or recovered_tail or _close_incomplete_clause(raw)
+    if _ELLIPSIS_RE.search(raw) and len(_ELLIPSIS_RE.findall(raw)) >= 2:
+        parts = [part.strip() for part in _ELLIPSIS_RE.split(raw)]
+        recovered: list[str] = []
+        last = len(parts) - 1
+        for idx, part in enumerate(parts):
+            if not part:
+                continue
+            piece = part + ("…" if idx < last or not part.endswith((".", "!", "?")) else "")
+            recovered.append(_recover_one_clause(piece, ctx))
+        out = ""
+        for piece in recovered:
+            if not piece:
+                continue
+            if out and not out.endswith((".", "!", "?", ":")):
+                out += "."
+            out = f"{out} {piece}".strip()
+        return out or _close_incomplete_clause(raw)
+    return _recover_one_clause(raw, ctx)
+
+
 def sanitize_report_prose(
     text: str,
     *,
@@ -556,6 +1366,8 @@ def sanitize_report_prose(
         r"\1",
         t,
     )
+    t = collapse_pipe_cells(t)
+    t = collapse_restated_label(t)
     return re.sub(r"\s{2,}", " ", t).strip()
 
 
@@ -1028,6 +1840,22 @@ class ReportBuilder(ABC):
             # 8. export
             artifact = self.export_artifact(self.ctx)
             self.ctx.artifact_path = artifact
+            from agetic_cdd_api.services_ungated_hygiene import (
+                UNGATED_REPORTS,
+                assert_ungated_hygiene,
+            )
+
+            if self.report_type in UNGATED_REPORTS:
+                from agetic_cdd_api.services_deals import deals_root
+
+                artifact_path = Path(artifact)
+                if not artifact_path.is_absolute():
+                    artifact_path = deals_root() / self.deal_slug / artifact
+                assert_ungated_hygiene(
+                    self.report_type,
+                    artifact_path,
+                    deal_slug=self.deal_slug,
+                )
 
             # 8b. databook contract gate (FDD / CDD) — never ship incomplete as ready
             from agetic_cdd_api.services_report_contract import (

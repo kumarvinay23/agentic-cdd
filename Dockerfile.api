@@ -21,11 +21,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# System libs sometimes needed by reportlab / cryptography wheels
+# System libs sometimes needed by reportlab / cryptography wheels.
+# The fonts are metric-matched to Arial and Calibri, so decks are laid out by measured text.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         curl \
         ca-certificates \
+        fonts-liberation \
+        fonts-crosextra-carlito \
     && rm -rf /var/lib/apt/lists/*
 
 # Install pinned runtime dependencies first (better layer cache)

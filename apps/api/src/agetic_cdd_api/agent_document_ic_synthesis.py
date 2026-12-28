@@ -1448,7 +1448,7 @@ def _normalise_llm_spec(raw: dict[str, Any], *, heur: dict[str, Any]) -> dict[st
         out["reliance_verdict"] = "LIMITED"
     out["quality_verdict"] = "REWORK" if heur.get("quality_verdict") == "REWORK" else q
     out["quality_reliance_rationale"] = rationale
-    if raw.get("insight_snapshot"):
+    if isinstance(raw.get("insight_snapshot"), str) and raw["insight_snapshot"].strip():
         out["insight_snapshot"] = _soften(_clean(raw["insight_snapshot"], 400))
     out["questions"] = _questions_from_ic_gaps(out)
     out["composer"] = "llm_ic_synthesis_v1"

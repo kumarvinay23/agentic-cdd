@@ -118,6 +118,27 @@ def note_unread(deal_id: str, file_name: str, reason: str) -> None:
         return
 
 
+def note_reader_status(
+    deal_id: str,
+    file_name: str,
+    status: str,
+    reason: str | None,
+    *,
+    facts_count: int = 0,
+) -> None:
+    """Record the READ, PARTIAL or FAILED outcome of a document-type reader."""
+    allowed = {"READ", "PARTIAL", "FAILED"}
+    chosen = status if status in allowed else "FAILED"
+    for row in _ROOMS.get(deal_id, []):
+        if row.get("file_name") != file_name:
+            continue
+        row["status"] = chosen
+        row["status_reason"] = None if not reason else " ".join(str(reason).split())
+        row["facts_count"] = int(facts_count)
+        _update_status(row)
+        return
+
+
 def register_room(deal: Any) -> list[dict[str, Any]]:
     """Write the register. The row count equals the file count, including skipped files."""
     files = _files(deal)
@@ -402,8 +423,10 @@ def _update_status(row: dict[str, Any]) -> None:
         return
     from agetic_cdd_api.services_databook_migrate import psql
 
+    reason = "NULL" if not row.get("status_reason") else _text(row["status_reason"])
     sql = (
-        f"UPDATE document SET status = {_text('SKIPPED')}, status_reason = {_text(row['status_reason'])} "
+        f"UPDATE document SET status = {_text(row.get('status') or 'SKIPPED')}, "
+        f"status_reason = {reason}, facts_count = {int(row.get('facts_count') or 0)} "
         f"WHERE doc_id = {_text(row['doc_id'])};"
     )
     result = psql(url, sql)

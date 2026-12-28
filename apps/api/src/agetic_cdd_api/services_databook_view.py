@@ -243,6 +243,25 @@ def _kind_and_unit(unit_type: str | None) -> tuple[str, str]:
 
 
 _SERIES_STATUS_RANK = {"SELECTED": 0, "DERIVED": 1, "COMPARATIVE": 2}
+# Annual Financial-history series must prefer FY/LTM over monthly FM points.
+_SERIES_PERIOD_RANK = {
+    "FY": 0,
+    "LTM": 1,
+    "TTM": 1,
+    "ANNUAL": 1,
+    "YTD": 2,
+    "Q": 3,
+    "H": 3,
+    "FM": 8,
+    "M": 8,
+    "MONTH": 8,
+    "MONTHLY": 8,
+}
+
+
+def _period_rank(row: dict[str, Any]) -> int:
+    pt = str(row.get("period_type") or "").strip().upper()
+    return _SERIES_PERIOD_RANK.get(pt, 5)
 
 
 def _display_amount(value: float | None, source_currency: str, reporting_currency: str) -> tuple[float | None, str, bool]:
@@ -258,20 +277,101 @@ def _display_amount(value: float | None, source_currency: str, reporting_currenc
     return value, reporting, True
 
 
+def _pick_series_candidate(
+    metric: str,
+    pool: list[tuple[str, int, int, float, str, dict[str, Any]]],
+    *,
+    prior_abs: float | None,
+) -> tuple[str, int, int, float, str, dict[str, Any]] | None:
+    """Choose one year-cell among equal-grain candidates.
+
+    Grain (FY > FM) and status (SELECTED > DERIVED) already filtered upstream.
+    Without a prior-year anchor, keep the largest magnitude (consolidated total
+    beats segments/dust). With a prior-year winner, prefer continuity — the
+    candidate closest to last year — so an inflated LTM twin cannot displace a
+    coherent ~45–49M revenue path.
+    """
+    if not pool:
+        return None
+    best_period = min(item[1] for item in pool)
+    pool = [item for item in pool if item[1] == best_period]
+    best_status = min(item[2] for item in pool)
+    pool = [item for item in pool if item[2] == best_status]
+    max_abs = max(item[3] for item in pool)
+    # Drop relative dust so segment crumbs never compete with the total.
+    floor = max(max_abs * 0.01, 1.0)
+    material = [item for item in pool if item[3] >= floor] or pool
+    if prior_abs is not None and prior_abs > 0:
+        max_mat = max(item[3] for item in material)
+        # Ignore a dust/FM crumb prior that cannot anchor a consolidated FY path.
+        if prior_abs >= max_mat * 0.25:
+            # Drop inflated twins (>1.6× prior) and tiny segments (<0.5× prior)
+            # so continuity stays on the consolidated path.
+            band = [
+                item
+                for item in material
+                if (prior_abs * 0.5) <= item[3] <= (prior_abs * 1.6)
+            ]
+            pool = band or material
+            by_continuity = sorted(
+                pool,
+                key=lambda item: (abs(item[3] - prior_abs), -item[3], item[0]),
+            )
+            chosen = by_continuity[0]
+            # A "closest" pick that is still a clear segment crumb vs prior
+            # (e.g. municipal $5M after $7.6M total) → prefer max in-band.
+            if chosen[3] < prior_abs * 0.75 and band:
+                chosen = max(band, key=lambda item: item[3])
+                return chosen
+            best_dist = abs(chosen[3] - prior_abs)
+            for item in by_continuity[1:]:
+                dist = abs(item[3] - prior_abs)
+                if abs(dist - best_dist) > max(best_dist * 0.01, 1.0):
+                    break
+                if _preferred_concept(metric, item[0], chosen[0]):
+                    chosen = item
+            return chosen
+    # No usable prior: max magnitude, then preferred concept on a near-tie.
+    chosen = max(material, key=lambda item: item[3])
+    for item in material:
+        if item[3] < chosen[3] * 0.999:
+            continue
+        if item[3] > chosen[3] * 1.001:
+            chosen = item
+            continue
+        if _preferred_concept(metric, item[0], chosen[0]):
+            chosen = item
+    return chosen
+
+
 def _build_series(
     view_rows: list[dict[str, Any]],
     all_facts: list[dict[str, Any]],
     issue_index: dict[str, list[DatabookDqIssue]],
     reporting_currency: str = "",
 ) -> tuple[dict[str, dict[str, DatabookSeriesCell]], dict[str, list[DatabookDqIssue]]]:
-    """Prefer published SELECTED/DERIVED; fill gaps from COMPARATIVE source totals for series concepts."""
+    """Prefer published SELECTED/DERIVED; fill gaps from COMPARATIVE source totals for series concepts.
+
+    Annual series grain beats status: DERIVED FY outranks SELECTED FM so monthly
+    crumbs cannot become Financial-history year cells. Equal grain+status then
+    prefers year-over-year continuity over raw max magnitude.
+    """
     series: dict[str, dict[str, DatabookSeriesCell]] = {}
     dq_cells: dict[str, list[DatabookDqIssue]] = {}
-    winners: dict[tuple[str, int], tuple[str, int, str]] = {}
-    # (metric, year) → (concept_id, status_rank, fact_id)
-    candidates = list(view_rows) + [
-        f for f in all_facts if str(f.get("status") or "") == "COMPARATIVE"
-    ]
+    # (metric, year) → candidate tuples
+    pools: dict[tuple[str, int], list[tuple[str, int, int, float, str, dict[str, Any]]]] = {}
+    seen_ids = {str(r.get("fact_id") or "") for r in view_rows if r.get("fact_id")}
+    candidates = list(view_rows)
+    for fact in all_facts:
+        status = str(fact.get("status") or "")
+        if status not in {"COMPARATIVE", "DERIVED", "SELECTED"}:
+            continue
+        fid = str(fact.get("fact_id") or "")
+        if fid and fid in seen_ids:
+            continue
+        if fid:
+            seen_ids.add(fid)
+        candidates.append(fact)
     for row in candidates:
         concept_id = str(row.get("concept_id") or "")
         metric = _metric_for_concept(concept_id)
@@ -280,52 +380,83 @@ def _build_series(
             continue
         status = str(row.get("status") or "SELECTED")
         status_rank = _SERIES_STATUS_RANK.get(status, 9)
+        period_rank = _period_rank(row)
+        try:
+            abs_value = abs(float(row.get("value")))
+        except (TypeError, ValueError):
+            abs_value = 0.0
         key = (metric, year)
-        prior = winners.get(key)
-        if prior is not None:
-            prior_concept, prior_rank, _prior_fid = prior
-            if status_rank > prior_rank:
-                continue
-            if status_rank == prior_rank and not _preferred_concept(metric, concept_id, prior_concept):
-                continue
-        winners[key] = (concept_id, status_rank, str(row.get("fact_id") or ""))
-        sheet = str(row.get("sheet_or_page") or "")
-        line_item = str(row.get("concept_label") or row.get("row_label_as_read") or metric)
-        statement = _statement_class(row.get("statement"), sheet)
-        raw = f"{sheet} · {line_item}" if sheet else line_item
-        source = str(row.get("file_name") or "")
-        stored_value = _as_float(row.get("value"))
-        stored_currency = str(row.get("currency") or "")
-        display_value, display_currency, foreign = _display_amount(
-            stored_value, stored_currency, reporting_currency,
-        )
-        cell = DatabookSeriesCell(
-            value=display_value,
-            currency=display_currency,
-            foreign=foreign,
-            source=source,
-            line_item=line_item,
-            statement=statement,
-            raw=raw,
-            suspect=False,
-            fact_id=str(row.get("fact_id") or "") or None,
-        )
-        series.setdefault(metric, {})[str(year)] = cell
-        flags = list(issue_index.get(str(row.get("fact_id") or ""), []))
-        figure_key = f"{metric}|{year}"
-        flags.extend(issue_index.get(figure_key, []))
-        mapping = row.get("mapping") if isinstance(row.get("mapping"), dict) else {}
-        if str(mapping.get("currency_source") or "") == "assumed":
-            flags.append(
-                _issue_for_key(
-                    f"assumed-currency:{row.get('fact_id') or figure_key}",
-                    "assumed",
-                    "Reporting currency inherited; source grid omitted ISO code",
-                )
+        pools.setdefault(key, []).append(
+            (
+                concept_id,
+                period_rank,
+                status_rank,
+                abs_value,
+                str(row.get("fact_id") or ""),
+                row,
             )
-        deduped = _dedupe_issues(flags)
-        if deduped:
-            dq_cells[figure_key] = deduped
+        )
+
+    # Finalize year-by-year so continuity can see the prior winner.
+    by_metric_years: dict[str, list[int]] = {}
+    for metric, year in pools:
+        by_metric_years.setdefault(metric, []).append(year)
+    # Continuity anchor: abs value only from annual (FY/LTM) winners.
+    prior_abs_by_metric: dict[str, float] = {}
+    for metric, years in by_metric_years.items():
+        for year in sorted(set(years)):
+            key = (metric, year)
+            chosen = _pick_series_candidate(
+                metric,
+                pools.get(key) or [],
+                prior_abs=prior_abs_by_metric.get(metric),
+            )
+            if chosen is None:
+                continue
+            concept_id, period_rank_v, _status_rank_v, abs_value, fact_id, row = chosen
+            # Annual Financial-history series: omit FM/monthly-only year cells.
+            if period_rank_v > 2:
+                continue
+            # Only annual grain anchors the next year (FM crumbs must not).
+            if period_rank_v <= 1:
+                prior_abs_by_metric[metric] = abs_value
+            sheet = str(row.get("sheet_or_page") or "")
+            line_item = str(row.get("concept_label") or row.get("row_label_as_read") or metric)
+            statement = _statement_class(row.get("statement"), sheet)
+            raw = f"{sheet} · {line_item}" if sheet else line_item
+            source = str(row.get("file_name") or "")
+            stored_value = _as_float(row.get("value"))
+            stored_currency = str(row.get("currency") or "")
+            display_value, display_currency, foreign = _display_amount(
+                stored_value, stored_currency, reporting_currency,
+            )
+            cell = DatabookSeriesCell(
+                value=display_value,
+                currency=display_currency,
+                foreign=foreign,
+                source=source,
+                line_item=line_item,
+                statement=statement,
+                raw=raw,
+                suspect=False,
+                fact_id=fact_id or None,
+            )
+            series.setdefault(metric, {})[str(year)] = cell
+            flags = list(issue_index.get(fact_id, []))
+            figure_key = f"{metric}|{year}"
+            flags.extend(issue_index.get(figure_key, []))
+            mapping = row.get("mapping") if isinstance(row.get("mapping"), dict) else {}
+            if str(mapping.get("currency_source") or "") == "assumed":
+                flags.append(
+                    _issue_for_key(
+                        f"assumed-currency:{fact_id or figure_key}",
+                        "assumed",
+                        "Reporting currency inherited; source grid omitted ISO code",
+                    )
+                )
+            deduped = _dedupe_issues(flags)
+            if deduped:
+                dq_cells[figure_key] = deduped
     return series, dq_cells
 
 
@@ -333,14 +464,14 @@ def _preferred_concept(metric: str, candidate: str, incumbent: str) -> bool:
     """True when candidate should replace the incumbent series cell for this metric."""
     order = _SERIES_PRIORITY.get(metric)
     if not order:
-        return True
+        return False  # stable: first equal-rank winner stands
     if candidate in order and incumbent in order:
         return order.index(candidate) < order.index(incumbent)
     if candidate in order:
         return True
     if incumbent in order:
         return False
-    return True
+    return False
 
 
 def _facts_to_lines(

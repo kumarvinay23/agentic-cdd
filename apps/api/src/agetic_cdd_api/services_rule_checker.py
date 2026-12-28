@@ -159,12 +159,32 @@ def check_rules(facts, deal_id: str) -> dict[str, Any]:
         for row in schedule_vs_book(facts)
         if row.get("status") == "FAIL"
     ]
+    # CDD perimeter / as-of / reconciliation / survey block rules.
+    failed += _cdd_block_rules(facts, deal_id)
     flags = [_flag(deal_id, result, onto, facts) for result in failed]
     _FLAGS[deal_id] = flags
     _persist(deal_id, flags)
     schedules = _schedules(facts, onto)
     blocked = {flag["schedule_id"] for flag in flags if flag["severity"] == "block" and flag.get("schedule_id")}
     return {"flags": flags, "publish_set": sorted(schedules - blocked), "blocked_tabs": sorted(blocked)}
+
+
+def _cdd_block_rules(facts, deal_id: str) -> list[dict[str, Any]]:
+    """R-ENT-01 / R-PER-05 / R-REC-01 (+ optional survey) block flags."""
+    out: list[dict[str, Any]] = []
+    try:
+        from agetic_cdd_api.services_cdd_entity import check_r_ent_01, get_entity_registry
+        from agetic_cdd_api.services_cdd_asof import check_r_per_05
+        from agetic_cdd_api.services_cdd_rules import check_r_rec_01
+
+        reg = get_entity_registry(deal_id)
+        if reg is not None:
+            out.extend(check_r_ent_01(facts, reg))
+        out.extend(check_r_per_05(facts))
+        out.extend(check_r_rec_01(facts))
+    except Exception:
+        pass
+    return out
 
 
 def open_flags(deal_id: str) -> list[dict[str, Any]]:

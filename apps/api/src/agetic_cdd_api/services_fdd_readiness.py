@@ -25,6 +25,7 @@ from agetic_cdd_api.services_fdd_bridge import (
 )
 from agetic_cdd_api.services_fdd_store import (
     load_manifest,
+    load_request_list,
     save_manifest,
     save_readiness,
     save_request_list,
@@ -583,8 +584,22 @@ def scan_and_persist_readiness(
         description=description,
         sector=sector,
     )
+    prior = load_request_list(deal_slug, run_id)
     report = save_readiness(report)
     requests = save_request_list(requests)
+    from agetic_cdd_api.services_fdd_register import sync_register
+
+    _findings, synced = sync_register(
+        deal_slug,
+        run_id,
+        prior_requests=list(prior.items) if prior is not None else None,
+    )
+    if synced is not None:
+        requests = synced
+        report = report.model_copy(
+            update={"request_ids": [item.request_id for item in requests.items]}
+        )
+        report = save_readiness(report)
     if update_manifest and manifest is not None:
         manifest = save_manifest(
             manifest.model_copy(

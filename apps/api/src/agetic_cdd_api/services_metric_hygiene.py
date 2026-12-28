@@ -51,15 +51,34 @@ _META_SUFFIX_RE = re.compile(
     r"(?i)\s*[\(\[]?\s*(?:quality\s+pass|quality\s+rework)\s*[·•|/\-]*\s*"
     r"reliance\s+(?:blocked|limited|ready)\s*[\)\]]?\s*$"
 )
+_META_INLINE_RE = re.compile(
+    r"(?i)\s*[\(\[]\s*(?:quality\s+pass|quality\s+rework)\s*[·•|/\-]*\s*"
+    r"reliance\s+(?:blocked|limited|ready)\s*[\)\]]"
+)
 _META_TRAILING_RE = re.compile(
     r"(?i)\s*(?:[\(\[·•\-–—]\s*)?(?:quality\s+pass|quality\s+rework|"
     r"reliance\s+(?:blocked|limited|ready)|qa\s*\d+\s*/\s*\d+\s*pass).*$"
+)
+_CIM_DISCLAIMER_RE = re.compile(
+    r"(?i)("
+    r"no representation or warranty"
+    r"|no responsibility or liability"
+    r"|this memorandum is for distribution only"
+    r"|forward-looking information is subject to known and unknown risks"
+    r"|herein\s+[\"“'][^\"”']{0,40}[\"”']\s+or the"
+    r")"
 )
 _EARNINGS_REGISTERED_CLAUSE_RE = re.compile(
     r"(?i)\s*Earnings\s*\(registered\)\s*:?\s*.*$"
 )
 _EARNINGS_BASIS_CLAUSE_RE = re.compile(
     r"(?i)\s*Earnings\s+basis\s*:?\s*.*$"
+)
+_ZERO_EARNINGS_CLAUSE_RE = re.compile(
+    r"(?i)(?:earnings\s*(?:\(registered\)|basis)|revenue(?:\s+fy\d{4})?)"
+    r"[^\n]{0,80}\b0(?:\.0+)?\b"
+    r"|revenue\s+0(?:\.0+)?\s*usd\b"
+    r"|usd\s*[|/]\s*usd\s*m\b"
 )
 
 # P&L / cash magnitudes that look like USD M (not raw currency units).
@@ -254,17 +273,140 @@ def pick_scale_consistent_amount(
     return good[-1]
 
 
+def _strip_polluted_earnings_clause(text: str, pattern: re.Pattern[str]) -> str:
+    """Drop zero/unit-join earnings chrome. Keep labelled N/A or real earnings lines."""
+    match = pattern.search(text or "")
+    if not match:
+        return (text or "").strip()
+    clause = match.group(0)
+    if _ZERO_EARNINGS_CLAUSE_RE.search(clause) or _ZERO_EARNINGS_INSIGHT_RE.search(clause):
+        return (text[: match.start()] + text[match.end() :]).strip()
+    return (text or "").strip()
+
+
+_STATUS_TOKEN_RE = re.compile(r"\b(?:[A-Z][A-Z0-9]*_)+[A-Z0-9]+\b")
+_STATUS_ACRONYMS = frozenset(
+    {"ARR", "CIM", "DCF", "EBITDA", "FY", "GRR", "KPI", "NRR", "TTM", "USD", "VDR"}
+)
+_BRACKET_AGENT_TAG_RE = re.compile(
+    r"\s*\[(?:[a-z][a-z0-9]*(?:[ _][a-z0-9]+)*)\]"
+)
+_MISSING_KPI_PHRASE_RE = re.compile(r"(?i)\bmissing from vdr\b")
+
+
+def _human_status_label(token: str) -> str:
+    words: list[str] = []
+    for index, part in enumerate(str(token or "").split("_")):
+        if not part:
+            continue
+        if part in _STATUS_ACRONYMS:
+            words.append(part)
+        elif index == 0:
+            words.append(part.capitalize())
+        else:
+            words.append(part.lower())
+    return " ".join(words)
+
+
+def humanize_status_tokens(text: str) -> str:
+    """Print stored status tokens such as TRADING_COMPS_NOT_PROVIDED as prose."""
+
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token == "NOT_PROVIDED" or token.endswith("_NOT_PROVIDED"):
+            prefix = token[: -len("NOT_PROVIDED")].rstrip("_")
+            if not prefix:
+                return "Not provided in VDR"
+            return f"{_human_status_label(prefix)} not provided in VDR"
+        if token.count("_") >= 2 or "_GATED" in token:
+            return _human_status_label(token)
+        return token
+
+    t = _STATUS_TOKEN_RE.sub(replace, str(text or ""))
+    return re.sub(r"\bNOT_PROVIDED\b", "Not provided in VDR", t)
+
+
+def drop_bracket_agent_tags(text: str) -> str:
+    """Drop leftover agent tags such as [growth opportunities] or [bu]."""
+    t = _BRACKET_AGENT_TAG_RE.sub("", str(text or ""))
+    t = re.sub(r"\s+\.", ".", t)
+    t = re.sub(r"\.{2,}", ".", t)
+    return re.sub(r"\s{2,}", " ", t).strip()
+
+
+def humanize_missing_kpi_phrase(text: str) -> str:
+    """Print a missing KPI as the same VDR gap label Ops already uses."""
+    return _MISSING_KPI_PHRASE_RE.sub("Not provided in VDR", str(text or ""))
+
+
 def scrub_insight_text(text: str | None) -> str:
     """Remove trailing QA/reliance chrome and earnings-registered pollution clauses."""
     t = (text or "").strip()
     if not t:
         return ""
-    t = _EARNINGS_REGISTERED_CLAUSE_RE.sub("", t).strip()
-    t = _EARNINGS_BASIS_CLAUSE_RE.sub("", t).strip()
+    t = _strip_polluted_earnings_clause(t, _EARNINGS_REGISTERED_CLAUSE_RE)
+    t = _strip_polluted_earnings_clause(t, _EARNINGS_BASIS_CLAUSE_RE)
+    t = _META_INLINE_RE.sub("", t).strip()
     t = _META_SUFFIX_RE.sub("", t).strip()
     t = _META_TRAILING_RE.sub("", t).strip()
+    t = humanize_status_tokens(t)
+    t = drop_bracket_agent_tags(t)
+    t = humanize_missing_kpi_phrase(t)
     t = re.sub(r"\s{2,}", " ", t).strip(" ·•-|")
     return t
+
+
+_INFO_REQUEST_RE = re.compile(
+    r"(?i)("
+    r"\binformation\s+request\s*:|"
+    r"\bnot stated in the data room\b|"
+    r"\buntested\s*:\s*information"
+    r")"
+)
+_MARKETING_COPY_RE = re.compile(
+    r"(?i)("
+    r"delight employees|break rooms?|conference rooms?|empty weekly|"
+    r"celebrate impact|who's composting|farm feast|"
+    r"\d+\s*lb\s*bag|real-time data .{0,40} offers|"
+    r"great for break|"
+    r"double-bottom line|closed-loop .{0,40}leader|"
+    r"path to a \$[\d.]+ million business|"
+    r"expand and cross-sell"
+    r")"
+)
+_RUNON_SLOGAN_RE = re.compile(r"[a-z] [A-Z][a-z]+")
+_REGISTER_DUMP_RE = re.compile(
+    r"(?i)("
+    r"data warnings|shares acquired date is missing|certificate w\d+|"
+    r"\[hypothesis\]\s*n/?a\s+n/?a|"
+    r"\b[0-9a-f]{32}\b|"
+    r"model assumption:.{0,80}waitlist"
+    r")"
+)
+
+
+def is_cim_runon_paste(text: str | None) -> bool:
+    """True when a CIM slogan stack was pasted without sentence punctuation."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(raw) < 80:
+        return False
+    if _MARKETING_COPY_RE.search(raw):
+        return True
+    if raw.count(".") > 1:
+        return False
+    return len(_RUNON_SLOGAN_RE.findall(raw)) >= 2
+
+
+def is_register_dump(text: str | None) -> bool:
+    """True when a claim or finding is a securities-ledger or CIM table dump."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw:
+        return False
+    if _REGISTER_DUMP_RE.search(raw):
+        return True
+    if raw.lower().count("consistency --") >= 2:
+        return True
+    return raw.count(";") >= 4 and bool(re.search(r"(?i)contract potential|homes by 20", raw))
 
 
 def is_polluted_insight(text: str | None) -> bool:
@@ -272,8 +414,10 @@ def is_polluted_insight(text: str | None) -> bool:
 
     Used by IC / Strategy / Ops / Market printers so lines like
     ``Quality PASS · Reliance BLOCKED`` or ``Revenue 0.0 USD | USD M`` never
-    surface as diligence insight. Callers should scrub first when the line may
-    mix useful prose with a trailing meta suffix.
+    surface as diligence insight. Also rejects CIM marketing blurbs and
+    ``Information request:`` stubs that leak into Market Intel slides.
+    Callers should scrub first when the line may mix useful prose with a
+    trailing meta suffix.
     """
     scrubbed = scrub_insight_text(text)
     raw = scrubbed if scrubbed else (text or "").strip()
@@ -291,6 +435,12 @@ def is_polluted_insight(text: str | None) -> bool:
         r"(?i)earnings\s+basis\s*:?[^\n]{0,60}revenue[^\n]{0,40}\b\d{4,}(?:\.\d+)?\b",
         raw,
     ):
+        return True
+    if _INFO_REQUEST_RE.search(raw):
+        return True
+    if _MARKETING_COPY_RE.search(raw) or is_cim_runon_paste(raw) or is_register_dump(raw):
+        return True
+    if _CIM_DISCLAIMER_RE.search(raw):
         return True
     return False
 

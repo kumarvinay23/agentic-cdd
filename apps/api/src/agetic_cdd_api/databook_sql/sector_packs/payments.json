@@ -1,0 +1,46 @@
+{
+ "pack_id": "payments",
+ "recipes": [
+  {
+   "id": "CMP-PAY-TAKE-RATE",
+   "kinds": ["comparison", "contradiction"],
+   "inputs": ["revenue", "volume", "stated_rate"],
+   "params": ["rate_scale"],
+   "outputs": [
+    {"name": "implied_rate", "expr": "revenue / volume * rate_scale", "unit": "LAST"},
+    {"name": "gap", "expr": "revenue / volume * rate_scale - stated_rate", "unit": "LAST"},
+    {"name": "gap_pct", "expr": "(revenue / volume * rate_scale - stated_rate) / abs(stated_rate)", "unit": "PERCENT"}
+   ],
+   "note": "Take rate implied by revenue over processed volume, against the stated take rate."
+  }
+ ],
+ "comparisons": [
+  {"schedule_id": "FDD-07", "id": "FDD-07.pay_take_rate_check", "recipe": "CMP-PAY-TAKE-RATE", "kind": "comparison", "select": "CONCEPTS_LATEST", "concepts": ["fin.pl.revenue", "sec.pay.tpv", "sec.pay.take_rate_bps"], "params": {"rate_scale": 10000}},
+  {"schedule_id": "FDD-07", "id": "FDD-07.pay_vertical_concentration", "recipe": "CMP-CONC", "kind": "comparison", "select": "LARGEST_MEMBER_LATEST", "concept": "sec.pay.tpv", "dimension": "vertical"},
+  {"schedule_id": "CDD-02", "id": "CDD-02.pay_volume_bridge", "recipe": "CMP-PRICE-VOLUME", "kind": "cause", "select": "RATIO_FY_LAST_TWO", "concepts": ["sec.pay.tpv", "sec.pay.transactions"]},
+  {"schedule_id": "CDD-09", "id": "CDD-09.pay_take_rate_trend", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.pay.take_rate_bps"},
+  {"schedule_id": "CDD-10", "id": "CDD-10.pay_merchants", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.pay.merchants_active"},
+  {"schedule_id": "FDD-08", "id": "FDD-08.pay_take_rate_trend", "recipe": "CMP-RATIO-TREND", "kind": "trend", "select": "RATIO_FY_LAST_TWO", "concepts": ["fin.pl.revenue", "sec.pay.tpv"]},
+  {"schedule_id": "FDD-08", "id": "FDD-08.pay_residuals_share", "recipe": "CMP-SHARE", "kind": "comparison", "select": "CONCEPTS_LATEST", "concepts": ["sec.pay.residuals", "fin.pl.revenue"]},
+  {"schedule_id": "CDD-13", "id": "CDD-13.pay_attrition", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.pay.merchant_attrition_pct"},
+  {"schedule_id": "CDD-13", "id": "CDD-13.pay_transactions", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.pay.transactions"},
+  {"schedule_id": "CDD-13", "id": "CDD-13.pay_volume_per_merchant", "recipe": "CMP-PRICE-VOLUME", "kind": "cause", "select": "RATIO_FY_LAST_TWO", "concepts": ["sec.pay.tpv", "sec.pay.merchants_active"]},
+  {"schedule_id": "CDD-13", "id": "CDD-13.pay_largest_partner_type", "recipe": "CMP-CONC", "kind": "comparison", "select": "LARGEST_MEMBER_LATEST", "concept": "sec.pay.partners_active", "dimension": "partner_type"}
+ ],
+ "templates": {
+  "comparison": {
+   "CMP-PAY-TAKE-RATE": {
+    "claim": "{Name:revenue} of {v:revenue} on {name:volume} of {v:volume} implies a take rate of {num:implied_rate} basis points, {num:gap} {?gap|above|below|level with} the stated {n:stated_rate}.",
+    "headline": "Implied take rate {abs:gap_pct} {?gap|above|below|level with} the stated rate",
+    "tail": "{num:implied_rate} against {n:stated_rate} basis points"
+   }
+  },
+  "contradiction": {
+   "CMP-PAY-TAKE-RATE": {
+    "claim": "{Name:revenue} of {v:revenue} on {name:volume} of {v:volume} implies a take rate of {num:implied_rate} basis points, {num:gap} {?gap|above|below|level with} the stated {n:stated_rate}.",
+    "headline": "Implied take rate {abs:gap_pct} {?gap|above|below|level with} the stated rate",
+    "tail": "{num:implied_rate} against {n:stated_rate} basis points"
+   }
+  }
+ }
+}

@@ -476,6 +476,15 @@ def released_pl_display_rows(
                         )
                     except (TypeError, ValueError):
                         display_v = v
+                if display_v is v:
+                    try:
+                        num = float(v)
+                        if unit in {"%", "pp", "pct", "percent"} or "margin" in metric_key.lower():
+                            display_v = f"{num:.2f}".rstrip("0").rstrip(".")
+                        else:
+                            display_v = f"{num:.3f}".rstrip("0").rstrip(".")
+                    except (TypeError, ValueError):
+                        display_v = v
                 years.append(f"{str(k).replace('_value', '').upper()}={display_v}")
         if not years and status == "missing":
             years_txt = "missing"

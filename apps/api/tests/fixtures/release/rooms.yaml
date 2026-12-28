@@ -1,0 +1,30 @@
+# Multi-deal release set. Deal names and figures live here as test data only.
+# Harbor is named in the spec example and is not a databook room in this environment.
+# The fifth room is the remaining synthetic UK case with a full fact set.
+
+rooms:
+  - id: test6
+    deal_id: f57de99ae551cda776b7bef9
+    key: test6.yaml
+    names: ["Compost Crew"]
+    sector_packs: ["recurring_collection"]
+  - id: umoja-health
+    deal_id: 1a6a31281b1c5c69c3ef0093
+    key: umoja_health.yaml
+    names: ["Umoja"]
+    sector_packs: ["healthcare_clinic"]
+  - id: baytown-travel-center-1
+    deal_id: 6dcc1d5c99ba0d09d3e360ea
+    key: baytown.yaml
+    names: ["Baytown"]
+    sector_packs: ["fuel_retail"]
+  - id: step12-case
+    deal_id: step12-case
+    key: step12_case.yaml
+    names: []
+    sector_packs: []
+  - id: room_04
+    deal_id: room_04
+    key: room_04.yaml
+    names: []
+    sector_packs: []
