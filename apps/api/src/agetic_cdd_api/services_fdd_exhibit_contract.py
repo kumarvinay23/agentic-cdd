@@ -236,7 +236,7 @@ def stamp_footing_status(contract: ExhibitContract) -> ExhibitContract:
                 "footing_detail": failed[0].message,
             }
         )
-    detail = "; ".join(r.message for r in results if r.message)[:400]
+    detail = "; ".join(r.message for r in results if r.message)
     return contract.model_copy(
         update={"footing_status": "ok", "footing_detail": detail}
     )
@@ -263,7 +263,7 @@ def held_table_for_failed_contract(
         headers=["Item", "Status"],
         rows=[
             ["Exhibit", "Held — totals do not foot"],
-            ["Detail", detail[:180] or "—"],
+            ["Detail", detail or "—"],
         ],
         basis="",
         source="Exhibit footing gate",
@@ -302,17 +302,17 @@ def apply_contract_or_hold(
         footnotes = list(slide.footnotes or [])
         note = "Note: stream mix does not foot to reported revenue."
         if note not in footnotes:
-            footnotes = [*footnotes, note][:5]
+            footnotes = [*footnotes, note]
         return slide.model_copy(
             update={
                 "exhibit_contract": stamped,
                 "completeness_state": "complete",
-                "completeness_detail": client_detail[:240],
+                "completeness_detail": client_detail,
                 "footnotes": footnotes,
                 "observations": [
                     "Do not price from stream totals until they foot to reported revenue.",
-                    *(slide.observations or [])[:4],
-                ][:6],
+                    *(slide.observations or []),
+                ],
                 "evidence_tier": slide.evidence_tier or "C",
             }
         )
@@ -323,11 +323,11 @@ def apply_contract_or_hold(
             "headline": "Exhibit held — totals do not foot",
             "table": held_table_for_failed_contract(stamped, title=title),
             "kpis": [],
-            "observations": [detail, *(slide.observations or [])[:3]][:6],
+            "observations": [detail, *(slide.observations or [])],
             "exhibit_contract": stamped,
             "evidence_tier": "C",
             "completeness_state": "held",
-            "completeness_detail": detail[:240],
+            "completeness_detail": detail,
         }
     )
 
@@ -502,6 +502,7 @@ def slide_may_draw_matrix(slide: SlideSpec) -> bool:
 
     Soft-held contracts keep the matrix so trading/transaction content survives a
     stream-mix footing gap, with held chrome instead of a blank stub.
+    A2: P&L / trading stream contracts default to hard refuse.
     """
     contract = getattr(slide, "exhibit_contract", None)
     if contract is None:
@@ -509,3 +510,66 @@ def slide_may_draw_matrix(slide: SlideSpec) -> bool:
     if getattr(contract, "footing_status", "ok") != "failed":
         return True
     return str(getattr(contract, "hold_mode", "hard") or "hard").lower() == "soft"
+
+
+def check_pl_identities(
+    *,
+    revenue: float | None,
+    cogs: float | None,
+    gross_profit: float | None,
+    sga_excl_da: float | None,
+    ebitda: float | None,
+    abs_tol: float = 0.02,
+    rel_tol: float = 0.01,
+) -> list[ExhibitFootingResult]:
+    """A2 — assert rev−COS=GP and GP−SG&A excl. D&A=EBITDA on one definition."""
+    results: list[ExhibitFootingResult] = []
+    if revenue is not None and cogs is not None and gross_profit is not None:
+        expected_gp = float(revenue) - float(cogs)
+        ok = _approx(expected_gp, float(gross_profit), abs_tol=abs_tol, rel_tol=rel_tol)
+        delta = expected_gp - float(gross_profit)
+        results.append(
+            ExhibitFootingResult(
+                ok=ok,
+                period="P&L",
+                total=float(gross_profit),
+                row_sum=expected_gp,
+                delta=delta,
+                message=(
+                    "Revenue − cost of operations = gross profit"
+                    if ok
+                    else (
+                        f"Gross profit identity fails — "
+                        f"rev−COS {expected_gp:.3f} vs GP {float(gross_profit):.3f} "
+                        f"(Δ {delta:+.3f})"
+                    )
+                ),
+            )
+        )
+    if (
+        gross_profit is not None
+        and sga_excl_da is not None
+        and ebitda is not None
+    ):
+        expected_eb = float(gross_profit) - float(sga_excl_da)
+        ok = _approx(expected_eb, float(ebitda), abs_tol=abs_tol, rel_tol=rel_tol)
+        delta = expected_eb - float(ebitda)
+        results.append(
+            ExhibitFootingResult(
+                ok=ok,
+                period="P&L",
+                total=float(ebitda),
+                row_sum=expected_eb,
+                delta=delta,
+                message=(
+                    "Gross profit − SG&A excl. D&A = EBITDA"
+                    if ok
+                    else (
+                        f"EBITDA identity fails — "
+                        f"GP−SG&A {expected_eb:.3f} vs EBITDA {float(ebitda):.3f} "
+                        f"(Δ {delta:+.3f})"
+                    )
+                ),
+            )
+        )
+    return results

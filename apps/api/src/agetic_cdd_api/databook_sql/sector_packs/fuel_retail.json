@@ -1,0 +1,50 @@
+{
+ "pack_id": "fuel_retail",
+ "recipes": [
+  {
+   "id": "CMP-FR-FUEL-GP",
+   "kinds": ["cause", "trend"],
+   "inputs": ["volume_base", "margin_base", "volume_current", "margin_current"],
+   "params": ["minor_units_per_major"],
+   "outputs": [
+    {"name": "fuel_gp_base", "expr": "volume_base * margin_base / minor_units_per_major", "unit": "CURRENCY"},
+    {"name": "fuel_gp_current", "expr": "volume_current * margin_current / minor_units_per_major", "unit": "CURRENCY"},
+    {"name": "volume_effect", "expr": "(volume_current - volume_base) * margin_base / minor_units_per_major", "unit": "CURRENCY"},
+    {"name": "margin_effect", "expr": "(margin_current - margin_base) * volume_current / minor_units_per_major", "unit": "CURRENCY"}
+   ],
+   "note": "Fuel gross profit from volume and margin per unit, with the change split into volume and margin effects."
+  }
+ ],
+ "comparisons": [
+  {"schedule_id": "CDD-02", "id": "CDD-02.fr_fuel_gp_bridge", "recipe": "CMP-FR-FUEL-GP", "kind": "cause", "select": "RATIO_FY_LAST_TWO", "concepts": ["sec.fr.fuel_volume", "sec.fr.fuel_margin_cpg"], "params": {"minor_units_per_major": 100}},
+  {"schedule_id": "FDD-07", "id": "FDD-07.fr_fuel_volume", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.fr.fuel_volume"},
+  {"schedule_id": "FDD-07", "id": "FDD-07.fr_site_concentration", "recipe": "CMP-CONC", "kind": "comparison", "select": "LARGEST_MEMBER_LATEST", "concept": "fin.pl.revenue", "dimension": "site"},
+  {"schedule_id": "CDD-09", "id": "CDD-09.fr_fuel_margin", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.fr.fuel_margin_cpg"},
+  {"schedule_id": "FDD-02", "id": "FDD-02.fr_inside_margin", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.fr.inside_margin_pct"},
+  {"schedule_id": "CDD-10", "id": "CDD-10.fr_sites", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.fr.sites_operated"},
+  {"schedule_id": "FDD-08", "id": "FDD-08.fr_fuel_gp_bridge", "recipe": "CMP-FR-FUEL-GP", "kind": "cause", "select": "RATIO_FY_LAST_TWO", "concepts": ["sec.fr.fuel_volume", "sec.fr.fuel_margin_cpg"], "params": {"minor_units_per_major": 100}},
+  {"schedule_id": "FDD-08", "id": "FDD-08.fr_inside_margin", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.fr.inside_margin_pct"},
+  {"schedule_id": "CDD-13", "id": "CDD-13.fr_inside_sales_per_site", "recipe": "CMP-PRICE-VOLUME", "kind": "cause", "select": "RATIO_FY_LAST_TWO", "concepts": ["sec.fr.inside_sales", "sec.fr.sites_operated"]},
+  {"schedule_id": "CDD-13", "id": "CDD-13.fr_largest_site_ebitdar", "recipe": "CMP-CONC", "kind": "comparison", "select": "LARGEST_MEMBER_LATEST", "concept": "sec.fr.four_wall_ebitdar", "dimension": "site"},
+  {"schedule_id": "CDD-13", "id": "CDD-13.fr_fuel_volume", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.fr.fuel_volume"},
+  {"schedule_id": "CDD-13", "id": "CDD-13.fr_sites", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.fr.sites_operated"}
+ ],
+ "templates": {
+  "cause": {
+   "CMP-FR-FUEL-GP": {
+    "claim": "Fuel gross profit moved from {r:fuel_gp_base} {when:volume_base} to {r:fuel_gp_current} {when:volume_current}: volume {?volume_effect|added|took off|changed} {abs:volume_effect} and margin per unit {?margin_effect|added|took off|changed} {abs:margin_effect}.",
+    "headline": "Fuel margin {?margin_effect|added|took|moved} {abs:margin_effect} {?margin_effect|to|off|in} fuel gross profit",
+    "tail": "from {r:fuel_gp_base} to {r:fuel_gp_current}",
+    "weigh": "result:margin_effect"
+   }
+  },
+  "trend": {
+   "CMP-FR-FUEL-GP": {
+    "claim": "Fuel gross profit moved from {r:fuel_gp_base} {when:volume_base} to {r:fuel_gp_current} {when:volume_current}: volume {?volume_effect|added|took off|changed} {abs:volume_effect} and margin per unit {?margin_effect|added|took off|changed} {abs:margin_effect}.",
+    "headline": "Fuel margin {?margin_effect|added|took|moved} {abs:margin_effect} {?margin_effect|to|off|in} fuel gross profit",
+    "tail": "from {r:fuel_gp_base} to {r:fuel_gp_current}",
+    "weigh": "result:margin_effect"
+   }
+  }
+ }
+}

@@ -79,22 +79,29 @@ def test_concentration_rows_dc_and_muni() -> None:
     dc_share = next(
         v
         for lab, v, k in rows
-        if "share of total revenue" in lab.lower() and "municipal share" not in lab.lower()
+        if "share of total revenue" in lab.lower()
+        and "municipal share" not in lab.lower()
+        and "workbook" not in lab.lower()
     )
     assert dc_share == pytest.approx(100.0 * 3.078 / 13.412, rel=1e-3)
+    assert any("accounts" in lab.lower() for lab, _v, _k in rows if "share of total revenue" in lab.lower())
 
 
 def test_account01_muni_share_prefers_billings_over_top5_extract() -> None:
-    """Top-5 88.1% must not replace Account 01 billings÷muni (~64%)."""
+    """Top-5 88.1% must not replace Account 01 billings÷muni billings (63.2%)."""
     pack = _synthetic_pack()
     pack.dc_share_of_muni = 0.881  # polluted extract (top-5)
+    # A10 — same-population municipal billings total (not accounts municipal revenue).
+    pack.muni_billings_total = 4.8688
+    pack.dc_billings = 3.0777
     rows = concentration_rows(pack, year=2025)
     muni_share = next(
         v
         for lab, v, _k in rows
         if "share of municipal billings" in lab.lower()
+        and "five largest" not in lab.lower()
     )
-    assert muni_share == pytest.approx(100.0 * 3.078 / 4.794, abs=0.2)
+    assert muni_share == pytest.approx(63.2, abs=0.2)
     assert muni_share < 70.0  # not the top-5 88.1%
     top5 = next(v for lab, v, _k in rows if "five largest municipal" in lab.lower())
     assert top5 == pytest.approx(88.1, abs=0.2)

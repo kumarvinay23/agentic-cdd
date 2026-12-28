@@ -707,7 +707,7 @@ export async function databookExportPromotedCsv(
     {
       method: "GET",
       headers: {
-        Accept: "text/csv",
+        Accept: "application/zip,text/csv",
         Authorization: `Bearer ${accessToken}`,
       },
     },
@@ -720,7 +720,9 @@ export async function databookExportPromotedCsv(
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = `promoted-${dealId}.csv`;
+  const disposition = res.headers.get("Content-Disposition") || "";
+  const match = /filename="?([^"]+)"?/i.exec(disposition);
+  link.download = match?.[1] || `databook-${dealId}.csv.zip`;
   document.body.appendChild(link);
   link.click();
   link.remove();

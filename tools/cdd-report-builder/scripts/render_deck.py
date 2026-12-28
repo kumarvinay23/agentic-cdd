@@ -34,13 +34,15 @@ from pptx.util import Emu, Inches, Pt
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib.common import SKILL_DIR, read_json, slide_map, write_json  # noqa: E402
-from lib.fit import fit_size, wrap_lines  # noqa: E402
+from lib.fit import fit_paragraphs, fit_size, wrap_lines  # noqa: E402
 
 BRAND = json.loads((SKILL_DIR / "scripts" / "template" / "brand.json").read_text())
 C = {k: RGBColor.from_string(v) for k, v in BRAND["colors"].items()}
 PALETTE = [RGBColor.from_string(c) for c in BRAND["chart_palette"]]
 FONT = BRAND["fonts"]["body"]
 EMU_PER_PT = 12700
+# Overridden by content["layout"], which carries the ontology's layout policy.
+LAYOUT = {"max_paragraphs": 6, "moved_note": "Moved from the page: {text}", "see_notes": "See the slide notes."}
 
 RAG = {
     "good": (RGBColor.from_string("E3F1E8"), C["rag_high"]),
@@ -218,6 +220,19 @@ def duplicate_slide(prs, src):
     return new
 
 
+def move_to_notes(sc, text):
+    """A block that cannot be read on the page goes to the notes whole; the page points there."""
+    add_note(sc, LAYOUT["moved_note"].replace("{text}", text))
+    return LAYOUT["see_notes"]
+
+
+def add_note(sc, line):
+    """Append a line to the page's speaker notes (written by notes_text)."""
+    notes = str(sc.get("notes") or "")
+    if line not in notes.split("\n"):
+        sc["notes"] = f"{notes}\n{line}".strip()
+
+
 # ------------------------------------------------------------------ element renderers
 class Log:
     def __init__(self):
@@ -227,7 +242,7 @@ class Log:
         self.items.append({"slide": slide, "element": element, **kw})
 
 
-def render_text(sh, spec, sid, name, log, style="panel"):
+def render_text(sh, spec, sid, name, log, sc, style="panel"):
     """Single text block (takeaway, lead, data notice, cover fields)."""
     text = spec["text"] if isinstance(spec, dict) else str(spec)
     w_pt = sh.width / EMU_PER_PT - 14
@@ -235,6 +250,10 @@ def render_text(sh, spec, sid, name, log, style="panel"):
     pref, mn = (12, 10)
     bold = style == "takeaway"
     size, ok, need = fit_size([(plain(text), bold)], w_pt, h_pt, pref, mn)
+    if not ok:
+        size, ok, need = fit_size([(plain(text), bold)], w_pt, h_pt, mn, 8)
+    if not ok:
+        text, size, ok = move_to_notes(sc, plain(text)), mn, True
     clear_region_style(sh, C["tint"])
     tf = sh.text_frame
     tf.clear()
@@ -262,15 +281,22 @@ def render_insufficient(sh, spec, sid, name, log):
     log.add(sid, name, kind="insufficient", size=11, fits=True)
 
 
-def render_bullets(sh, spec, sid, name, log):
-    items = spec.get("items", [])
-    paras = []
+def render_bullets(sh, spec, sid, name, log, sc):
+    """Labelled paragraphs that fit the box; the lowest-ranked rest move to the notes."""
+    items = [it if isinstance(it, dict) else {"text": str(it)} for it in spec.get("items", [])]
     for it in items:
-        t = it["text"] if isinstance(it, dict) else str(it)
-        paras.append((plain(t), False))
+        it["_shown"] = str(it["text"]) + ("†" if it.get("kind") == "calc" else "")
     w_pt = sh.width / EMU_PER_PT - 16
     h_pt = sh.height / EMU_PER_PT - 10
-    size, ok, need = fit_size(paras, w_pt, h_pt, spec.get("font_pt", 14), spec.get("font_min_pt", 10), space_after_pt=6, indent_pt=13)
+    paragraphs = [{**it, "text": plain(it["_shown"]), "source": it} for it in items]
+    size, kept, moved = fit_paragraphs(
+        paragraphs, w_pt, h_pt, spec.get("font_pt", 14), spec.get("font_min_pt", 10),
+        space_after_pt=6, indent_pt=13, max_items=int(LAYOUT["max_paragraphs"]),
+    )
+    for it in moved:
+        label = f"{it['label']}: " if it.get("label") else ""
+        add_note(sc, LAYOUT["moved_note"].replace("{text}", label + it["text"]))
+    shown = [it["source"] for it in kept] or ([{"_shown": LAYOUT["see_notes"]}] if items else [])
     clear_region_style(sh, None)
     tf = sh.text_frame
     tf.clear()
@@ -278,15 +304,16 @@ def render_bullets(sh, spec, sid, name, log):
     tf.vertical_anchor = MSO_ANCHOR.TOP
     tf.margin_left = tf.margin_right = Inches(0.08)
     tf.margin_top = Inches(0.06)
-    for i, it in enumerate(items):
-        t = it["text"] if isinstance(it, dict) else str(it)
+    for i, it in enumerate(shown):
         p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
         p.alignment = PP_ALIGN.LEFT
         p.space_after = Pt(6)
-        set_bullet(p)
-        mark = "†" if isinstance(it, dict) and it.get("kind") == "calc" else ""
-        add_runs(p, t + mark, size, C["text"])
-    log.add(sid, name, kind="bullets", size=size, fits=ok, needed_pt=need, items=len(items))
+        if it.get("label"):
+            add_runs(p, f"{it['label']}: ", size, C["ink"], bold=True)
+        else:
+            set_bullet(p)
+        add_runs(p, it["_shown"], size, C["text"])
+    log.add(sid, name, kind="bullets", size=size, fits=True, items=len(shown), moved_to_notes=len(moved))
 
 
 def _col_widths(spec, ncols, total_w):
@@ -324,7 +351,7 @@ def render_table(slide, sh, spec, sid, name, log):
         return hh
 
     size = pref
-    while size > mn and table_height(size) > h / EMU_PER_PT:
+    while size > min(mn, 7.5) and table_height(size) > h / EMU_PER_PT:
         size -= 0.5
     # sparse tables: grow the font (max 13pt) while the table stays within ~80% of the region
     mx_pt = spec.get("font_max_pt", 13)
@@ -643,7 +670,14 @@ def short_doc(d):
     d = re.sub(r"\.(xlsx|xls|csv|pdf|docx|pptx)$", "", d, flags=re.I)
     syn = bool(re.match(r"(?i)synthetic", d))
     d = re.sub(r"(?i)^synthetic_?\d*_?", "", d).replace("_", " ").strip()
+    # O1 — never print "generic extract, verify" on a shipped source line.
+    d = re.sub(r"(?i)\s*[-–—,|/]?\s*generic extract(?:,?\s*verify)?", "", d).strip(" -–—,|/")
     return ("synthetic " if syn else "") + d
+
+
+def _scrub_mod_title(title):
+    t = re.sub(r"(?i)\s*[-–—,|/]?\s*generic extract(?:,?\s*verify)?", "", str(title or ""))
+    return " ".join(t.strip(" -–—,|/").split())
 
 
 def collect_refs(obj, acc):
@@ -669,8 +703,9 @@ def source_line(refs, facts, checks, has_calc):
         f = facts.get(r)
         if not f:
             continue
-        if f["module_title"] not in mods:
-            mods.append(f["module_title"])
+        mod = _scrub_mod_title(f.get("module_title") or f.get("section_title") or "")
+        if mod and mod not in mods:
+            mods.append(mod)
         for d in f["citations"]["doc"]:
             sd = short_doc(d)
             if sd not in docs:
@@ -690,11 +725,11 @@ def source_line(refs, facts, checks, has_calc):
     line = "Source: " + ("; ".join(parts) if parts else "DiligenceIQ analysis")
     if has_calc:
         line += ". † DiligenceIQ calculation (formula in notes)"
-    if len(line) > 420:
-        line = "Source: DiligenceIQ agent outputs: " + ", ".join(mods[:6]) + (f" (+{len(mods)-6} more)" if len(mods) > 6 else "") + \
-               f"; {len(docs)} data-room documents; {len(webs)} external sources (full list in notes)" + \
-               (". † DiligenceIQ calculation" if has_calc else "")
     return line
+
+
+def condensed_source_line(line, has_calc):
+    return "Source: listed in full in the slide notes" + (". † DiligenceIQ calculation" if has_calc else "")
 
 
 def notes_text(sid, sc, facts, calcs, exceptions):
@@ -706,10 +741,10 @@ def notes_text(sid, sc, facts, calcs, exceptions):
             kind = obj.get("kind", "")
             if refs or kind:
                 txt = obj.get("text") or obj.get("value") or ""
-                out.append(f"[{label}] {kind.upper() or 'ITEM'}: {plain(txt)[:140]}")
+                out.append(f"[{label}] {kind.upper() or 'ITEM'}: {plain(txt)}")
                 for r in refs:
                     f = facts.get(r)
-                    out.append(f"    <- {r}: {f['text'][:160] if f else 'UNKNOWN REF'}")
+                    out.append(f"    <- {r}: {f['text'] if f else 'UNKNOWN REF'}")
             for k, v in obj.items():
                 if k in ("items", "rows_meta", "elements"):
                     walk(label, v)
@@ -722,7 +757,7 @@ def notes_text(sid, sc, facts, calcs, exceptions):
             for i, v in enumerate(obj):
                 walk(f"{label}[{i+1}]", v)
 
-    walk("", {k: v for k, v in sc.items() if k != "notes"})
+    walk("", {k: v for k, v in sc.items() if k not in ("notes", "method_notes", "method_footer", "rules_fired")})
     rel_calcs = [c for c in calcs if sid in c.get("used_on", [])]
     if rel_calcs:
         out += ["", "CALCULATIONS"]
@@ -734,6 +769,8 @@ def notes_text(sid, sc, facts, calcs, exceptions):
         out += ["", "EXCEPTIONS AFFECTING THIS SLIDE"]
         for e in rel_ex:
             out.append(f"[{e['severity']}] {e['issue']} -> {e.get('treatment','')}")
+    if sc.get("method_notes"):
+        out += ["", "METHOD RULES"] + list(sc["method_notes"])
     if sc.get("notes"):
         out += ["", "ANALYST NOTES", sc["notes"]]
     return "\n".join(out)
@@ -746,9 +783,13 @@ def render_slide(prs, slide, sid, sc, sm_slide, facts, checks, calcs, exceptions
         if key in sc and shape_by_name(slide, key) is not None:
             val = sc[key]["text"] if isinstance(sc[key], dict) else sc[key]
             sh = shape_by_name(slide, key)
+            pref, floor = {"title": (20, 14), "subtitle": (13, 10)}[key]
+            # a second line may use the gap below the box
+            w_pt, h_pt = sh.width / EMU_PER_PT - 6, sh.height / EMU_PER_PT + 6
+            size, ok, need = fit_size([(val, key == "title")], w_pt, h_pt, pref, floor)
+            if not ok and key == "subtitle":
+                val, size, ok = move_to_notes(sc, plain(val)), 12, True
             set_text_keep_format(sh, val)
-            lim = {"title": (20, 18), "subtitle": (13, 12)}[key]
-            size, ok, need = fit_size([(val, key == "title")], sh.width / EMU_PER_PT - 6, sh.height / EMU_PER_PT - 2, lim[0], lim[1])
             for r in sh.text_frame.paragraphs[0].runs:
                 r.font.size = Pt(size)
             log.add(sid, key, kind="text", size=size, fits=ok, needed_pt=need)
@@ -782,9 +823,9 @@ def render_slide(prs, slide, sid, sc, sm_slide, facts, checks, calcs, exceptions
         elif t == "insufficient":
             render_insufficient(sh, spec, sid, name, log)
         elif t == "text":
-            render_text(sh, spec, sid, name, log, style="takeaway" if name == "takeaway" else "panel")
+            render_text(sh, spec, sid, name, log, sc, style="takeaway" if name == "takeaway" else "panel")
         elif t == "bullets":
-            render_bullets(sh, spec, sid, name, log)
+            render_bullets(sh, spec, sid, name, log, sc)
         elif t == "table":
             render_table(slide, sh, spec, sid, name, log)
         elif t == "chart":
@@ -797,8 +838,14 @@ def render_slide(prs, slide, sid, sc, sm_slide, facts, checks, calcs, exceptions
             refs = collect_refs(sc, [])
             has_calc = "†" in json.dumps(sc, ensure_ascii=False) or '"kind": "calc"' in json.dumps(sc)
             line = sc.get("source_override") or source_line(refs, facts, checks, has_calc)
-            set_text_keep_format(src, line)
+            if sc.get("method_footer"):
+                line = line.rstrip(".") + ". " + " ".join(sc["method_footer"])
             size, ok, _ = fit_size([(line, False)], src.width / EMU_PER_PT, 24, 8, 7)
+            if not ok:
+                add_note(sc, line)
+                line = condensed_source_line(line, has_calc)
+                size, ok, _ = fit_size([(line, False)], src.width / EMU_PER_PT, 24, 8, 7)
+            set_text_keep_format(src, line)
             for r in src.text_frame.paragraphs[0].runs:
                 r.font.size = Pt(size)
             log.add(sid, "source", kind="text", size=size, fits=ok, chars=len(line))
@@ -814,6 +861,7 @@ def main():
     a = ap.parse_args()
     work = Path(a.work)
     content = read_json(a.content)
+    LAYOUT.update(content.get("layout") or {})
     sm = slide_map()
     facts = {f["id"]: f for f in read_json(work / "evidence.json")["facts"]}
     checks = read_json(work / "auto_checks.json") if (work / "auto_checks.json").exists() else {}

@@ -21,7 +21,15 @@ from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Emu, Inches, Pt
 
-from agetic_cdd_api.report_builder_base import BuildContext, ReportBuilder, _evt, sanitize_report_prose
+from agetic_cdd_api.report_builder_base import (
+    BuildContext,
+    ReportBuilder,
+    _evt,
+    bind_report_print_ctx,
+    current_report_print_ctx,
+    recover_truncated_report_text,
+    sanitize_report_prose,
+)
 from agetic_cdd_api.report_store import report_artifact_dir
 from agetic_cdd_api.report_storyline import StorylineSection
 from agetic_cdd_api.routers_reports import register_builder
@@ -146,6 +154,134 @@ def _ctx_cite_sources(ctx: BuildContext, *agent_keys: str, limit: int = 3) -> li
     return names
 
 
+_SPEC_KEY_PREFIX = re.compile(
+    r"(?i)(?<![A-Za-z0-9])([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\s*:"
+)
+_BRACKET_SLUG = re.compile(r"\[([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\]")
+_AGENT_SLUG_TOKEN = re.compile(r"(?<![A-Za-z0-9./])([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?![A-Za-z0-9./])")
+
+
+def _human_label(key: str) -> str:
+    return str(key or "").replace("_", " ").strip()
+
+
+def humanize_spec_labels(text: str) -> str:
+    """Print human labels for leaked spec keys such as customer_types:."""
+    t = str(text or "")
+    t = _SPEC_KEY_PREFIX.sub(lambda m: f"{_human_label(m.group(1))}:", t)
+    try:
+        from agetic_cdd_api.services_metric_hygiene import drop_bracket_agent_tags
+
+        t = drop_bracket_agent_tags(t)
+    except Exception:
+        t = _BRACKET_SLUG.sub("", t)
+    return t
+
+
+_PARSE_JUNK_RE = re.compile(r"""['\"]\s*\]\s*\|\s*""")
+_SPEC_FINDING_PREFIX_RE = re.compile(
+    r"(?i)^(customer[ _]types|geography|value[ _]chain[ _]stage|service)\s*:\s*"
+)
+_COUNT_STUB_RE = re.compile(
+    r"(?i)^(?:"
+    r"\d+\s+.+\([^)]*s\)(?:\s+mapped)?"
+    r"|\d+\s+(?:evidenced|hypothesis|additional vs plan)"
+    r"|driver:\s*$"
+    r"|rank\s+\d+:\s*$"
+    r")\.?$"
+)
+
+
+def repair_parse_junk(text: str) -> str:
+    """Repair a leaked parser fragment such as name'] | clause."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw or not _PARSE_JUNK_RE.search(raw):
+        return raw
+    left, right = _PARSE_JUNK_RE.split(raw, maxsplit=1)
+    left = left.strip(" '\"[]")
+    right = right.strip(" '\"[]")
+    if left and right:
+        return f"{left}: {right}"
+    return left or right
+
+
+def strip_spec_finding_prefix(text: str) -> str:
+    """Drop a leaked spec-key label so the stored value prints on its own."""
+    return _SPEC_FINDING_PREFIX_RE.sub("", str(text or "")).strip()
+
+
+def compact_fy_series(
+    text: str,
+    *,
+    closed_fy: int | None = None,
+    max_chars: int = 72,
+    history_only: bool = False,
+) -> str:
+    """Print complete FY pairs, rounding long floats and keeping closed years first."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw or raw in {"—", "-", "missing", "doubtful (no final value)", "partial coverage"}:
+        return raw or "—"
+    formatted: list[tuple[int | None, str]] = []
+    for part in [bit.strip() for bit in raw.split(";") if bit.strip()]:
+        match = re.match(r"(FY(\d{4}))=(.+)$", part)
+        if not match:
+            formatted.append((None, part))
+            continue
+        year = int(match.group(2))
+        value = match.group(3).strip()
+        try:
+            number = float(value.replace(",", ""))
+            if abs(number) >= 100:
+                value = f"{number:.1f}".rstrip("0").rstrip(".")
+            else:
+                value = f"{number:.3f}".rstrip("0").rstrip(".")
+        except ValueError:
+            value = value.rstrip(".")
+        formatted.append((year, f"{match.group(1)}={value}"))
+    if closed_fy is not None:
+        closed = [item for item in formatted if item[0] is None or item[0] <= closed_fy]
+        if closed:
+            formatted = closed
+        elif history_only:
+            return "closed-year values not on this released row"
+    out: list[str] = []
+    for _, item in formatted:
+        candidate = "; ".join(out + [item])
+        if out and len(candidate) > max_chars:
+            break
+        out.append(item)
+    return "; ".join(out) or raw
+
+
+def _looks_like_filename(token: str, haystack: str) -> bool:
+    start = 0
+    while True:
+        idx = haystack.find(token, start)
+        if idx < 0:
+            return False
+        left = haystack.rfind(" ", 0, idx) + 1
+        right = haystack.find(" ", idx + len(token))
+        if right < 0:
+            right = len(haystack)
+        window = haystack[left:right].strip(" ,;()[]")
+        if re.search(r"\.[A-Za-z0-9]{2,5}$", window):
+            return True
+        start = idx + len(token)
+
+
+def humanize_agent_slugs(text: str) -> str:
+    """Rewrite bare agent/spec slugs; leave filenames that contain underscores."""
+    t = humanize_spec_labels(text)
+
+    def repl(match: re.Match[str]) -> str:
+        token = match.group(1)
+        if _looks_like_filename(token, t):
+            return token
+        return _human_label(token)
+
+    return _AGENT_SLUG_TOKEN.sub(repl, t)
+
+
 def _clean(
     text: str,
     max_chars: int = 280,
@@ -154,16 +290,124 @@ def _clean(
     ctx: BuildContext | None = None,
     agent_keys: tuple[str, ...] = (),
 ) -> str:
+    """Sanitise and humanise analysis text. Layout policy: never shorten."""
+    del max_chars  # retained so existing call sites stay valid
     t = re.sub(r"\s+", " ", (text or "").strip()).replace("\x7f", " ")
+    ctx = ctx or current_report_print_ctx()
+    t = recover_truncated_report_text(t, ctx)
     cite_sources = sources
     if not cite_sources and ctx is not None:
         cite_sources = _ctx_cite_sources(
             ctx, *(agent_keys or ("market_definition", "company_background"))
         )
     t = sanitize_report_prose(t, sources=cite_sources)
-    if len(t) > max_chars:
-        t = t[: max_chars - 1].rsplit(" ", 1)[0] + "…"
-    return t
+    t = recover_truncated_report_text(t, ctx)
+    t = humanize_agent_slugs(t)
+    t = repair_parse_junk(t)
+    t = strip_spec_finding_prefix(t)
+    try:
+        from agetic_cdd_api.services_pack_basis import (
+            align_printed_market_size,
+            apply_pack_print_text,
+        )
+
+        slug = getattr(ctx, "deal_slug", None) if ctx is not None else None
+        t = apply_pack_print_text(t, deal_slug=slug, sources=cite_sources)
+        t = align_printed_market_size(t, ctx)
+    except Exception:
+        pass
+    from agetic_cdd_api.report_builder_base import polish_printed_insight
+
+    return polish_printed_insight(t)
+
+
+def _metric_block_present(block: Any) -> bool:
+    if block is None:
+        return False
+    if isinstance(block, dict):
+        val = block.get("value")
+        if val is not None and str(val).strip() not in {"", "none", "None", "n/a", "N/A"}:
+            try:
+                float(val)
+                return True
+            except (TypeError, ValueError):
+                return bool(str(val).strip())
+        raw = str(block.get("raw") or "").strip()
+        if raw and "information request" not in raw.lower() and re.search(r"\d", raw):
+            return True
+        return False
+    if isinstance(block, bool):
+        return False
+    if isinstance(block, (int, float)):
+        return True
+    text = str(block).strip()
+    if not text or text.lower() in {"none", "n/a", "na", "-", "—"}:
+        return False
+    return bool(re.search(r"\d", text))
+
+
+def _append_slide_notes(slide, lines: list[str]) -> None:
+    bits = [str(x).strip() for x in lines if str(x).strip()]
+    if not bits:
+        return
+    notes = slide.notes_slide
+    tf = notes.notes_text_frame
+    existing = (tf.text or "").strip()
+    body = "\n".join(bits)
+    tf.text = f"{existing}\n{body}".strip() if existing else body
+
+
+def _gap_line(text: str) -> bool:
+    t = (text or "").strip().lower()
+    return (not t) or t.startswith("information request") or t in {"—", "-", "n/a"}
+
+
+def _share_pct(value: Any) -> str:
+    """Print a competitor or segment share, or an em dash when the share is missing."""
+    if value is None:
+        return "—"
+    if isinstance(value, str) and value.strip().lower() in {"", "none", "n/a", "na", "-", "—"}:
+        return "—"
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    text = f"{num:.1f}".rstrip("0").rstrip(".")
+    return f"{text}%"
+
+
+def _plain_or_dash(value: Any) -> str:
+    if value is None:
+        return "—"
+    text = str(value).strip()
+    if not text or text.lower() in {"none", "n/a", "na", "-"}:
+        return "—"
+    return text
+
+
+def _deck_line_ok(text: str) -> bool:
+    """Reject QA stubs and CIM marketing paste before they reach a Market slide."""
+    from agetic_cdd_api.report_cdd_deck_v4 import _is_qa_meta
+    from agetic_cdd_api.services_metric_hygiene import (
+        is_cim_runon_paste,
+        is_polluted_insight,
+        is_register_dump,
+    )
+
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return False
+    if _is_qa_meta(cleaned) or is_polluted_insight(cleaned):
+        return False
+    if is_cim_runon_paste(cleaned) or is_register_dump(cleaned):
+        return False
+    if cleaned.lower().startswith("information request"):
+        return False
+    if _COUNT_STUB_RE.match(cleaned):
+        return False
+    if "'] |" in cleaned or '"] |' in cleaned:
+        return False
+    return True
 
 
 def _findings(
@@ -172,16 +416,13 @@ def _findings(
     *,
     ctx: BuildContext | None = None,
 ) -> list[str]:
-    from agetic_cdd_api.services_metric_hygiene import (
-        filter_insight_lines,
-        is_polluted_insight,
-    )
+    from agetic_cdd_api.services_metric_hygiene import filter_insight_lines
 
     srcs = _agent_cite_sources(agent)
     out: list[str] = []
     for text in filter_insight_lines(agent.get("findings") or [], limit=limit * 3):
         cleaned = _clean(text, 320, sources=srcs, ctx=ctx)
-        if not cleaned or is_polluted_insight(cleaned):
+        if not _deck_line_ok(cleaned):
             continue
         out.append(cleaned)
         if len(out) >= limit:
@@ -197,13 +438,15 @@ def _as_list(
     ctx: BuildContext | None = None,
 ) -> list[str]:
     if isinstance(value, str) and value.strip():
-        return [_clean(value, 320, sources=sources, ctx=ctx)]
+        cleaned = _clean(value, 320, sources=sources, ctx=ctx)
+        return [cleaned] if _deck_line_ok(cleaned) else []
     if not isinstance(value, list):
         return []
     out: list[str] = []
     for item in value:
+        line = ""
         if isinstance(item, str) and item.strip():
-            out.append(_clean(item, 320, sources=sources, ctx=ctx))
+            line = _clean(item, 320, sources=sources, ctx=ctx)
         elif isinstance(item, dict):
             text = (
                 item.get("name")
@@ -216,10 +459,12 @@ def _as_list(
             )
             if text is not None:
                 extra = item.get("intensity") or item.get("detail") or item.get("trend")
-                line = str(text)
-                if extra is not None and len(line) < 100:
-                    line = f"{line} ({extra})"
-                out.append(_clean(line, 320, sources=sources, ctx=ctx))
+                body = str(text)
+                if extra is not None and len(body) < 100:
+                    body = f"{body} ({extra})"
+                line = _clean(body, 320, sources=sources, ctx=ctx)
+        if line and _deck_line_ok(line):
+            out.append(line)
         if len(out) >= limit:
             break
     return out
@@ -302,7 +547,13 @@ def _add_textbox(slide, left, top, width, height, text: str, *, size=14, bold=Fa
         tf.vertical_anchor = anchor
     except Exception:
         pass
-    _write_paragraph(tf.paragraphs[0], text, size=size, bold=bold, color=color, align=align)
+    printed = text or ""
+    if printed.startswith("Source:"):
+        printed = humanize_agent_slugs(printed)
+    elif "…" in printed or "[" in printed:
+        printed = recover_truncated_report_text(printed)
+        printed = humanize_agent_slugs(printed)
+    _write_paragraph(tf.paragraphs[0], printed, size=size, bold=bold, color=color, align=align)
     return box
 
 
@@ -314,7 +565,8 @@ def _add_bullets(slide, left, top, width, height, items: list[str], *, size: int
         p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
         p.level = 0
         p.space_after = Pt(6)
-        _write_paragraph(p, f"• {item}", size=size, color=_SLATE)
+        printed = _clean(item) if item else item
+        _write_paragraph(p, f"• {printed}", size=size, color=_SLATE)
 
 
 def _fill_shape(shape, color: RGBColor) -> None:
@@ -330,7 +582,7 @@ def _orange_rule(slide, left, top, width, *, height: float = 0.028) -> None:
 
 def _chrome(slide, *, company: str, section: str, page: int, total: int, part: str = "") -> None:
     """Live DiligenceIQ-style header / footer chrome (editable shapes)."""
-    short = company if len(company) <= 36 else company[:34] + "…"
+    short = company
     _add_textbox(
         slide, Inches(0.45), Inches(0.18), Inches(7.5), Inches(0.28),
         f"MARKET INTEL DECK · {short}",
@@ -372,15 +624,19 @@ def _section_title(slide, title: str, subtitle: str = "", *, eyebrow: str = "") 
 
 
 def _insight_banner(slide, text: str, top: float = 1.55) -> None:
+    cleaned = _clean(text, 260)
+    if not _deck_line_ok(cleaned):
+        return
     shape = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.45), Inches(top), Inches(12.4), Inches(0.72))
     _fill_shape(shape, _CARD)
     accent = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.45), Inches(top), Inches(0.08), Inches(0.72))
     _fill_shape(accent, _NAVY)
     _add_textbox(
         slide, Inches(0.7), Inches(top + 0.1), Inches(11.9), Inches(0.55),
-        f"Insight Snapshot: {_clean(text, 260)}",
+        f"Insight Snapshot: {cleaned}",
         size=12, bold=False, color=_NAVY,
     )
+    _append_slide_notes(slide, [cleaned])
 
 
 def _add_table(slide, left, top, width, height, headers: list[str], rows: list[list[str]]) -> None:
@@ -418,7 +674,7 @@ def _add_table(slide, left, top, width, height, headers: list[str], rows: list[l
     for ri, row in enumerate(rows):
         for ci in range(n_cols):
             value = row[ci] if ci < len(row) else ""
-            _style_cell(table.cell(ri + 1, ci), str(value), alt=(ri % 2 == 1))
+            _style_cell(table.cell(ri + 1, ci), _clean(str(value)), alt=(ri % 2 == 1))
 
 
 def _metric_cards(slide, cards: list[tuple[str, str, str]], top: float = 2.0) -> None:
@@ -472,7 +728,7 @@ def _slide_cover(prs: Presentation, ctx: BuildContext, page: int, total: int) ->
 
     meta = [
         ("DOCUMENT", "Market Intelligence Deck"),
-        ("TARGET", company if len(company) <= 28 else company[:26] + "…"),
+        ("TARGET", company),
         ("SECTOR", sector),
         ("REPORT DATE", today),
     ]
@@ -558,8 +814,8 @@ def _key_finding_cards(ctx: BuildContext) -> list[tuple[str, str]]:
     framing = _spec(mdef).get("market_framing") or _spec(mdef).get("document")
     if isinstance(framing, list):
         framing = "; ".join(str(x) for x in framing[:2] if x)
-    in_scope = _clean(str(framing or ""), 140, sources=cite_srcs, ctx=ctx) or (
-        _findings(mdef, 1, ctx=ctx) or ["Primary addressable market from market_definition."]
+    in_scope = _clean(str(framing or ""), sources=cite_srcs, ctx=ctx) or (
+        _findings(mdef, 1, ctx=ctx) or ["Primary addressable market from market definition."]
     )[0]
 
     geos = _as_list(_spec(mdef).get("geographies"), 1, sources=cite_srcs, ctx=ctx)
@@ -572,15 +828,22 @@ def _key_finding_cards(ctx: BuildContext) -> list[tuple[str, str]]:
     out_scope = (
         f"Adjacent / non-core segments outside {_company(ctx)}'s primary {_sector_display(ctx)} focus are excluded."
         if not geos else
-        f"Outside primary geography focus ({geos[0][:120]})."
+        f"Outside primary geography focus ({geos[0]})."
     )
 
-    drivers = _as_list(
-        _spec(strat).get("investment_drivers"), 1, sources=cite_srcs, ctx=ctx
-    ) or _findings(strat, 1, ctx=ctx)
+    drivers = [
+        line
+        for line in (
+            _as_list(_spec(strat).get("investment_drivers"), 4, sources=cite_srcs, ctx=ctx)
+            or _findings(strat, 4, ctx=ctx)
+        )
+        if _deck_line_ok(line)
+    ]
     rationale = drivers[0] if drivers else f"Focus on high-growth {_sector_display(ctx)} with structural demand."
 
-    verdict = (
+    from agetic_cdd_api.services_pack_basis import structured_tam_verdict
+
+    verdict = structured_tam_verdict(_spec(vol)) or (
         _findings(vol, 1, ctx=ctx)
         or _as_list(_spec(vol).get("growth_notes"), 1, sources=cite_srcs, ctx=ctx)
         or ["Market growth supported by volume and penetration trajectories."]
@@ -593,20 +856,40 @@ def _key_finding_cards(ctx: BuildContext) -> list[tuple[str, str]]:
         or ["Differentiated position from competitive / share agents."]
     )[0]
 
-    threat = (
-        _as_list(_spec(diff).get("moat_signals"), 1, sources=cite_srcs, ctx=ctx)
-        or _findings(comp, 1, ctx=ctx)
-        or ["Competition from established and emerging players."]
-    )[0]
+    threat = _primary_threat(ctx, cite_srcs=cite_srcs)
 
     return [
         ("IN-SCOPE DRIVERS", in_scope),
-        ("OUT-OF-SCOPE", _clean(out_scope, 140, sources=cite_srcs, ctx=ctx)),
-        ("ENGAGEMENT RATIONALE", _clean(str(rationale), 140, sources=cite_srcs, ctx=ctx)),
-        ("VERDICT", _clean(str(verdict), 140, sources=cite_srcs, ctx=ctx)),
-        ("RELATIVE STRENGTH", _clean(str(strength), 140, sources=cite_srcs, ctx=ctx)),
-        ("PRIMARY COMP. THREAT", _clean(str(threat), 140, sources=cite_srcs, ctx=ctx)),
+        ("OUT-OF-SCOPE", _clean(out_scope, sources=cite_srcs, ctx=ctx)),
+        ("ENGAGEMENT RATIONALE", _clean(str(rationale), sources=cite_srcs, ctx=ctx)),
+        ("VERDICT", _clean(str(verdict), sources=cite_srcs, ctx=ctx)),
+        ("RELATIVE STRENGTH", _clean(str(strength), sources=cite_srcs, ctx=ctx)),
+        ("PRIMARY COMP. THREAT", _clean(str(threat), sources=cite_srcs, ctx=ctx)),
     ]
+
+
+def _primary_threat(ctx: BuildContext, *, cite_srcs: list[str] | None = None) -> str:
+    """Threat card reads SWOT threats or competitor findings, never the company's own advantage."""
+    swot = _resolve(ctx, "swot_analysis")
+    threats = [
+        t for t in _as_list(_spec(swot).get("threats"), 4, sources=cite_srcs, ctx=ctx)
+        if t and not _gap_line(t)
+    ]
+    if threats:
+        return threats[0]
+    comp = _resolve(ctx, "competitor_identification")
+    findings = [f for f in _findings(comp, 4, ctx=ctx) if f and not _gap_line(f)]
+    if findings:
+        return findings[0]
+    names: list[str] = []
+    competitors = _spec(comp).get("competitors")
+    if isinstance(competitors, list):
+        for row in competitors:
+            if isinstance(row, dict) and str(row.get("name") or "").strip():
+                names.append(_clean(str(row.get("name")), sources=cite_srcs, ctx=ctx))
+    if names:
+        return names[0]
+    return "Competitive threat not stated in the data room."
 
 
 def _slide_key_findings(prs: Presentation, ctx: BuildContext, page: int, total: int) -> None:
@@ -635,6 +918,7 @@ def _slide_key_findings(prs: Presentation, ctx: BuildContext, page: int, total: 
                      label, size=11, bold=True, color=_NAVY)
         _add_textbox(slide, Inches(left + 0.25), Inches(top + 0.65), Inches(3.55), Inches(1.3),
                      body, size=11, color=_SLATE)
+    _append_slide_notes(slide, [f"{label}: {body}" for label, body in cards[:6]])
     _chrome(slide, company=company, section="Key Findings", page=page, total=total, part="01")
 
 
@@ -661,9 +945,14 @@ def _slide_key_findings_workflow(prs: Presentation, ctx: BuildContext, page: int
         if not a:
             continue
         name = _agent_name(a)
-        findings = _findings(a, 1)
+        findings = _findings(a, 1, ctx=ctx)
         if findings:
-            bullets.append(f"{findings[0]} (from the {name} agent)")
+            line = findings[0]
+            if a.get("agent_key") == "market_volume_and_growth" or name.lower().startswith("market volume"):
+                from agetic_cdd_api.services_pack_basis import structured_tam_verdict
+
+                line = structured_tam_verdict(_spec(a)) or line
+            bullets.append(f"{line} (from the {name} agent)")
         if len(bullets) >= 5:
             break
     if not bullets:
@@ -679,6 +968,7 @@ def _slide_key_findings_workflow(prs: Presentation, ctx: BuildContext, page: int
         p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
         p.space_after = Pt(10)
         _write_paragraph(p, f"—  {item}", size=13, color=_SLATE)
+    _append_slide_notes(slide, bullets[:5])
 
     sources: list[str] = []
     for a in agents:
@@ -686,8 +976,8 @@ def _slide_key_findings_workflow(prs: Presentation, ctx: BuildContext, page: int
             if isinstance(s, str) and s not in sources:
                 sources.append(s)
     if sources:
-        _add_textbox(slide, Inches(0.55), Inches(6.45), Inches(12.2), Inches(0.35),
-                     "Source: " + ", ".join(sources[:5]), size=9, color=_MUTED)
+        _add_textbox(slide, Inches(0.55), Inches(6.45), Inches(12.2), Inches(0.45),
+                     "Source: " + ", ".join(sources), size=9, color=_MUTED)
     _chrome(slide, company=company, section="Key Findings", page=page, total=total, part="01")
 
 
@@ -757,11 +1047,11 @@ def _slide_perimeter(prs: Presentation, ctx: BuildContext, page: int, total: int
         else (segs[0] if segs else _clean(insight, 120, sources=cite_srcs, ctx=ctx))
     )
     rows = [
-        ["Primary Market", primary, "market_definition"],
-        ["Adjacent / segments", segs[0] if segs else (_sector_display(ctx) + " adjacencies"), "market_definition"],
-        ["Geographic Focus", geos[0] if geos else "As framed in market_definition / segmentation", "market_definition"],
-        ["In-Scope Drivers", macros[0] if macros else (_findings(buy, 1) or ["Structural demand drivers from agents."])[0], "market_definition"],
-        ["Out-of-Scope", f"Non-core segments outside {_sector_display(ctx)} primary focus", "market_definition"],
+        ["Primary Market", primary, "Market definition"],
+        ["Adjacent / segments", segs[0] if segs else (_sector_display(ctx) + " adjacencies"), "Market definition"],
+        ["Geographic Focus", geos[0] if geos else "As framed in market definition / segmentation", "Market definition"],
+        ["In-Scope Drivers", macros[0] if macros else (_findings(buy, 1) or ["Structural demand drivers from agents."])[0], "Market definition"],
+        ["Out-of-Scope", f"Non-core segments outside {_sector_display(ctx)} primary focus", "Market definition"],
     ]
     _add_table(
         slide, Inches(0.45), Inches(2.6), Inches(12.4), Inches(3.6),
@@ -775,7 +1065,7 @@ def _slide_perimeter(prs: Presentation, ctx: BuildContext, page: int, total: int
 def _slide_tam(prs: Presentation, ctx: BuildContext, page: int, total: int) -> None:
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     company = _company(ctx)
-    _section_title(slide, "2.2 TAM / SAM / SOM estimation", "Structured sizing from market_volume_and_growth.")
+    _section_title(slide, "2.2 TAM / SAM / SOM estimation", "Structured sizing from the market volume agent.")
     vol = _resolve(ctx, "market_volume_and_growth")
     vspec = _spec(vol)
     cards = []
@@ -803,12 +1093,19 @@ def _slide_tam(prs: Presentation, ctx: BuildContext, page: int, total: int) -> N
     if isinstance(sam_v, (int, float)) and not isinstance(sam_v, bool) and sam_v and isinstance(som_v, (int, float)) and not isinstance(som_v, bool):
         ratios.append(f"SOM / SAM capture: {float(som_v) / float(sam_v):.1%}")
     cagr = vspec.get("cagr_pct")
-    if cagr is not None:
+    if _metric_block_present(cagr):
         ratios.append(f"CAGR observations: {_fmt_metric(cagr)}")
+    else:
+        from agetic_cdd_api.services_pack_basis import MISSING_CAGR_LABEL
+
+        ratios.append(MISSING_CAGR_LABEL)
     pen = vspec.get("penetration_pct")
-    if pen is not None:
+    if _metric_block_present(pen):
         ratios.append(f"Penetration: {_fmt_metric(pen)}")
     notes = _as_list(vspec.get("growth_notes"), 4) or _as_list(vspec.get("unit_volume_notes"), 4) or _findings(vol, 4)
+    from agetic_cdd_api.services_pack_basis import align_market_size_notes
+
+    notes = align_market_size_notes(notes, vspec)
     _add_textbox(slide, Inches(0.55), Inches(3.15), Inches(12), Inches(0.3), "Derived shares & growth", size=13, bold=True, color=_NAVY)
     _add_bullets(slide, Inches(0.55), Inches(3.5), Inches(12.2), Inches(2.5), (ratios + notes)[:8] or ["No sizing notes available."], size=13)
     _chrome(slide, company=company, section="Market Analysis", page=page, total=total, part="02")
@@ -829,10 +1126,27 @@ def _slide_taxonomy(prs: Presentation, ctx: BuildContext, page: int, total: int)
             if isinstance(s, dict):
                 rows.append([
                     str(s.get("name") or "—"),
-                    f"{s.get('share_pct', '—')}%",
+                    _share_pct(s.get("share_pct")),
                     str(s.get("avg_age") or "—"),
                     _clean(str(s.get("use_case") or s.get("key_driver") or "—"), 80),
                 ])
+    shares_blank = bool(rows) and all(row[1] == "—" for row in rows)
+    if shares_blank:
+        from agetic_cdd_api.report_ops_dashboard import ops_segment_print_rows
+
+        mix_rows: list[list[str]] = []
+        for item in ops_segment_print_rows(ctx)[:8]:
+            share = item.get("share_pct")
+            if share is None:
+                continue
+            mix_rows.append([
+                str(item.get("name") or "—"),
+                _share_pct(share),
+                "—",
+                _clean(str(item.get("_source") or item.get("use_case") or "workbook revenue mix"), 80),
+            ])
+        if mix_rows:
+            rows = mix_rows
     if rows:
         _add_table(slide, Inches(0.45), Inches(1.25), Inches(12.4), Inches(3.6),
                    ["Segment", "Share", "Avg age", "Notes"], rows)
@@ -854,9 +1168,14 @@ def _slide_trajectory(prs: Presentation, ctx: BuildContext, page: int, total: in
     growth = _resolve(ctx, "growth_opportunities")
     hist = _resolve(ctx, "historical_performance")
     share = _resolve(ctx, "market_share_strategy")
-    insight = (_findings(vol, 1) or _findings(growth, 1) or [f"Growth trajectory for {company}."])[0]
+    from agetic_cdd_api.services_pack_basis import align_market_size_notes, structured_tam_verdict
+
+    insight = structured_tam_verdict(_spec(vol)) or (
+        _findings(vol, 1) or _findings(growth, 1) or [f"Growth trajectory for {company}."]
+    )[0]
     _insight_banner(slide, insight)
     left = _as_list(_spec(vol).get("growth_notes"), 5) or _findings(vol, 5)
+    left = align_market_size_notes(left, _spec(vol))
     right = _as_list(_spec(growth).get("growth_levers"), 5) or _as_list(_spec(growth).get("market_growth"), 4) or _findings(growth, 4)
     right += _as_list(_spec(share).get("share_trends"), 3)
     _add_textbox(slide, Inches(0.55), Inches(2.0), Inches(6), Inches(0.3), "Volume / growth notes", size=12, bold=True, color=_NAVY)
@@ -870,19 +1189,42 @@ def _slide_trajectory(prs: Presentation, ctx: BuildContext, page: int, total: in
 
         hist_pl = _spec(hist).get("pl_lines") if isinstance(_spec(hist).get("pl_lines"), list) else []
         fin_rows, _, footnote = released_pl_display_rows(ctx.deal_slug, hist_pl, limit=5)
+        try:
+            from agetic_cdd_api.services_pack_basis import label_pl_revenue_rows
+
+            fin_rows = label_pl_revenue_rows(fin_rows, ctx.deal_slug)
+        except Exception:
+            pass
         if fin_rows:
+            headline = ""
+            try:
+                from agetic_cdd_api.services_pack_basis import closed_year_revenue_headline
+
+                headline = closed_year_revenue_headline(ctx.deal_slug)
+            except Exception:
+                headline = ""
             _add_textbox(
                 slide,
                 Inches(0.55),
                 Inches(4.55),
                 Inches(12),
                 Inches(0.25),
-                "Company financials (released databook)",
+                headline or "Company financials (released databook)",
                 size=11,
                 bold=True,
                 color=_NAVY,
             )
-            table_rows = [[r[0], r[1][:48], r[3]] for r in fin_rows]
+            closed_fy = None
+            try:
+                from agetic_cdd_api.services_cdd_databook import deal_history_cutoff
+
+                _, closed_fy = deal_history_cutoff(ctx.deal_slug)
+            except Exception:
+                closed_fy = None
+            table_rows = [
+                [r[0], compact_fy_series(r[1], closed_fy=closed_fy, history_only=True), r[3]]
+                for r in fin_rows
+            ]
             _add_table(
                 slide,
                 Inches(0.45),
@@ -917,14 +1259,31 @@ def _slide_cagr(prs: Presentation, ctx: BuildContext, page: int, total: int) -> 
     vol = _resolve(ctx, "market_volume_and_growth")
     vspec = _spec(vol)
     cagr = vspec.get("cagr_pct")
-    cards = [("CAGR %", _fmt_metric(cagr) if cagr is not None else "—", "market_volume_and_growth")]
-    if vspec.get("penetration_pct") is not None:
+    if not _metric_block_present(cagr):
+        cards = [("CAGR %", "CAGR not in the data room", "not stated")]
+        if _metric_block_present(vspec.get("penetration_pct")):
+            cards.append(("Penetration", _fmt_metric(vspec.get("penetration_pct")), "observed / projected"))
+        cards.append(("Lifecycle read", "—", "CAGR not in the data room"))
+        _metric_cards(slide, cards[:3], top=1.25)
+        _add_bullets(
+            slide, Inches(0.55), Inches(3.2), Inches(12.2), Inches(2.8),
+            ["CAGR not in the data room"], size=13,
+        )
+        _chrome(slide, company=company, section="Market Analysis", page=page, total=total, part="02")
+        _workflow_note(slide, [vol])
+        return
+    cards = [("CAGR %", _fmt_metric(cagr), "market volume")]
+    if _metric_block_present(vspec.get("penetration_pct")):
         cards.append(("Penetration", _fmt_metric(vspec.get("penetration_pct")), "observed / projected"))
-    cards.append(("Lifecycle read", "Growth / expansion" if cagr else "—", "from CAGR & notes"))
+    cards.append(("Lifecycle read", "Growth / expansion", "from CAGR & notes"))
     _metric_cards(slide, cards[:3], top=1.25)
-    bits = _as_list(vspec.get("unit_volume_notes"), 5) or _findings(vol, 5)
+    bits = _as_list(vspec.get("growth_notes"), 5) or _findings(vol, 5)
+    from agetic_cdd_api.services_pack_basis import align_market_size_notes
+
+    bits = align_market_size_notes(bits, vspec)
     bits += _findings(_resolve(ctx, "growth_opportunities"), 3)
-    _add_bullets(slide, Inches(0.55), Inches(3.2), Inches(12.2), Inches(2.8), bits[:8] or ["No CAGR notes available."], size=13)
+    _add_bullets(slide, Inches(0.55), Inches(3.2), Inches(12.2), Inches(2.8), bits[:8] or ["CAGR notes not populated."], size=13)
+    _append_slide_notes(slide, bits[:8])
     _chrome(slide, company=company, section="Market Analysis", page=page, total=total, part="02")
     _workflow_note(slide, [vol])
 
@@ -958,6 +1317,25 @@ def _slide_pricing(prs: Presentation, ctx: BuildContext, page: int, total: int) 
     _workflow_note(slide, [pricing, diff])
 
 
+def _demand_driver_lines(spec: dict[str, Any], *, ctx: BuildContext | None = None) -> list[str]:
+    """Prefer structured driver name + mechanism over parse-junk findings."""
+    rows = spec.get("drivers")
+    out: list[str] = []
+    if isinstance(rows, list):
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("driver") or item.get("name") or "").strip()
+            mechanism = str(item.get("mechanism") or item.get("notes") or "").strip()
+            line = f"{name}: {mechanism}" if name and mechanism else (name or mechanism)
+            cleaned = _clean(line, 320, ctx=ctx)
+            if cleaned and _deck_line_ok(cleaned):
+                out.append(cleaned)
+    if out:
+        return out
+    return _as_list(spec.get("demand_drivers"), 6, ctx=ctx)
+
+
 def _slide_demand(prs: Presentation, ctx: BuildContext, page: int, total: int) -> None:
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     company = _company(ctx)
@@ -965,9 +1343,9 @@ def _slide_demand(prs: Presentation, ctx: BuildContext, page: int, total: int) -
     demand = _resolve(ctx, "demand_drivers")
     risk = _resolve(ctx, "market_risk")
     dspec = _spec(demand)
-    drivers = _as_list(dspec.get("demand_drivers"), 6) or _findings(demand, 6)
-    regional = _as_list(dspec.get("regional_signals"), 4)
-    cycles = _as_list(dspec.get("cycle_risks"), 4) or _findings(risk, 3)
+    drivers = _demand_driver_lines(dspec, ctx=ctx) or _findings(demand, 6, ctx=ctx)
+    regional = _as_list(dspec.get("regional_signals"), 4, ctx=ctx)
+    cycles = _as_list(dspec.get("cycle_risks"), 4, ctx=ctx) or _findings(risk, 3, ctx=ctx)
     insight = drivers[0] if drivers else f"Demand backdrop for {company}."
     _insight_banner(slide, insight)
     _add_textbox(slide, Inches(0.55), Inches(2.0), Inches(6), Inches(0.3), "Structural drivers", size=12, bold=True, color=_NAVY)
@@ -985,13 +1363,48 @@ def _slide_sustainability(prs: Presentation, ctx: BuildContext, page: int, total
     demand = _resolve(ctx, "demand_drivers")
     esg = _resolve(ctx, "esg_and_sustainability")
     rev = _resolve(ctx, "revenue_quality")
-    bits = _as_list(_spec(demand).get("cycle_risks"), 4) + _findings(demand, 3)
-    bits += _as_list(_spec(esg).get("themes"), 4) or _findings(esg, 3)
-    bits += _findings(rev, 3)
+    bits = _as_list(_spec(demand).get("cycle_risks"), 4, ctx=ctx) + _demand_driver_lines(_spec(demand), ctx=ctx)
+    bits += _as_list(_spec(esg).get("themes"), 4, ctx=ctx) or _findings(esg, 3, ctx=ctx)
+    bits += _findings(rev, 3, ctx=ctx)
     _insight_banner(slide, bits[0] if bits else f"Demand durability read for {company}.")
     _add_bullets(slide, Inches(0.55), Inches(2.0), Inches(12.2), Inches(4.0), bits[:9] or ["No sustainability / cyclicality notes populated."], size=13)
     _chrome(slide, company=company, section="Market Analysis", page=page, total=total, part="02")
     _workflow_note(slide, [demand, esg, rev])
+
+
+def market_competitor_records(ctx: BuildContext) -> list[dict[str, Any]]:
+    """Competitor-identification rows plus CIM-named peers. Missing share stays empty."""
+    from agetic_cdd_api.report_cdd_calcs import load_cim_competitor_names
+
+    comp = _resolve(ctx, "competitor_identification")
+    competitors = _spec(comp).get("competitors")
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    company = _company(ctx)
+    if isinstance(competitors, list):
+        for item in competitors:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name or name.lower() in seen:
+                continue
+            rows.append(item)
+            seen.add(name.lower())
+    for name in load_cim_competitor_names(ctx.deal_slug, company):
+        if not name or name.lower() in seen or name.lower() == company.lower():
+            continue
+        rows.append({
+            "name": name,
+            "market_share_pct": None,
+            "units_000s": None,
+            "flagship_price_inr": None,
+            "trend": "Named on the CIM competitive page",
+            "nps": None,
+            "software": None,
+            "classification": "Named in the CIM",
+        })
+        seen.add(name.lower())
+    return rows
 
 
 def _slide_competitors(prs: Presentation, ctx: BuildContext, page: int, total: int) -> None:
@@ -1000,19 +1413,17 @@ def _slide_competitors(prs: Presentation, ctx: BuildContext, page: int, total: i
     _section_title(slide, "3.1 Direct & adjacent competitor universe", "")
     comp = _resolve(ctx, "competitor_identification")
     cspec = _spec(comp)
-    competitors = cspec.get("competitors")
+    competitors = market_competitor_records(ctx)
     rows: list[list[str]] = []
-    if isinstance(competitors, list):
-        for c in competitors[:8]:
-            if isinstance(c, dict):
-                rows.append([
-                    str(c.get("name") or "—"),
-                    f"{c.get('market_share_pct', '—')}%",
-                    str(c.get("units_000s") or "—"),
-                    str(c.get("flagship_price_inr") or "—"),
-                    str(c.get("trend") or "—"),
-                    str(c.get("nps") or "—"),
-                ])
+    for c in competitors[:8]:
+        rows.append([
+            str(c.get("name") or "—"),
+            _share_pct(c.get("market_share_pct")),
+            _plain_or_dash(c.get("units_000s")),
+            _plain_or_dash(c.get("flagship_price_inr")),
+            _plain_or_dash(c.get("trend")),
+            _plain_or_dash(c.get("nps")),
+        ])
     if rows:
         _add_table(slide, Inches(0.35), Inches(1.2), Inches(12.6), Inches(4.2),
                    ["Competitor", "Share", "Units (000s)", "Flagship INR", "Trend", "NPS"], rows)
@@ -1026,25 +1437,23 @@ def _slide_competitors(prs: Presentation, ctx: BuildContext, page: int, total: i
 def _slide_positioning(prs: Presentation, ctx: BuildContext, page: int, total: int) -> None:
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     company = _company(ctx)
-    _section_title(slide, "3.2 Competitive positioning matrix", "Share vs price / NPS proxy grid from competitor_identification.")
+    _section_title(slide, "3.2 Competitive positioning matrix", "Share vs price / NPS proxy grid from competitor identification.")
     comp = _resolve(ctx, "competitor_identification")
-    competitors = _spec(comp).get("competitors")
+    competitors = market_competitor_records(ctx)
     rows: list[list[str]] = []
-    if isinstance(competitors, list):
-        for c in competitors[:8]:
-            if isinstance(c, dict):
-                share = c.get("market_share_pct")
-                price = c.get("flagship_price_inr")
-                nps = c.get("nps")
-                soft = c.get("software")
-                rows.append([
-                    str(c.get("name") or "—"),
-                    f"{share}%" if share is not None else "—",
-                    str(price or "—"),
-                    str(nps or "—"),
-                    str(soft or "—"),
-                    str(c.get("trend") or "—"),
-                ])
+    for c in competitors[:8]:
+        share = c.get("market_share_pct")
+        price = c.get("flagship_price_inr")
+        nps = c.get("nps")
+        soft = c.get("software")
+        rows.append([
+            str(c.get("name") or "—"),
+            _share_pct(share),
+            _plain_or_dash(price),
+            _plain_or_dash(nps),
+            _plain_or_dash(soft),
+            str(c.get("trend") or "—"),
+        ])
     if rows:
         _add_table(slide, Inches(0.35), Inches(1.2), Inches(12.6), Inches(4.4),
                    ["Player", "Share", "Flagship", "NPS", "Software", "Trend"], rows)
@@ -1081,7 +1490,8 @@ def _slide_moat(prs: Presentation, ctx: BuildContext, page: int, total: int) -> 
     ip = _resolve(ctx, "ip_and_technology")
     strat = _resolve(ctx, "strategic_direction")
     bits = _as_list(_spec(diff).get("moat_signals"), 4) + _as_list(_spec(diff).get("differentiators"), 4)
-    bits += _findings(ip, 3) + _as_list(_spec(strat).get("investment_drivers"), 3)
+    bits += _findings(ip, 3)
+    bits = [line for line in bits if _deck_line_ok(line)]
     _insight_banner(slide, bits[0] if bits else f"Moat read for {company}.")
     _add_bullets(slide, Inches(0.55), Inches(2.0), Inches(12.2), Inches(4.0), bits[:9] or ["Moat signals not populated."], size=13)
     _chrome(slide, company=company, section="Competitive Landscape", page=page, total=total, part="03")
@@ -1091,13 +1501,11 @@ def _slide_moat(prs: Presentation, ctx: BuildContext, page: int, total: int) -> 
 def _slide_battlecards(prs: Presentation, ctx: BuildContext, page: int, total: int) -> None:
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     company = _company(ctx)
-    _section_title(slide, "3.5 Competitive battlecards", "Top competitors from competitor_identification.")
+    _section_title(slide, "3.5 Competitive battlecards", "Top competitors from competitor identification.")
     comp = _resolve(ctx, "competitor_identification")
     share = _resolve(ctx, "market_share_strategy")
-    competitors = _spec(comp).get("competitors")
-    cards: list[dict[str, Any]] = []
-    if isinstance(competitors, list):
-        cards = [c for c in competitors if isinstance(c, dict)][:3]
+    competitors = market_competitor_records(ctx)
+    cards: list[dict[str, Any]] = competitors[:3]
     wins = _as_list(_spec(share).get("wins"), 2)
     losses = _as_list(_spec(share).get("losses"), 2)
     if not cards:
@@ -1112,12 +1520,12 @@ def _slide_battlecards(prs: Presentation, ctx: BuildContext, page: int, total: i
             name = str(c.get("name") or f"Competitor {i+1}")
             _add_textbox(slide, Inches(left + 0.15), Inches(1.4), Inches(w - 0.3), Inches(0.4), name, size=16, bold=True, color=_NAVY)
             lines = [
-                f"Share: {c.get('market_share_pct', '—')}%",
-                f"Units (000s): {c.get('units_000s', '—')}",
-                f"Flagship: {c.get('flagship_price_inr', '—')}",
-                f"Trend: {c.get('trend', '—')}",
-                f"NPS: {c.get('nps', '—')}",
-                f"Software: {c.get('software', '—')}",
+                f"Share: {_share_pct(c.get('market_share_pct'))}",
+                f"Units (000s): {_plain_or_dash(c.get('units_000s'))}",
+                f"Flagship: {_plain_or_dash(c.get('flagship_price_inr'))}",
+                f"Trend: {_plain_or_dash(c.get('trend'))}",
+                f"NPS: {_plain_or_dash(c.get('nps'))}",
+                f"Software: {_plain_or_dash(c.get('software'))}",
             ]
             if i == 0 and wins:
                 lines.append(f"Win note: {wins[0]}")
@@ -1146,14 +1554,46 @@ def _slide_diff_verdict(prs: Presentation, ctx: BuildContext, page: int, total: 
     _workflow_note(slide, [share, diff, growth])
 
 
+def rewrite_swot_mix_line(text: str, ctx: BuildContext) -> str:
+    """Replace a stale SWOT mix sentence with loaded workbook shares."""
+    raw = str(text or "")
+    if not re.search(r"(?i)revenue streams|revenue mix|commercial hauling|product sales", raw):
+        return raw
+    try:
+        from agetic_cdd_api.report_ops_dashboard import (
+            _background_revenue_rows,
+            ops_segment_print_rows,
+            share_pct_number,
+        )
+    except Exception:
+        return raw
+    bits: list[str] = []
+    rows = _background_revenue_rows(ctx)
+    if len(rows) < 2:
+        rows = ops_segment_print_rows(ctx)
+    for row in rows:
+        name = str(row.get("name") or "").strip()
+        share = share_pct_number(row.get("share_pct"))
+        if not name or share is None:
+            continue
+        bits.append(f"{name} ({share:.1f}%)")
+    if len(bits) < 2:
+        return raw
+    return "Workbook revenue mix: " + ", ".join(bits) + "."
+
+
 def _slide_swot(prs: Presentation, ctx: BuildContext, page: int, total: int) -> None:
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     company = _company(ctx)
     _section_title(slide, "3.7 SWOT summary matrix", "")
     swot = _resolve(ctx, "swot_analysis")
     sspec = _spec(swot)
+    strengths = [
+        rewrite_swot_mix_line(item, ctx)
+        for item in (_as_list(sspec.get("strengths"), 4) or _findings(swot, 2))
+    ]
     quadrants = [
-        ("Strengths", _as_list(sspec.get("strengths"), 4) or _findings(swot, 2), _GREEN),
+        ("Strengths", strengths, _GREEN),
         ("Weaknesses", _as_list(sspec.get("weaknesses"), 4), _AMBER),
         ("Opportunities", _as_list(sspec.get("opportunities"), 4), _NAVY),
         ("Threats", _as_list(sspec.get("threats"), 4), _RED),
@@ -1166,6 +1606,7 @@ def _slide_swot(prs: Presentation, ctx: BuildContext, page: int, total: int) -> 
         _fill_shape(accent, color)
         _add_textbox(slide, Inches(left + 0.25), Inches(top + 0.12), Inches(5.5), Inches(0.3), title, size=14, bold=True, color=color)
         _add_bullets(slide, Inches(left + 0.25), Inches(top + 0.5), Inches(5.5), Inches(1.9), items[:4] or ["—"], size=11)
+        _append_slide_notes(slide, [f"{title}: {item}" for item in items[:4]])
     _chrome(slide, company=company, section="Competitive Landscape", page=page, total=total, part="03")
     _workflow_note(slide, [swot], top=6.55)
 
@@ -1191,7 +1632,7 @@ def _slide_summary(prs: Presentation, ctx: BuildContext, page: int, total: int) 
         ("Market Verdict", cards[3][1]),
         ("Relative Strength", cards[4][1]),
         ("Primary Comp. Threat", cards[5][1]),
-        ("Recommendation", _clean(rec_bits[0], 160)),
+        ("Recommendation", _clean(rec_bits[0])),
     ]
     _add_textbox(slide, Inches(0.55), Inches(1.75), Inches(12), Inches(0.3),
                  "DEAL POSITION", size=12, bold=True, color=_ORANGE)
@@ -1208,6 +1649,7 @@ def _slide_summary(prs: Presentation, ctx: BuildContext, page: int, total: int) 
         run_b = p.add_run()
         run_b.text = body
         _set_run(run_b, size=13, bold=False, color=_SLATE)
+    _append_slide_notes(slide, [f"{label}: {body}" for label, body in deal_rows])
 
     bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0.45), Inches(5.85), Inches(12.4), Inches(0.55))
     _fill_shape(bar, _NAVY)
@@ -1238,9 +1680,9 @@ def _slide_appendix(prs: Presentation, ctx: BuildContext, page: int, total: int)
         if not agent:
             continue
         sources = agent.get("sources") or _spec(agent).get("sources") or []
-        src = ", ".join(s for s in sources if isinstance(s, str))[:70] if sources else "—"
+        src = ", ".join(s for s in sources if isinstance(s, str)) if sources else "—"
         code = _spec(agent).get("dd_code") or _spec(agent).get("role_code") or "—"
-        rows.append([_agent_name(agent, key), str(code), key, src or "—"])
+        rows.append([_agent_name(agent, key), str(code), _human_label(key), src or "—"])
     if rows:
         _add_table(slide, Inches(0.35), Inches(1.2), Inches(12.6), Inches(3.6),
                    ["Agent", "Code", "Slug", "Sources"], rows[:8])
@@ -1250,14 +1692,27 @@ def _slide_appendix(prs: Presentation, ctx: BuildContext, page: int, total: int)
         hist = _resolve(ctx, "historical_performance")
         hist_pl = _spec(hist).get("pl_lines") if isinstance(_spec(hist).get("pl_lines"), list) else []
         fin_rows, _, footnote = released_pl_display_rows(ctx.deal_slug, hist_pl, limit=6)
+        try:
+            from agetic_cdd_api.services_pack_basis import label_pl_revenue_rows
+
+            fin_rows = label_pl_revenue_rows(fin_rows, ctx.deal_slug)
+        except Exception:
+            pass
         if fin_rows:
+            headline = ""
+            try:
+                from agetic_cdd_api.services_pack_basis import closed_year_revenue_headline
+
+                headline = closed_year_revenue_headline(ctx.deal_slug)
+            except Exception:
+                headline = ""
             _add_textbox(
                 slide,
                 Inches(0.45),
                 Inches(4.95),
                 Inches(12),
                 Inches(0.25),
-                "Released databook — company financial history",
+                headline or "Released databook — company financial history",
                 size=11,
                 bold=True,
                 color=_NAVY,
@@ -1269,7 +1724,10 @@ def _slide_appendix(prs: Presentation, ctx: BuildContext, page: int, total: int)
                 Inches(12.6),
                 Inches(1.3),
                 ["Line", "FY values", "Unit", "Status"],
-                fin_rows,
+                [
+                    [row[0], compact_fy_series(row[1], max_chars=96), row[2], row[3]]
+                    for row in fin_rows
+                ],
             )
             if footnote:
                 _add_textbox(
@@ -1363,6 +1821,7 @@ class MarketDeckBuilder(ReportBuilder):
             )
 
     def export_artifact(self, ctx: BuildContext) -> str:
+        bind_report_print_ctx(ctx)
         prs = Presentation()
         prs.slide_width = Emu(_SLIDE_W)
         prs.slide_height = Emu(_SLIDE_H)

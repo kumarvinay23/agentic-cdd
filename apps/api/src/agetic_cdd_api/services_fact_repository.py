@@ -207,7 +207,12 @@ def _figure(row: dict[str, Any]) -> tuple[Any, ...]:
 def _prepare(row: dict[str, Any]) -> dict[str, Any]:
     prepared = stamp(dict(row))
     prepared.setdefault("fact_id", _next_id())
-    prepared.setdefault("entity_id", "CONSOLIDATED")
+    # N1 — prefer document.entity_id; CONSOLIDATED only when nothing else is known.
+    if not prepared.get("entity_id"):
+        doc_entity = None
+        if prepared.get("document") and isinstance(prepared["document"], dict):
+            doc_entity = prepared["document"].get("entity_id")
+        prepared["entity_id"] = str(doc_entity or row.get("entity_id") or "CONSOLIDATED")
     prepared.setdefault("dimensions", {})
     prepared.setdefault("status", "CANDIDATE")
     prepared.setdefault("evidence_tier", "B")

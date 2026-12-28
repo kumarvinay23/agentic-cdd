@@ -1,4 +1,4 @@
-"""Fix 3 — single number-rendering service for FDD slides.
+"""Fix 3 / A9 — single number-rendering service for FDD slides.
 
 Formatting is driven by unit type, currency and scale on the fact/cell —
 never by ad-hoc format strings in chapter/slide modules.
@@ -9,6 +9,7 @@ Slide builders should call ``format_display`` / ``format_fact`` / ``format_cell`
 
 from __future__ import annotations
 
+import re
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Literal
 
@@ -311,3 +312,35 @@ def format_cell(
         store_scale=store_scale,
         prose=prose,
     )
+
+
+def fit_text(
+    text: str | None,
+    *,
+    max_chars: int,
+    short_label: str | None = None,
+) -> str:
+    """A9 / RL-7 — never cut a string.
+
+    Over ``max_chars``, use the shorter source label when there is one that does;
+    otherwise keep the whole text and let the layout fit it.
+    """
+    raw = " ".join(str(text or "").split())
+    if not raw or max_chars <= 0 or len(raw) <= max_chars:
+        return raw
+    alt = " ".join(str(short_label or "").split())
+    return alt if alt and len(alt) <= max_chars else raw
+
+
+_ADHOC_FORMAT_RE = re.compile(
+    r"""(?:f["'].*\{[^}]*:[^}]*[,.0-9]*[f%][^}]*\}|%\.[0-9]+[f%]|format\s*\()"""
+)
+
+
+def lint_module_for_adhoc_format(source: str) -> list[str]:
+    """Return lint hits for ad-hoc format strings (A9 build check)."""
+    hits: list[str] = []
+    for i, line in enumerate(str(source or "").splitlines(), start=1):
+        if _ADHOC_FORMAT_RE.search(line) and "format_display" not in line:
+            hits.append(f"L{i}: {line.strip()[:120]}")
+    return hits

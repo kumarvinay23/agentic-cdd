@@ -551,9 +551,9 @@ export function DealDatabook({
             onClick={() => importInputRef.current?.click()}
             disabled={!accessToken || busy || importing}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[#e5e7eb] bg-white px-3 py-2 text-[13px] font-medium text-[#334155] hover:bg-[#f8fafc] disabled:opacity-60"
-            title="Upload an Excel file previously exported from Databook"
+            title="Upload an Excel file previously exported from Databook (all editable tabs)"
           >
-            {importing ? "Importing…" : "Import edited Excel"}
+            {importing ? "Importing…" : "Import edited Excel (all tabs)"}
           </button>
           <button
             type="button"
@@ -561,7 +561,7 @@ export function DealDatabook({
             disabled={!accessToken || busy}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[#e5e7eb] bg-white px-3 py-2 text-[13px] font-medium text-[#334155] hover:bg-[#f8fafc] disabled:opacity-60"
           >
-            Export CSV
+            Export CSV (all tabs)
           </button>
           <button
             type="button"

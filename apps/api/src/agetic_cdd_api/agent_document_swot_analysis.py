@@ -3736,7 +3736,13 @@ def _normalise_llm_spec(raw: dict[str, Any], *, heur: dict[str, Any]) -> dict[st
                     "thesis_effect": str(row.get("thesis_effect") or "secondary"),
                     "rank": int(row.get("rank") or len(cleaned) + 1),
                     "disagreeing_agents": [
-                        str(a) for a in (row.get("disagreeing_agents") or []) if a
+                        str(a)
+                        for a in (
+                            row.get("disagreeing_agents")
+                            if isinstance(row.get("disagreeing_agents"), list)
+                            else []
+                        )
+                        if a
                     ],
                 }
             )
@@ -3770,7 +3776,7 @@ def _normalise_llm_spec(raw: dict[str, Any], *, heur: dict[str, Any]) -> dict[st
         out["open_blockers"] = [
             _clean(b, 220) for b in raw["open_blockers"] if isinstance(b, str)
         ][:6]
-    if raw.get("insight_snapshot"):
+    if isinstance(raw.get("insight_snapshot"), str) and raw["insight_snapshot"].strip():
         snap = _soften_invest(_clean(raw["insight_snapshot"], 400))
         if out.get("open_blockers") and "blocker" not in snap.lower():
             snap = f"{snap} OPEN BLOCKER: {out['open_blockers'][0][:80]}"

@@ -1,4 +1,4 @@
-"""Landscape FDD findings-report PDF — visual parity with Compost Crew Latest.
+"""Landscape FDD findings-report PDF — visual parity with the findings-report style.
 
 Renders widescreen (10\" × 5.625\") pages via HTML + headless Chrome when
 available, with a reportlab canvas fallback that keeps the same page size,
@@ -537,7 +537,7 @@ def _render_executive(
             findings_rows += (
                 f'<div class="row"><div class="sev-badge {cls}">{letter}</div>'
                 f'<div><strong>{_escape(str(item.get("title") or ""))}</strong>'
-                f' — {_escape(str(item.get("observation") or "")[:180])}</div></div>'
+                f' — {_escape(str(item.get("observation") or ""))}</div></div>'
             )
     else:
         for p in all_pages:
@@ -549,7 +549,7 @@ def _render_executive(
             findings_rows += (
                 f'<div class="row"><div class="sev-badge {cls}">{letter}</div>'
                 f'<div><strong>{_escape(parsed["title"])}</strong>'
-                f' — {_escape((parsed["observation"] or "")[:180])}</div></div>'
+                f' — {_escape(parsed["observation"] or "")}</div></div>'
             )
             if findings_rows.count('class="row"') >= 6:
                 break
@@ -575,13 +575,6 @@ def _render_executive(
     """
 
 
-def _short_title(text: str, *, limit: int = 72) -> str:
-    text = (text or "").strip()
-    if len(text) <= limit:
-        return text
-    return text[: limit - 1].rstrip(" —,;:") + "…"
-
-
 def _render_finding(page: StubRenderPage, parsed: dict[str, Any]) -> str:
     sev = parsed["severity"]
     letter, _ = _SEVERITY_LETTER.get(sev, ("I", C_INFO))
@@ -589,17 +582,17 @@ def _render_finding(page: StubRenderPage, parsed: dict[str, Any]) -> str:
     refs = parsed.get("evidence") or []
     if not refs:
         refs = ["—"]
-    for ref in refs[:6]:
+    for ref in refs:
         evidence_rows += (
             f"<tr><td>{_escape(ref)}</td>"
-            f"<td>{_escape(_short_title(parsed['title'], limit=48))}</td>"
+            f"<td>{_escape(parsed['title'])}</td>"
             f"<td></td><td>Databook / exhibit store</td></tr>"
         )
     ask = parsed.get("ask") or ""
     impl = parsed.get("implication") or ""
     if ask:
         impl = (impl + " " if impl else "") + f"Ask management: {ask}"
-    head = _short_title(page.title or parsed["title"], limit=78)
+    head = (page.title or parsed["title"] or "").strip()
     return f"""
     <div class="finding-head">
       <h1 class="page-title" style="margin:0">{_escape(head)}</h1>
@@ -748,22 +741,25 @@ def _draw_wrapped(
     max_lines: int = 12,
 ) -> float:
     c.setFillColor(color)
-    c.setFont(font, size)
     words = (text or "").split()
-    lines: list[str] = []
-    cur = ""
-    for w in words:
-        trial = f"{cur} {w}".strip()
-        if c.stringWidth(trial, font, size) <= width:
-            cur = trial
-        else:
-            if cur:
-                lines.append(cur)
-            cur = w
-            if len(lines) >= max_lines:
-                break
-    if cur and len(lines) < max_lines:
-        lines.append(cur)
+    while True:
+        lines: list[str] = []
+        cur = ""
+        for w in words:
+            trial = f"{cur} {w}".strip()
+            if c.stringWidth(trial, font, size) <= width:
+                cur = trial
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = w
+        if cur:
+            lines.append(cur)
+        if len(lines) <= max_lines or size <= 6:
+            break
+        leading *= (size - 0.5) / size
+        size -= 0.5
+    c.setFont(font, size)
     for i, ln in enumerate(lines):
         c.drawString(x, y - i * leading, ln)
     return y - max(len(lines), 1) * leading
@@ -791,6 +787,18 @@ def _write_fdd_pdf_reportlab(
         c.drawRightString(
             PAGE_W - 32, 12, f"{company} - Financial & Tax Due Diligence"
         )
+
+    extra = 0  # continuation pages added so far
+
+    def room_for(y: float, n: int) -> float:
+        """Carry on overleaf rather than leave lines out."""
+        nonlocal extra
+        if y >= 66:
+            return y
+        footer(n + extra)
+        c.showPage()
+        extra += 1
+        return PAGE_H - 40
 
     if not pages:
         c.setFillColor(C_TITLE_DARK)
@@ -827,8 +835,11 @@ def _write_fdd_pdf_reportlab(
         else:
             c.setFillColor(C_TITLE)
             c.setFont("Times-Bold", 16)
-            c.drawString(32, PAGE_H - 40, (page.title or "")[:90])
-            y = PAGE_H - 62
+            below = _draw_wrapped(
+                c, page.title or "", 32, PAGE_H - 40, width=PAGE_W - 64, font="Times-Bold",
+                size=16, leading=18, color=C_TITLE, max_lines=2,
+            )
+            y = min(PAGE_H - 62, below - 4)
             parsed = _parse_finding(page) if role == "finding" else None
             if parsed:
                 letter, color = _SEVERITY_LETTER.get(
@@ -903,8 +914,8 @@ def _write_fdd_pdf_reportlab(
                 refs = parsed.get("evidence") or ["—"]
                 c.setFillColor(C_BODY)
                 c.setFont("Helvetica", 7.5)
-                c.drawString(40, 32, str(refs[0])[:28])
-                c.drawString(160, 32, parsed["title"][:40])
+                _draw_wrapped(c, str(refs[0]), 40, 32, width=110, size=7.5, leading=8, max_lines=1)
+                _draw_wrapped(c, parsed["title"], 160, 32, width=230, size=7.5, leading=8, max_lines=1)
                 c.drawString(520, 32, "Databook / exhibit store")
             elif role == "executive":
                 counts = _severity_counts_from_pages(pages)
@@ -925,7 +936,8 @@ def _write_fdd_pdf_reportlab(
                     c.drawString(x + 12, y - 5, f"{counts.get(key, 0)} {label}")
                     x += 140
                 y -= 24
-                for ln in _plain_lines(page.body)[:12]:
+                for ln in _plain_lines(page.body):
+                    y = room_for(y, i + 1)
                     y = _draw_wrapped(
                         c,
                         "▸ " + ln.lstrip("•-* "),
@@ -937,12 +949,11 @@ def _write_fdd_pdf_reportlab(
                         max_lines=2,
                     )
                     y -= 2
-                    if y < 40:
-                        break
             else:
                 for ln in _plain_lines(page.body):
                     prefix = "▸ " if ln.startswith(("•", "-", "*")) else ""
                     text = prefix + ln.lstrip("•-* ")
+                    y = room_for(y, i + 1)
                     y = _draw_wrapped(
                         c,
                         text,
@@ -955,9 +966,7 @@ def _write_fdd_pdf_reportlab(
                         max_lines=3,
                     )
                     y -= 2
-                    if y < 40:
-                        break
-            footer(i + 1)
+            footer(i + 1 + extra)
         c.showPage()
     c.save()
 

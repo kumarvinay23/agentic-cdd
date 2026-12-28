@@ -29,6 +29,18 @@ _SOURCES_MARKER = (
     "<!-- cdd:sources - maintained by the document copilot; [n] in the text resolves here -->"
 )
 _ZWSP = re.compile(r"[\u200b\u200c\u200d\ufeff\u00ad]+")
+
+
+def _as_list(value: Any) -> list[Any]:
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def _as_str_list(value: Any) -> list[str]:
+    if isinstance(value, str) and value.strip():
+        return [value.strip()]
+    return [item.strip() for item in _as_list(value) if isinstance(item, str) and item.strip()]
+
+
 _PDF_BULLETS = re.compile(r"[■▪●◆□◦•‣\x7f]+")
 _HEADER_LINE = re.compile(r"(?m)^\s*#{1,6}\s*\S+\s*$")
 
@@ -469,7 +481,7 @@ def _extract_owned_vs_licensed(
         if len(rows) >= 10:
             break
 
-    for p in (legacy.get("patents") or [])[:6]:
+    for p in _as_list(legacy.get("patents"))[:6]:
         if isinstance(p, str) and p.strip() and "no patent" not in p.lower():
             _add(
                 asset=p.strip(),
@@ -480,7 +492,7 @@ def _extract_owned_vs_licensed(
                 verified="Partial — legacy patent metric; confirm on register",
                 evidence=p.strip(),
             )
-    for c in (legacy.get("core_tech") or [])[:6]:
+    for c in _as_list(legacy.get("core_tech"))[:6]:
         if isinstance(c, str) and c.strip() and "no core" not in c.lower():
             cls = "vendor_dependency" if _VENDOR_CUE.search(c) else "licensed_technology"
             if _OWNED_CUE.search(c) or re.search(r"(?i)MoveOS|in[- ]house|proprietary", c):
@@ -659,7 +671,7 @@ def _reconcile_ip_advantage(
     claims: list[str] = []
     if isinstance(competitive_spec, dict):
         for key in ("claimed_advantages", "advantage_tests", "moat_signals", "differentiators"):
-            for row in competitive_spec.get(key) or []:
+            for row in _as_list(competitive_spec.get(key)):
                 if isinstance(row, dict):
                     text = str(row.get("claim") or row.get("advantage") or row.get("signal") or "")
                 elif isinstance(row, str):
@@ -741,7 +753,7 @@ def _legacy_dual_write(
     for o in ownership:
         if isinstance(o, dict) and o.get("classification") == "owned_ip" and _is_filled(o.get("asset")):
             patents.append(_clean(o["asset"], 180))
-    for p in (legacy.get("patents") or [])[:4]:
+    for p in _as_list(legacy.get("patents"))[:4]:
         if isinstance(p, str) and p.strip() and p not in patents:
             patents.append(_clean(p, 180))
 
@@ -757,7 +769,7 @@ def _legacy_dual_write(
                 f"{t.get('category')}: {_clean(t.get('system_or_method'), 120)}"
             )
     # Keep legacy core_tech only when it still maps to an applies=Yes category.
-    for c in (legacy.get("core_tech") or [])[:4]:
+    for c in _as_list(legacy.get("core_tech"))[:4]:
         if not isinstance(c, str) or not c.strip() or c in core:
             continue
         label = c.split(":", 1)[0].strip().lower()
@@ -772,7 +784,7 @@ def _legacy_dual_write(
             )
     # Skip boilerplate / prior dual-write notes that are just the rule strings.
     _rule_blob = " ".join((_TECH_NE_IP_RULE, _OWN_RULE, _COC_RULE, _FITNESS_RULE, _COST_RULE))
-    for n in (legacy.get("architecture_notes") or [])[:3]:
+    for n in _as_list(legacy.get("architecture_notes"))[:3]:
         if not isinstance(n, str) or not n.strip():
             continue
         if n.strip() in _rule_blob or n.strip() in notes:
@@ -1076,7 +1088,7 @@ def _ip_evidence_qa(
         "finding": (
             (
                 f"Competitive Differentiation prior present; "
-                f"{len(reconcile.get('contradicted') or [])} contradiction(s)"
+                f"{len(_as_list(reconcile.get('contradicted')))} contradiction(s)"
             )
             if comp_present
             else (
@@ -1285,7 +1297,7 @@ def _quality_reliance(
         and _is_filled(u.get("cost"))
         and not str(u.get("cost")).startswith("Information")
     )
-    contradictions = len(reconcile.get("contradicted") or [])
+    contradictions = len(_as_list(reconcile.get("contradicted")))
 
     if applies >= 1 and (verified >= 1 or owned >= 1 or fitness_ok >= 2):
         reliance = "READY" if verified >= 1 and coc_known >= 1 else "LIMITED"
@@ -1332,7 +1344,7 @@ def _heuristic_ip_and_technology_spec(
     # Only fold register-style patent lines back into the corpus — never
     # re-inject prior core_tech / architecture notes (they pollute the map).
     extra = ""
-    for item in (legacy.get("patents") or [])[:6]:
+    for item in _as_list(legacy.get("patents"))[:6]:
         if isinstance(item, str) and item.strip():
             extra += "\n" + item.strip()
     corpus_full = (corpus or "") + extra
@@ -1387,7 +1399,7 @@ def _heuristic_ip_and_technology_spec(
         f"IP & Technology for {company}",
         f"{applies_n} run-category(ies) mapped",
         f"{verified_n} register-verified right(s)",
-        f"{len(reconcile.get('contradicted') or [])} IP-advantage contradiction(s)",
+        f"{len(_as_list(reconcile.get('contradicted')))} IP-advantage contradiction(s)",
         f"{sum(1 for r in cyber if r.get('status') == 'CLOSED')} cyber checklist CLOSED",
     ]
 
@@ -1462,8 +1474,8 @@ def _llm_ip_and_technology_spec(
         claim_blob = (
             "\nOTHER_AGENT_IP_CLAIMS (evidence or contradict):\n"
             + str({
-                "claimed_advantages": (competitive_spec.get("claimed_advantages") or [])[:4],
-                "moat_signals": (competitive_spec.get("moat_signals") or [])[:4],
+                "claimed_advantages": _as_list(competitive_spec.get("claimed_advantages"))[:4],
+                "moat_signals": _as_list(competitive_spec.get("moat_signals"))[:4],
             })[:3_000]
             + "\n"
         )
@@ -1486,7 +1498,8 @@ def _llm_ip_and_technology_spec(
         "moat_verdict, source}],\n"
         "omitted_software_metrics: [{metric, treatment (OMITTED|RETAINED), reason, source}],\n"
         "upgrade_costs: [{item, cost, when_required, plan_dependency, source, notes}],\n"
-        "ip_advantage_reconcile: {other_agent_claims, evidenced, contradicted, notes, source},\n"
+        "ip_advantage_reconcile: {other_agent_claims: [string], evidenced: [string], "
+        "contradicted: [string], notes, source},\n"
         "ip_evidence_qa: [{check, status (PASS|FAIL), finding, action}] — include "
         "asset_map_classification, register_assignment_verify, licence_coc_transfer, "
         "cyber_restore_checklist, moat_test_discipline, replacement_cost_schedule, "
@@ -1607,9 +1620,11 @@ def _normalise_llm_spec(
     )
     llm_rec = llm.get("ip_advantage_reconcile") if isinstance(llm.get("ip_advantage_reconcile"), dict) else {}
     for key in ("evidenced", "contradicted", "other_agent_claims"):
-        for item in (llm_rec.get(key) or []):
-            if isinstance(item, str) and item not in reconcile[key]:
-                reconcile[key].append(item)
+        bucket = reconcile.get(key) if isinstance(reconcile.get(key), list) else []
+        reconcile[key] = bucket
+        for item in _as_str_list(llm_rec.get(key)):
+            if item not in bucket:
+                bucket.append(item)
     llm["ip_advantage_reconcile"] = reconcile
 
     patents, core, notes = _legacy_dual_write(ownership, tech_map, fitness, legacy)
@@ -1949,22 +1964,19 @@ def render_ip_and_technology_markdown(
             [
                 "Other-agent claims",
                 "; ".join(
-                    _clean(c, 100) for c in (reconcile.get("other_agent_claims") or [])[:4]
-                    if isinstance(c, str)
+                    _clean(c, 100) for c in _as_str_list(reconcile.get("other_agent_claims"))[:4]
                 ) or "None found",
             ],
             [
                 "Evidenced here",
                 "; ".join(
-                    _clean(c, 120) for c in (reconcile.get("evidenced") or [])[:3]
-                    if isinstance(c, str)
+                    _clean(c, 120) for c in _as_str_list(reconcile.get("evidenced"))[:3]
                 ) or "—",
             ],
             [
                 "Contradicted here",
                 "; ".join(
-                    _clean(c, 120) for c in (reconcile.get("contradicted") or [])[:3]
-                    if isinstance(c, str)
+                    _clean(c, 120) for c in _as_str_list(reconcile.get("contradicted"))[:3]
                 ) or "—",
             ],
             ["Notes", _clean(reconcile.get("notes"), 280)],

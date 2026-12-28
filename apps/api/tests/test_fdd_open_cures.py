@@ -54,7 +54,7 @@ def test_lease_requests_drop_wrong_period_ebitda() -> None:
     defaulted = _lease_request_hints(
         ["R01: Reconcile ebitda FY2027 (wrong period)"]
     )
-    assert defaulted and "lease" in defaulted[0].lower()
+    assert defaulted == []
 
 
 def test_plan_bs_leases_obs_exclude_wrong_period() -> None:

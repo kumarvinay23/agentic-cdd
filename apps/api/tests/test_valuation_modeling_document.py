@@ -330,3 +330,58 @@ def test_dcf_supported_with_cash_flow_bridge() -> None:
     assert heur.get("reliance_verdict") in {"READY", "LIMITED"}
     if any(r.get("status") == "FAIL" for r in qa.values()):
         assert heur.get("reliance_verdict") != "READY"
+
+
+def test_normalise_accepts_string_arithmetic_fields() -> None:
+    from agetic_cdd_api.agent_document_valuation_modeling import (
+        _heuristic_valuation_modeling_spec,
+        _normalise_llm_spec,
+        render_valuation_modeling_markdown,
+    )
+
+    heur = _heuristic_valuation_modeling_spec(
+        company="Test3",
+        corpus=_val_corpus(),
+        sources=["13_Valuation_Retention_Comparable_Analysis.pdf"],
+        legacy_spec=_legacy(),
+        trading_comps=_trading_comps(),
+        precedent_transactions=_precedents(),
+        cash_flow_spec=_cash_flow_ready(),
+    )
+    out = _normalise_llm_spec(
+        {
+            "earnings_basis": heur.get("earnings_basis"),
+            "comparable_companies": heur.get("comparable_companies"),
+            "comps_summary": {
+                **(heur.get("comps_summary") or {}),
+                "arithmetic": "pass",
+                "median_multiple": "1.8",
+            },
+            "precedent_transactions": heur.get("precedent_transactions"),
+            "precedents_summary": {
+                **(heur.get("precedents_summary") or {}),
+                "arithmetic": "fail",
+            },
+            "dcf_view": {
+                **(heur.get("dcf_view") or {}),
+                "arithmetic": "unchecked",
+                "implied_share_price_inr": "43.1",
+                "enterprise_value_usd_b": "2.55",
+                "discount_rate_pct": "9.0",
+            },
+            "method_reconciliation": heur.get("method_reconciliation"),
+            "insight_snapshot": heur.get("insight_snapshot"),
+        },
+        heur=heur,
+        sources=["13_Valuation_Retention_Comparable_Analysis.pdf"],
+        legacy=_legacy(),
+        company="Test3",
+    )
+    assert isinstance((out.get("comps_summary") or {}).get("arithmetic"), dict)
+    assert (out.get("comps_summary") or {}).get("arithmetic", {}).get("status") == "pass"
+    assert isinstance((out.get("precedents_summary") or {}).get("arithmetic"), dict)
+    assert isinstance((out.get("dcf_view") or {}).get("arithmetic"), dict)
+    assert isinstance((out.get("dcf_view") or {}).get("implied_share_price_inr"), float)
+    assert isinstance((out.get("comps_summary") or {}).get("median_multiple"), float)
+    md = render_valuation_modeling_markdown("Valuation Model", out, sources=["a.pdf"])
+    assert "Arithmetic" in md or "arithmetic" in md.lower() or "Valuation" in md

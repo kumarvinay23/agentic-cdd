@@ -277,6 +277,46 @@ def test_normalise_strips_recommendation() -> None:
     )
 
 
+def test_normalise_accepts_boolean_reconcile_lists() -> None:
+    from agetic_cdd_api.agent_document_ip_and_technology import _normalise_llm_spec
+
+    llm = _normalise_llm_spec(
+        {
+            "technology_map": [
+                {"category": "billing", "applies": "Yes", "system_or_method": "SAP"}
+            ],
+            "ownership_separation": [
+                {
+                    "asset": "Patent X",
+                    "classification": "owned_ip",
+                    "register_verified": "No — assertion only",
+                    "evidence": "company says so",
+                }
+            ],
+            "change_of_control": [{"asset": "SAP", "transfers_on_coc": "Unknown"}],
+            "system_fitness": [{"system": "SAP", "dimension": "capacity", "assessment": "ok"}],
+            "upgrade_costs": [{"item": "CRM upgrade", "cost": "INR 12 Cr"}],
+            "ip_advantage_reconcile": {
+                "evidenced": True,
+                "contradicted": False,
+                "other_agent_claims": True,
+                "notes": "bools from LLM",
+            },
+        },
+        sources=["a.pdf"],
+        legacy_spec={"patents": True, "core_tech": False, "architecture_notes": True},
+        corpus=_ip_corpus(),
+        competitive_spec={
+            "claimed_advantages": True,
+            "moat_signals": False,
+        },
+    )
+    reconcile = llm.get("ip_advantage_reconcile") or {}
+    assert isinstance(reconcile.get("evidenced"), list)
+    assert isinstance(reconcile.get("contradicted"), list)
+    assert isinstance(reconcile.get("other_agent_claims"), list)
+
+
 def test_render_agent_document_ip_and_technology() -> None:
     output = {
         "agentName": "IP & Technology",

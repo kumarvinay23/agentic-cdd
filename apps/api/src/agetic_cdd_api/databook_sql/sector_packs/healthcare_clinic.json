@@ -1,0 +1,47 @@
+{
+ "pack_id": "healthcare_clinic",
+ "recipes": [
+  {
+   "id": "CMP-HC-PAYER-EXPOSURE",
+   "kinds": ["implication", "comparison"],
+   "inputs": ["largest_payer_share", "revenue"],
+   "outputs": [
+    {"name": "exposed_revenue", "expr": "largest_payer_share * revenue", "unit": "LAST"},
+    {"name": "other_payers_share", "expr": "1 - largest_payer_share", "unit": "PERCENT"}
+   ],
+   "note": "Payer mix: revenue that depends on the largest payer, and the share left with the other payers."
+  }
+ ],
+ "comparisons": [
+  {"schedule_id": "FDD-07", "id": "FDD-07.hc_payer_exposure", "recipe": "CMP-HC-PAYER-EXPOSURE", "kind": "implication", "select": "CONCEPTS_LATEST", "concepts": [{"concept": "sec.hc.payer_mix_pct", "dimension": "payer", "member": "LARGEST"}, "fin.pl.revenue"]},
+  {"schedule_id": "FDD-07", "id": "FDD-07.hc_payer_shift", "recipe": "CMP-CHANGE", "kind": "trend", "select": "LARGEST_MEMBER_TREND", "concept": "sec.hc.payer_mix_pct", "dimension": "payer"},
+  {"schedule_id": "FDD-07", "id": "FDD-07.hc_practitioner_concentration", "recipe": "CMP-CONC", "kind": "comparison", "select": "LARGEST_MEMBER_LATEST", "concept": "fin.pl.revenue", "dimension": "practitioner"},
+  {"schedule_id": "CDD-09", "id": "CDD-09.hc_revenue_per_visit", "recipe": "CMP-PRICE-VOLUME", "kind": "cause", "select": "RATIO_FY_LAST_TWO", "concepts": ["fin.pl.revenue", "sec.hc.patient_visits"]},
+  {"schedule_id": "CDD-10", "id": "CDD-10.hc_new_patients", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.hc.new_patients"},
+  {"schedule_id": "FDD-08", "id": "FDD-08.hc_cost_per_visit", "recipe": "CMP-PRICE-VOLUME", "kind": "cause", "select": "RATIO_FY_LAST_TWO", "concepts": ["fin.pl.cost_of_sales", "sec.hc.patient_visits"]},
+  {"schedule_id": "CDD-13", "id": "CDD-13.hc_visits", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.hc.patient_visits"},
+  {"schedule_id": "CDD-13", "id": "CDD-13.hc_revenue_per_practitioner", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.hc.revenue_per_practitioner"},
+  {"schedule_id": "CDD-13", "id": "CDD-13.hc_procedures", "recipe": "CMP-CHANGE", "kind": "trend", "select": "FY_LAST_TWO", "concept": "sec.hc.procedures"},
+  {"schedule_id": "CDD-13", "id": "CDD-13.hc_largest_practitioner_visits", "recipe": "CMP-CONC", "kind": "comparison", "select": "LARGEST_MEMBER_LATEST", "concept": "sec.hc.patient_visits", "dimension": "practitioner"}
+ ],
+ "templates": {
+  "implication": {
+   "CMP-HC-PAYER-EXPOSURE": {
+    "claim": "The largest payer holds {v:largest_payer_share} of the mix, equal to {r:exposed_revenue} of {name:revenue}, with {pct:other_payers_share} spread across other payers.",
+    "headline": "{r:exposed_revenue} of {name:revenue} rests on the largest payer",
+    "tail": "{pct:other_payers_share} sits with other payers",
+    "short": "{r:exposed_revenue} rests on one payer",
+    "weigh": "result:exposed_revenue"
+   }
+  },
+  "comparison": {
+   "CMP-HC-PAYER-EXPOSURE": {
+    "claim": "The largest payer holds {v:largest_payer_share} of the mix, equal to {r:exposed_revenue} of {name:revenue}, with {pct:other_payers_share} spread across other payers.",
+    "headline": "{r:exposed_revenue} of {name:revenue} rests on the largest payer",
+    "tail": "{pct:other_payers_share} sits with other payers",
+    "short": "{r:exposed_revenue} rests on one payer",
+    "weigh": "result:exposed_revenue"
+   }
+  }
+ }
+}

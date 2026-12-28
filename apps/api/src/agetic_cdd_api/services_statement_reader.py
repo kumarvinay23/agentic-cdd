@@ -139,7 +139,9 @@ def read_statement_grid(
         kinds = Counter(row_kind(ws_f[f"{col}{rn}"].value) for col, _ in months if cells.get(col) is not None)
         kind = kinds.most_common(1)[0][0] if has and kinds else "HEADER"
         formula = next((ws_f[f"{col}{rn}"].value for col, _ in months if cells.get(col) is not None), None)
-        if has and any(norm(lab) == w or norm(lab).startswith(w + " ") for w in onto.roles["check"]): kind = "CHECK"
+        # O2: phrase-anywhere match — labels ending in "check" must be CHECK, never SELECTED.
+        from agetic_cdd_api.services_ontology import has_phrase
+        if has and any(has_phrase(norm(lab), w) for w in onto.roles["check"]): kind = "CHECK"
         if has and kind == "LINE" and lab.endswith(":") and not any(v for v in vals if isinstance(v, (int, float))): kind = "GROUP"
         items.append(dict(rn=rn, lab=lab, cells=cells, kind=kind, formula=formula))
 
@@ -618,6 +620,16 @@ def read_room(deal, currency: str, fye_month: int = 12, scale: int = 1) -> dict[
         result["statement_ingest"] = assess_statement_series_ingest(deal, result).as_dict()
     except Exception:
         pass
+    try:
+        from agetic_cdd_api.services_document_readers import read_typed_room
+        from agetic_cdd_api.services_record_insights import generate_record_insights
+
+        result["typed_reads"] = read_typed_room(deal, currency=currency)
+        result["record_insights"] = [
+            item.insight_id for item in generate_record_insights(deal_id, store=True)
+        ]
+    except Exception as exc:  # noqa: BLE001 - typed reads must not drop the statement result
+        result["typed_reads"] = {"error": " ".join(str(exc).split())[:240]}
     return result
 
 
@@ -769,7 +781,8 @@ def is_fin_typed_workbook(row: dict[str, Any] | None) -> bool:
     """True when the register typed the file as a financial statement pack (FIN_*).
 
     Gate 5: these packs must be read even when the filename is opaque
-    (e.g. ``Umoja_Pack_v3.xlsx``), so Gates 2–4 can fill Financial history.
+    (e.g. a deal-named workbook without FIN_ in the stem), so Gates 2–4 can
+    fill Financial history.
     """
     doc_type = str((row or {}).get("doc_type") or "").strip()
     return doc_type.startswith("FIN_")

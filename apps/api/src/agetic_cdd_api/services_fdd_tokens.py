@@ -253,7 +253,8 @@ def format_pptx_money(
     # Always compute k-units for prose branching; table uses display_scale directly.
     as_display = _to_scale(raw, from_scale=store_scale, to_scale=disp)
     if not prose:
-        if disp == "k" and abs(as_display) >= 1:
+        # A9 — $k tables always show whole thousands (0.65 / 0.04 must not ship).
+        if disp == "k":
             as_display = float(
                 Decimal(str(as_display)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
             )
@@ -653,6 +654,7 @@ _PERIOD_LABEL_RE = re.compile(
     r"|\bPhase\s+\d+\b"  # "Phase 5" in status notes
     r"|\bM[1-9](?:\s*[–-]\s*M[1-9])?\b"  # M4 or M1–M9
     r"|\bv\d+\b"  # version stamps
+    r"|\bslide\s+\d+\b"  # resolved slide citations, e.g. slide 048
 )
 
 

@@ -239,11 +239,12 @@ def build_management_to_diligence_walk(
                 adjustment_id=row.adjustment_id,
             )
         )
+    residual = round(float(diligence_adj) - running, 10)
     steps.append(
         QoeWalkStep(
             step_id="dil_adj",
             label="Diligence adjusted EBITDA",
-            amount=round(float(diligence_adj) - running, 10),
+            amount=float(diligence_adj) if abs(residual) <= 1e-9 else residual,
             running_total=float(diligence_adj),
         )
     )
@@ -421,10 +422,18 @@ def recompute_qoe(doc: QoeWorkbookDoc) -> QoeWorkbookDoc:
         if row.treatment != "sensitivity":
             continue
         amt = _diligence_amount(row)
+        label = str(row.label or "").strip()
+        # A4 — never ship the free-text upside label that misstates arithmetic.
+        if re.search(r"(?i)cost step-ups treated as one-off", label):
+            label = (
+                f"Upside: add-backs {abs(float(amt)):.4g}"
+                if amt
+                else "Upside: evidenced cost add-backs"
+            )
         sens.append(
             QoeSensitivityItem(
                 sensitivity_id=row.adjustment_id,
-                label=row.label,
+                label=label,
                 amount=amt,
                 direction="upside" if amt >= 0 else "downside",
                 evidence_status=row.evidence_status,  # type: ignore[arg-type]
@@ -1161,7 +1170,7 @@ def propose_register_from_extract(
                 adjustment_id="ADJ-04",
                 event_key=f"business-development:{year}",
                 period=period,
-                label=biz_dev_label[:48],
+                label=biz_dev_label,
                 category="non_recurring",
                 proposed_by="diligence",
                 management_amount=0.0,
@@ -1202,19 +1211,125 @@ def propose_register_from_extract(
         )
     )
 
+    # B6 — grant / service income and accrual movement candidates (never silent).
+    grant_amt, grant_id = _extract_caption_amount(
+        rows,
+        captions=(
+            "Grant income",
+            "Grant revenue",
+            "Other grant",
+            "Service income",
+            "Municipal grant",
+        ),
+        year=year,
+        target_scale=target_scale,
+    )
+    register.append(
+        AdjustmentRow(
+            adjustment_id="ADJ-06",
+            event_key=f"grant-service-income:{year}",
+            period=period,
+            label="Grant / service income trace",
+            category="non_recurring",
+            proposed_by="diligence",
+            # Diligence stays nil until agreement-traced; amount lives in rationale.
+            management_amount=0.0,
+            diligence_amount=0.0,
+            amount=0.0,
+            treatment="pending",
+            evidence_status="supported" if grant_amt is not None else "pending",
+            source_fact_ids=[grant_id] if grant_id else [],
+            rationale=(
+                f"Grant/service income {abs(float(grant_amt)):.4g} {target_scale} "
+                "— pending agreement trace and award-period check."
+                if grant_amt is not None
+                else "Pending: trace grant / service income to the award agreement."
+            ),
+            recurring_status="uncertain",
+            cash_impact="cash",
+            origin=["library"],
+            reviewer_decision="pending",
+        )
+    )
+    payroll_liab, _ = _extract_caption_amount(
+        rows,
+        captions=("Payroll liabilities", "Accrued payroll", "Payroll payable"),
+        year=year,
+        target_scale=target_scale,
+    )
+    accrued_exp, _ = _extract_caption_amount(
+        rows,
+        captions=("Accrued expenses", "Accrued expense", "Other accruals"),
+        year=year,
+        target_scale=target_scale,
+    )
+    register.append(
+        AdjustmentRow(
+            adjustment_id="ADJ-07",
+            event_key=f"accrual-movements:{year}",
+            period=period,
+            label="Accrual movements (payroll / expenses)",
+            category="normalisation",
+            proposed_by="diligence",
+            management_amount=None,
+            diligence_amount=0.0,
+            amount=0.0,
+            treatment="pending",
+            evidence_status=(
+                "supported"
+                if payroll_liab is not None or accrued_exp is not None
+                else "pending"
+            ),
+            rationale=(
+                (
+                    "Accrual candidates from BS: "
+                    + ", ".join(
+                        [
+                            *(
+                                [
+                                    f"payroll liabilities {abs(float(payroll_liab)):.4g}"
+                                ]
+                                if payroll_liab is not None
+                                else []
+                            ),
+                            *(
+                                [
+                                    f"accrued expenses {abs(float(accrued_exp)):.4g}"
+                                ]
+                                if accrued_exp is not None
+                                else []
+                            ),
+                        ]
+                    )
+                )
+                if payroll_liab is not None or accrued_exp is not None
+                else "Request Dec→Jul payroll liabilities and accrued expenses roll-forward."
+            ),
+            recurring_status="uncertain",
+            cash_impact="non_cash",
+            origin=["library"],
+            reviewer_decision="pending",
+        )
+    )
+
     upside = 0.0
+    upside_bits: list[str] = []
     if fees_step is not None and fees_step > 0:
         upside += fees_step
+        upside_bits.append(f"professional fees {fees_step:.4g}")
     if biz_dev is not None and abs(float(biz_dev)) > 0:
-        # Treat evidenced BD as potential one-off upside until nature is confirmed.
+        # A4 — upside adds full evidenced BD spend (not only the increase).
         upside += abs(float(biz_dev))
+        upside_bits.append(f"business development {abs(float(biz_dev)):.4g}")
     if upside > 1e-12:
+        # Label generated from components — never free-text that misstates arithmetic.
+        label = "Upside: " + " + ".join(upside_bits) + " added back"
         register.append(
             AdjustmentRow(
                 adjustment_id="S-02",
                 event_key=f"sensitivity:cost-stepups-oneoff:{year}",
                 period=period,
-                label="Upside: cost step-ups treated as one-off",
+                label=label,
                 category="sensitivity",
                 proposed_by="diligence",
                 management_amount=None,
@@ -1222,7 +1337,11 @@ def propose_register_from_extract(
                 amount=upside,
                 treatment="sensitivity",
                 evidence_status="pending",
-                rationale="Seller case — professional-fee step-up and BD as one-off",
+                rationale=(
+                    "Seller case — "
+                    + " + ".join(upside_bits)
+                    + " treated as add-backs pending evidence"
+                ),
                 recurring_status="uncertain",
                 cash_impact="cash",
                 origin=["diligence"],
@@ -1386,6 +1505,54 @@ def build_qoe_from_facts(
     return recompute_qoe(doc)
 
 
+def _refresh_library_candidates(
+    existing: QoeWorkbookDoc,
+    *,
+    deal_slug: str,
+) -> QoeWorkbookDoc:
+    """B6 / A4 — merge newly proposed library ADJs into a stale register.
+
+    Keeps reviewer decisions on known rows; adds missing ADJ-06/07 etc.; refreshes
+    free-text sensitivity labels that misstate arithmetic.
+    """
+    year = None
+    try:
+        m = re.search(r"(20\d{2})", str(existing.period or ""))
+        year = int(m.group(1)) if m else None
+    except Exception:
+        year = None
+    year = year or 2025
+    period = str(existing.period or f"FY{year}")
+    proposed, _meta, _notes = propose_register_from_extract(
+        deal_slug,
+        year=year,
+        period=period,
+        target_scale=str(existing.scale or "M"),
+        ebitda_fact=getattr(existing, "adjusted_ebitda_diligence", None),
+    )
+    by_id = {r.adjustment_id: r for r in existing.register_rows}
+    for row in proposed:
+        prior = by_id.get(row.adjustment_id)
+        if prior is None:
+            by_id[row.adjustment_id] = row
+            continue
+        # Refresh stale free-text upside labels; keep reviewer decision.
+        patch: dict[str, Any] = {}
+        if re.search(
+            r"(?i)cost step-ups treated as one-off", str(prior.label or "")
+        ) and row.label:
+            patch["label"] = row.label
+            patch["rationale"] = row.rationale or prior.rationale
+            if row.diligence_amount is not None:
+                patch["diligence_amount"] = row.diligence_amount
+                patch["amount"] = row.amount
+        if patch:
+            by_id[row.adjustment_id] = prior.model_copy(update=patch)
+    return recompute_qoe(
+        existing.model_copy(update={"register_rows": list(by_id.values())})
+    )
+
+
 def build_qoe_workbook(
     deal_slug: str,
     run_id: str,
@@ -1399,7 +1566,11 @@ def build_qoe_workbook(
     else:
         existing = load_qoe_workbook(deal_slug, run_id)
         if existing is not None and existing.register_rows:
-            doc = recompute_qoe(existing)
+            # Always refresh library candidates + sanitize labels on rebuild.
+            try:
+                doc = _refresh_library_candidates(existing, deal_slug=deal_slug)
+            except Exception:
+                doc = recompute_qoe(existing)
         else:
             doc = build_qoe_from_facts(deal_slug, run_id)
     doc = save_qoe_workbook(doc)

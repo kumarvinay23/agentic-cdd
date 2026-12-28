@@ -23,6 +23,20 @@ from agetic_cdd_api.agent_document_deal_context import (
 from agetic_cdd_api.models import Deal
 
 _COMPUTED = "(COMPUTED FACTS)"
+_LIST_KEYS = {
+    "material_topics",
+    "product_vs_footprint",
+    "measured_metrics",
+    "workforce_safety",
+    "consequences",
+    "questions",
+}
+
+
+def _as_list(value: Any) -> list[Any]:
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
 _NA = "N/A (data room did not provide it)"
 _SOURCES_MARKER = (
     "<!-- cdd:sources - maintained by the document copilot; [n] in the text resolves here -->"
@@ -1121,8 +1135,8 @@ def _esg_regulatory_cross_check(
             esg_permit_cues.append(_clean(row.get("topic") or blob, 80))
 
     if present:
-        permits = regulatory_spec.get("permit_register") or []
-        obligations = regulatory_spec.get("obligations") or []
+        permits = _as_list(regulatory_spec.get("permit_register"))
+        obligations = _as_list(regulatory_spec.get("obligations"))
         reg_topics = []
         for p in permits:
             if isinstance(p, dict) and p.get("identifier"):
@@ -1690,8 +1704,16 @@ def _normalise_llm_spec(
         "reliance_verdict",
         "quality_reliance_rationale",
     ):
-        if key in llm and llm[key]:
-            out[key] = llm[key]
+        if key not in llm or not llm[key]:
+            continue
+        if key in _LIST_KEYS and not isinstance(llm[key], list):
+            continue
+        out[key] = llm[key]
+    for key in _LIST_KEYS:
+        if key == "questions":
+            continue
+        if not isinstance(out.get(key), list):
+            out[key] = _as_list(heur.get(key))
     # Guard: strip inferred env metrics that cite revenue/site count
     cleaned_metrics = []
     for m in out.get("measured_metrics") or []:

@@ -6,6 +6,7 @@ Evidence / page number. Numbers still come from callers (exhibit-bound later).
 
 from __future__ import annotations
 
+import importlib.util
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -52,6 +53,36 @@ _FOOTER_TOP = Inches(6.90)
 _SOURCE_W = Inches(10.60)
 _EVIDENCE_L = Inches(11.30)
 _PAGE_L = Inches(12.40)
+_EMU_PER_PT = 12700
+_INSET_W_PT = 14.4
+_INSET_H_PT = 7.2
+
+
+def _load_fit():
+    """The text measurement both deck renderers share (tools/cdd-report-builder)."""
+    path = Path(__file__).resolve().parents[4] / "tools" / "cdd-report-builder" / "scripts" / "lib" / "fit.py"
+    spec = importlib.util.spec_from_file_location("agetic_deck_fit", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_FIT = _load_fit()
+
+
+def _layout_policy() -> dict[str, Any]:
+    from agetic_cdd_api.services_composer import layout_policy
+
+    return layout_policy()
+
+
+def _fit_pt(text: str, width, height, size_pt: float, min_pt: float, *, bold: bool = False) -> tuple[float, bool]:
+    """Largest size from ``size_pt`` down to ``min_pt`` at which the whole text sits in the box."""
+    size, ok, _need = _FIT.fit_size(
+        [(text, bold)], int(width) / _EMU_PER_PT - _INSET_W_PT, int(height) / _EMU_PER_PT,
+        size_pt, min_pt, space_after_pt=0, family="arial",
+    )
+    return size, ok
 
 
 def _set_run_font(
@@ -112,41 +143,6 @@ def _add_textbox(
     return box
 
 
-def _add_multiline(
-    slide,
-    left,
-    top,
-    width,
-    height,
-    lines: Sequence[str],
-    *,
-    size_pt: float = 9,
-    bold_first: bool = False,
-    color: RGBColor | None = None,
-    bullet: bool = True,
-) -> None:
-    box = slide.shapes.add_textbox(left, top, width, height)
-    tf = box.text_frame
-    tf.word_wrap = True
-    for i, raw in enumerate(lines):
-        line = (raw or "").strip()
-        if not line:
-            continue
-        p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
-        p.alignment = PP_ALIGN.LEFT
-        p.space_after = Pt(4)
-        run = p.add_run()
-        run.text = f"• {line}" if bullet and not line.startswith(("•", "-", "*")) else line.lstrip("•-* ").strip() if bullet else line
-        if bullet and line.startswith(("•", "-", "*")):
-            run.text = "• " + line.lstrip("•-* ").strip()
-        _set_run_font(
-            run,
-            size_pt=size_pt,
-            bold=bold_first and i == 0,
-            color=color or _COLOR_NAVY,
-        )
-
-
 def _solid_fill(shape, color: RGBColor) -> None:
     shape.fill.solid()
     shape.fill.fore_color.rgb = color
@@ -197,22 +193,30 @@ def _chrome_header(slide, spec: SlideSpec, chrome: PptxChrome) -> None:
             _CONTENT_W,
             Inches(0.80),
             spec.headline,
-            size_pt=18,
+            size_pt=_fit_pt(spec.headline, _CONTENT_W, Inches(0.80), 18, 12, bold=True)[0],
             bold=True,
             color=_COLOR_NAVY,
         )
 
 
 def _chrome_footer(slide, spec: SlideSpec) -> None:
+    line = ""
     if spec.source:
+        line = spec.source if spec.source.lower().startswith("source") else f"Source: {spec.source}"
+    if spec.method_footer:
+        line = " ".join([line.rstrip(".") + "." if line else "", *spec.method_footer]).strip()
+    if line:
+        size, fits = _fit_pt(line, _SOURCE_W, Inches(0.42), 7, 6)
+        if not fits:
+            line = f"Source and method: {str(_layout_policy().get('see_notes') or '').lower()}"
         _add_textbox(
             slide,
             _MARGIN_L,
             _FOOTER_TOP,
             _SOURCE_W,
             Inches(0.42),
-            spec.source if spec.source.lower().startswith("source") else f"Source: {spec.source}",
-            size_pt=7,
+            line,
+            size_pt=size,
             bold=False,
             color=_COLOR_MUTED,
         )
@@ -294,6 +298,23 @@ def _add_table_title(
     return next_top
 
 
+def _column_shares(cells: list[list[str]], n_cols: int) -> list[float]:
+    lengths = [max(6, min(60, max((len(row[j]) for row in cells if j < len(row)), default=6))) ** 0.8 for j in range(n_cols)]
+    return [length / sum(lengths) for length in lengths]
+
+
+def _table_height_pt(cells: list[list[str]], widths, size: float) -> float:
+    total = 0.0
+    for row in cells:
+        lines = max(
+            (_FIT.wrap_lines(value, int(widths[j]) / _EMU_PER_PT - _INSET_W_PT, size, family="arial")
+             for j, value in enumerate(row) if value),
+            default=1,
+        )
+        total += lines * size * _FIT.LINE_SPACING + _INSET_H_PT
+    return total
+
+
 def _add_table(
     slide,
     table: SlideTable,
@@ -314,6 +335,16 @@ def _add_table(
     # Prefer compact row heights.
     for ri in range(n_rows):
         tbl.rows[ri].height = int(height / max(n_rows, 1))
+    cells = [[str(value) for value in row] for row in ([headers] if headers else []) + rows]
+    room = (int(_FOOTER_TOP) - int(top)) / _EMU_PER_PT
+    size = 8.0
+    widths = [tbl.columns[j].width for j in range(n_cols)]
+    if _table_height_pt(cells, widths, size) > room:
+        widths = [int(int(width) * share) for share in _column_shares(cells, n_cols)]
+        for j, column_width in enumerate(widths):
+            tbl.columns[j].width = column_width
+        while size > 6 and _table_height_pt(cells, widths, size) > room:
+            size -= 0.5
     start_data = 0
     if headers:
         for ci, h in enumerate(headers[:n_cols]):
@@ -321,7 +352,7 @@ def _add_table(
             cell.text = str(h)
             for p in cell.text_frame.paragraphs:
                 for run in p.runs:
-                    _set_run_font(run, size_pt=8, bold=True, color=_COLOR_NAVY)
+                    _set_run_font(run, size_pt=size, bold=True, color=_COLOR_NAVY)
         start_data = 1
     for ri, row in enumerate(rows):
         for ci in range(n_cols):
@@ -330,12 +361,74 @@ def _add_table(
             cell.text = str(val)
             for p in cell.text_frame.paragraphs:
                 for run in p.runs:
-                    _set_run_font(run, size_pt=8, bold=ci == 0, color=_COLOR_NAVY)
+                    _set_run_font(run, size_pt=size, bold=ci == 0, color=_COLOR_NAVY)
     return shape
+
+
+def _bare(line: str) -> str:
+    return (line or "").strip().lstrip("•-* ").strip()
+
+
+def _paragraphs(spec: SlideSpec, lines: Sequence[str]) -> list[dict[str, Any]]:
+    """Page lines as fit items: composed ones carry their label and rank, drafted ones keep their order."""
+    items = []
+    for index, line in enumerate(lines):
+        if not _bare(line):
+            continue
+        meta = spec.observation_meta.get(line) or {}
+        items.append({
+            "text": _bare(line) if meta.get("label") else f"• {_bare(line)}",
+            "label": meta.get("label") or "",
+            "rank": meta.get("rank", 100 + index),
+            "pin": bool(meta.get("pin")),
+        })
+    return items
+
+
+def _add_paragraphs(
+    slide,
+    items: list[dict[str, Any]],
+    *,
+    left,
+    top,
+    width,
+    height,
+    size_pt: float,
+    min_pt: float,
+    color: RGBColor | None = None,
+) -> None:
+    """Labelled paragraphs that fit the box; the rest are left for the notes sweep."""
+    size, kept, _moved = _FIT.fit_paragraphs(
+        items,
+        int(width) / _EMU_PER_PT - _INSET_W_PT,
+        int(height) / _EMU_PER_PT - _INSET_H_PT,
+        size_pt,
+        min_pt,
+        max_items=int(_layout_policy().get("max_paragraphs") or 6),
+        family="arial",
+    )
+    if items and not kept:
+        kept = [{"text": str(_layout_policy().get("see_notes") or ""), "label": ""}]
+        size = min_pt
+    box = slide.shapes.add_textbox(left, top, width, height)
+    tf = box.text_frame
+    tf.word_wrap = True
+    for i, item in enumerate(kept):
+        p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+        p.alignment = PP_ALIGN.LEFT
+        p.space_after = Pt(4)
+        if item.get("label"):
+            run = p.add_run()
+            run.text = f"{item['label']}: "
+            _set_run_font(run, size_pt=size, bold=True, color=_COLOR_TEAL)
+        run = p.add_run()
+        run.text = item["text"]
+        _set_run_font(run, size_pt=size, bold=False, color=color or _COLOR_NAVY)
 
 
 def _obs_panel(
     slide,
+    spec: SlideSpec,
     observations: Sequence[str],
     *,
     left,
@@ -355,20 +448,22 @@ def _obs_panel(
         bold=True,
         color=_COLOR_NAVY,
     )
+    callout_size, callout_fits = _fit_pt(callout, width, Inches(0.72) - Inches(0.10), 8, 7) if callout else (8, False)
     body_h = height - Inches(0.30)
-    if callout:
+    if callout_fits:
         body_h = height - Inches(1.15)
-    _add_multiline(
+    size_pt, min_pt = (_layout_policy().get("panel_font_pt") or [10.5, 9])[:2]
+    _add_paragraphs(
         slide,
-        left,
-        top + Inches(0.30),
-        width,
-        body_h,
-        list(observations)[:10],
-        size_pt=9,
-        bullet=True,
+        _paragraphs(spec, observations),
+        left=left,
+        top=top + Inches(0.30),
+        width=width,
+        height=body_h,
+        size_pt=size_pt,
+        min_pt=min_pt,
     )
-    if callout:
+    if callout_fits:
         call = slide.shapes.add_shape(
             MSO_SHAPE.RECTANGLE,
             left,
@@ -382,7 +477,7 @@ def _obs_panel(
         p = tf.paragraphs[0]
         run = p.add_run()
         run.text = callout
-        _set_run_font(run, size_pt=8, bold=False, color=_COLOR_NAVY)
+        _set_run_font(run, size_pt=callout_size, bold=False, color=_COLOR_NAVY)
 
 
 def _layout_cover(slide, spec: SlideSpec) -> None:
@@ -452,7 +547,8 @@ def _layout_toc(slide, spec: SlideSpec, chrome: PptxChrome) -> None:
     _chrome_header(slide, spec, chrome)
     entries = list(spec.toc_entries or [])
     y = Inches(1.50)
-    for entry in entries[:12]:
+    step = min(Inches(0.42), int(Inches(5.20) / max(len(entries), 1)))
+    for entry in entries:
         _add_textbox(
             slide,
             _MARGIN_L,
@@ -487,7 +583,7 @@ def _layout_toc(slide, spec: SlideSpec, chrome: PptxChrome) -> None:
             color=_COLOR_MUTED,
             align=PP_ALIGN.RIGHT,
         )
-        y = Emu(int(y) + int(Inches(0.42)))
+        y = Emu(int(y) + int(step))
 
 
 def _layout_kpi_strip(slide, spec: SlideSpec, chrome: PptxChrome) -> None:
@@ -507,7 +603,7 @@ def _layout_kpi_strip(slide, spec: SlideSpec, chrome: PptxChrome) -> None:
                 Inches(1.72),
                 Inches(0.14),
                 tile.label,
-                size_pt=7,
+                size_pt=_fit_pt(tile.label, Inches(1.72), Inches(0.14), 7, 5.5)[0],
                 bold=False,
                 color=_COLOR_MUTED,
             )
@@ -518,7 +614,7 @@ def _layout_kpi_strip(slide, spec: SlideSpec, chrome: PptxChrome) -> None:
                 Inches(1.72),
                 Inches(0.33),
                 tile.value,
-                size_pt=16,
+                size_pt=_fit_pt(tile.value, Inches(1.72), Inches(0.33), 16, 9, bold=True)[0],
                 bold=True,
                 color=_COLOR_NAVY,
             )
@@ -530,7 +626,7 @@ def _layout_kpi_strip(slide, spec: SlideSpec, chrome: PptxChrome) -> None:
                     Inches(1.72),
                     Inches(0.26),
                     tile.detail,
-                    size_pt=7,
+                    size_pt=_fit_pt(tile.detail, Inches(1.72), Inches(0.26), 7, 5.5)[0],
                     bold=False,
                     color=_COLOR_MUTED,
                 )
@@ -555,6 +651,7 @@ def _layout_kpi_strip(slide, spec: SlideSpec, chrome: PptxChrome) -> None:
         )
         _obs_panel(
             slide,
+            spec,
             spec.observations,
             left=Inches(7.07),
             top=table_top,
@@ -564,6 +661,7 @@ def _layout_kpi_strip(slide, spec: SlideSpec, chrome: PptxChrome) -> None:
     else:
         _obs_panel(
             slide,
+            spec,
             spec.observations,
             left=_MARGIN_L,
             top=table_top,
@@ -594,7 +692,7 @@ def _layout_section_table_obs(slide, spec: SlideSpec, chrome: PptxChrome) -> Non
         except Exception:
             table = SlideTable(
                 headers=["Item", "Status"],
-                rows=[["Completeness", state], ["Detail", detail[:180]]],
+                rows=[["Completeness", state], ["Detail", detail]],
             )
     grid_top = _BODY_TOP
     if table.title or table.basis:
@@ -616,6 +714,7 @@ def _layout_section_table_obs(slide, spec: SlideSpec, chrome: PptxChrome) -> Non
     callout = spec.footnotes[0] if spec.footnotes else None
     _obs_panel(
         slide,
+        spec,
         spec.observations,
         left=right_l,
         top=_BODY_TOP,
@@ -623,7 +722,13 @@ def _layout_section_table_obs(slide, spec: SlideSpec, chrome: PptxChrome) -> Non
         height=Inches(4.0),
         callout=callout,
     )
-    for i, note in enumerate(spec.footnotes[1:3]):
+    one_line = [
+        (note, size)
+        for note in spec.footnotes[1:]
+        for size, fits in [_fit_pt(note, _CONTENT_W, Inches(0.14), 7, 6)]
+        if fits
+    ]
+    for i, (note, size) in enumerate(one_line[:2]):
         _add_textbox(
             slide,
             _MARGIN_L,
@@ -631,7 +736,7 @@ def _layout_section_table_obs(slide, spec: SlideSpec, chrome: PptxChrome) -> Non
             _CONTENT_W,
             Inches(0.14),
             note,
-            size_pt=7,
+            size_pt=size,
             bold=False,
             color=_COLOR_MUTED,
         )
@@ -660,6 +765,7 @@ def _layout_section_chart_obs(slide, spec: SlideSpec, chrome: PptxChrome) -> Non
     )
     _obs_panel(
         slide,
+        spec,
         spec.observations,
         left=Inches(8.81),
         top=_BODY_TOP,
@@ -721,19 +827,21 @@ def _layout_adj_detail(slide, spec: SlideSpec, chrome: PptxChrome) -> None:
         bold=True,
         color=_COLOR_NAVY,
     )
-    body = spec.adj_body or "\n".join(spec.observations[:2])
-    _add_textbox(
+    has_table = bool(spec.table and (spec.table.headers or spec.table.rows))
+    items = _paragraphs(spec, spec.observations)
+    if spec.adj_body:
+        items.insert(0, {"text": spec.adj_body, "label": "", "rank": -1, "pin": False})
+    _add_paragraphs(
         slide,
-        _MARGIN_L,
-        Inches(1.70),
-        Inches(8.06),
-        Inches(4.40),
-        body,
+        items,
+        left=_MARGIN_L,
+        top=Inches(1.70),
+        width=Inches(8.06) if has_table else _CONTENT_W,
+        height=Inches(4.90),
         size_pt=11,
-        bold=False,
-        color=_COLOR_NAVY,
+        min_pt=9,
     )
-    if spec.table and (spec.table.headers or spec.table.rows):
+    if has_table:
         _add_table(
             slide,
             spec.table,
@@ -741,15 +849,6 @@ def _layout_adj_detail(slide, spec: SlideSpec, chrome: PptxChrome) -> None:
             top=_BODY_TOP,
             width=Inches(4.08),
             height=Inches(3.20),
-        )
-    else:
-        _obs_panel(
-            slide,
-            spec.observations[2:] or spec.observations,
-            left=Inches(8.81),
-            top=_BODY_TOP,
-            width=Inches(4.08),
-            height=Inches(4.80),
         )
     _chrome_footer(slide, spec)
 
@@ -782,15 +881,15 @@ def _layout_simple_table(
     )
     if spec.observations:
         # compact note under table area when present
-        _add_multiline(
+        _add_paragraphs(
             slide,
-            _MARGIN_L,
-            Inches(6.40),
-            _CONTENT_W,
-            Inches(0.40),
-            spec.observations[:2],
+            _paragraphs(spec, spec.observations),
+            left=_MARGIN_L,
+            top=Inches(6.40),
+            width=_CONTENT_W,
+            height=Inches(0.50),
             size_pt=8,
-            bullet=False,
+            min_pt=7,
             color=_COLOR_MUTED,
         )
     _chrome_footer(slide, spec)
@@ -849,7 +948,42 @@ def render_slide(prs: Presentation, spec: SlideSpec, chrome: PptxChrome | None =
         _layout_simple_table(slide, spec, chrome, default_title="Glossary")
     else:
         _layout_section_table_obs(slide, spec, chrome)
+    notes = list(spec.notes) + _left_off_page(slide, spec)
+    if notes:
+        slide.notes_slide.notes_text_frame.text = "\n".join(notes)
     return slide
+
+
+def _shown_text(slide) -> str:
+    parts: list[str] = []
+    for shape in slide.shapes:
+        if shape.has_text_frame:
+            parts.append(shape.text_frame.text)
+        if getattr(shape, "has_table", False) and shape.has_table:
+            parts.extend(cell.text for row in shape.table.rows for cell in row.cells)
+    return "\n".join(parts)
+
+
+def _left_off_page(slide, spec: SlideSpec) -> list[str]:
+    """Whole lines of the spec that no shape shows, lowest rank last."""
+    shown = _shown_text(slide)
+    wording = str(_layout_policy().get("moved_note") or "{text}")
+
+    def rank(pair: tuple[int, str]) -> tuple[int, int]:
+        return (spec.observation_meta.get(pair[1]) or {}).get("rank", 100 + pair[0]), pair[0]
+
+    lines = []
+    for _index, line in sorted(enumerate(spec.observations), key=rank):
+        label = (spec.observation_meta.get(line) or {}).get("label")
+        if _bare(line) and _bare(line) not in shown:
+            lines.append(f"{label}: {_bare(line)}" if label else _bare(line))
+    lines += [note for note in spec.footnotes if note.strip() and note not in shown]
+    if spec.layout == "adj_detail" and spec.adj_body and spec.adj_body not in shown:
+        lines.append(spec.adj_body)
+    lines += [f"{tile.label}: {tile.value}" for tile in spec.kpis[6:]]
+    footer = [spec.source or "", *spec.method_footer]
+    lines += [part for part in footer if part.strip() and part.rstrip(".") not in shown]
+    return [wording.replace("{text}", line) for line in dict.fromkeys(lines)]
 
 
 def write_fdd_presentation(
@@ -878,7 +1012,9 @@ def write_fdd_presentation(
             chrome,
         )
     else:
-        for spec in slides:
+        from agetic_cdd_api.services_method_rules import place_fdd_slides
+
+        for spec in place_fdd_slides(slides):
             render_slide(prs, spec, chrome)
     prs.save(str(out))
     return out
@@ -928,27 +1064,27 @@ def stub_pages_to_slides(
                     chapter="contents",
                     banner="CONTENTS",
                     headline="Contents",
-                    toc_entries=entries[:12],
+                    toc_entries=entries,
                     page_no=i,
                 )
             )
             continue
         headline = body_lines[0] if body_lines else title
-        observations = body_lines[1:9] if len(body_lines) > 1 else body_lines[:6]
+        observations = body_lines[1:] if len(body_lines) > 1 else list(body_lines)
         slides.append(
             SlideSpec(
                 slide_id=f"slide_{i}",
                 layout="section_table_obs",
                 chapter="es",
-                banner=title.upper()[:48] or "FDD",
-                headline=headline[:180],
+                banner=title.upper() or "FDD",
+                headline=headline,
                 table=SlideTable(
                     title="Key figures",
                     headers=["Metric", "Value"],
                     rows=[],
                 ),
                 observations=observations,
-                source="Approved databook exhibits for this run.",
+                source="Monthly management accounts for this run.",
                 evidence_tier="B",
                 page_no=i,
                 figure_ids=[page.exhibit_id] if page.exhibit_id else [],
@@ -967,7 +1103,7 @@ def build_phase_b_fixture_slides(*, chrome: PptxChrome | None = None) -> list[Sl
             chapter="cover",
             deal_name="Project Crew",
             engagement="Financial due diligence",
-            entity_line="Compost Crew Inc., A Benefit Corporation - Series B",
+            entity_line="Target entity — Series B",
             basis_line="Basis: unaudited monthly management accounts. Draft for discussion.",
             date_line="23 October 2026",
             page_no=1,

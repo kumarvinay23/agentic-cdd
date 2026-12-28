@@ -18,6 +18,7 @@ from typing import Any
 
 from agetic_cdd_api.report_builder_base import BuildContext
 from agetic_cdd_api.report_cdd_deck_v4 import (
+    _clean,
     _filled,
     _is_cap_table_text,
     _is_ledger_sizing_text,
@@ -31,6 +32,29 @@ from agetic_cdd_api.report_cdd_deck_v4 import (
     _spec,
     revenue_for_snapshot,
 )
+
+
+def _format_perimeter(value: Any) -> str:
+    """Human perimeter text — never a raw Python dict / list repr (O10)."""
+    if isinstance(value, dict):
+        bits = []
+        for key, raw in value.items():
+            label = str(key).replace("_", " ").strip()
+            if isinstance(raw, (list, tuple)):
+                body = ", ".join(str(item).strip() for item in raw if str(item).strip())
+            else:
+                body = " ".join(str(raw or "").split())
+            if label and body:
+                bits.append(f"{label}: {body}")
+        text = "; ".join(bits) if bits else ""
+    elif isinstance(value, (list, tuple)):
+        text = "; ".join(" ".join(str(item or "").split()) for item in value if str(item or "").strip())
+    else:
+        text = " ".join(str(value or "").split())
+        if text.startswith("{") and ":" in text:
+            text = text.strip("{}")
+            text = "; ".join(part.strip().strip("'\"") for part in text.split(",") if part.strip())
+    return _clean(text) if text else ""
 
 _MODULES: dict[str, tuple[str, str]] = {
     "historical_performance": ("HPF", "Historical Performance"),
@@ -81,25 +105,29 @@ def _source_docs(agent: dict[str, Any]) -> list[str]:
             if not text or key in seen or _is_qa_meta(text) or _is_cap_table_text(text):
                 continue
             seen.add(key)
-            docs.append(text[:140])
+            docs.append(text)
             if len(docs) >= 6:
                 return docs
     return docs
 
 
 def _grade(docs: list[str], period_status: str) -> str:
+    from agetic_cdd_api.services_cdd_gate import cap_grade_for_source
+
     blob = " ".join(docs).lower()
     accounts = bool(re.search(r"qbo|statement of operations|general ledger|trial balance|management accounts", blob))
     workbook = bool(re.search(r"workbook|model|\.xlsx|\.xls\b", blob))
     cim = bool(re.search(r"\bcim\b|memorandum|management presentation", blob))
-    if accounts and period_status in {"actual", "ytd", "ttm"}:
+    generic = "generic extract" in blob
+    if accounts and period_status in {"actual", "ytd", "ttm"} and not generic:
         return "established"
     if accounts or workbook:
         return "indicated"
     if cim:
         return "asserted"
     if docs:
-        return "indicated"
+        # O6: generic / single-read capped at Indicated.
+        return cap_grade_for_source("indicated", source="generic extract" if generic else "doc", single_read=True)
     return "asserted"
 
 
@@ -149,7 +177,7 @@ class EvidenceBook:
             "id": fid,
             "module": module,
             "module_title": title,
-            "text": body[:500],
+            "text": body,
             "citations": {"doc": list(docs)[:6], "web": [], "computed": False},
             "basis": "data_room_doc" if docs else "uncited",
             "grade": grade or _grade(docs, period_status),
@@ -222,7 +250,7 @@ class EvidenceBook:
                     continue
                 seen.add(key)
                 how = "Read from the data room" if fact.get("source") == "vdr_direct" else "Cited by a diligence module"
-                rows.append((str(doc)[:80], how, fact["id"]))
+                rows.append((str(doc), how, fact["id"]))
                 if len(rows) >= limit:
                     return rows
         return rows
@@ -256,7 +284,7 @@ _TOTAL_REVENUE = re.compile(r"(?i)^\s*(total\s+)?(net\s+)?(revenues?|sales|turno
 def _source_rank(fact: dict[str, Any]) -> int:
     """Accounts outrank a workbook summary. A generic extract is last."""
     title = f"{fact.get('section_title') or ''} {fact.get('module_title') or ''}".lower()
-    if "generic extract" in title:
+    if fact.get("_generic_extract") or "generic extract" in title:
         return 4
     if "statement of operations" in title or "management accounts" in title:
         return 0
@@ -296,9 +324,17 @@ def _total_revenue_facts(facts: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _vdr_revenue_points(facts: list[dict[str, Any]]) -> list[tuple[str, float, str, str]]:
-    """One total-revenue series. Other revenue, a segment, and a second copy of the same year stay off the chart."""
+    """One total-revenue series. Other revenue, a segment, and a second copy of the same year stay off the chart.
+
+    Generic-extract and forecast-model rows never become the history spine (O1/N1).
+    """
+    from agetic_cdd_api.services_cdd_databook import _is_generic_or_forecast_cite
+
     fallback: list[tuple[str, float, str, str]] = []
     for fact in _total_revenue_facts(facts):
+        title = f"{fact.get('section_title') or ''} {fact.get('module_title') or ''}"
+        if fact.get("_generic_extract") or _is_generic_or_forecast_cite(title):
+            continue
         points = _fact_period_points(fact, {"actual", "ytd", "ttm"})
         actuals = [point for point in points if point[3] == "actual"]
         if len(actuals) >= 2:
@@ -309,6 +345,7 @@ def _vdr_revenue_points(facts: list[dict[str, Any]]) -> list[tuple[str, float, s
 
 
 def _vdr_plan_points(facts: list[dict[str, Any]]) -> list[tuple[str, float, str, str]]:
+    """Plan series from total-revenue rows (management model / forecast OK)."""
     for fact in _total_revenue_facts(facts):
         points = _fact_period_points(fact, {"forecast", "plan"})
         if points:
@@ -432,7 +469,13 @@ def build_agent_evidence(ctx: BuildContext) -> EvidenceBook:
     code, title = _module("market_definition")
     perimeter = _spec(_resolve(ctx, "market_definition")).get("perimeter") or _spec(_resolve(ctx, "market_definition")).get("insight_snapshot")
     if _filled(perimeter) and not _is_ownership_perimeter(str(perimeter)):
-        book.add(module=code, title=title, text=str(perimeter), docs=mdf_docs, bucket="perimeter")
+        book.add(
+            module=code,
+            title=title,
+            text=_format_perimeter(perimeter) or "Market perimeter as stated",
+            docs=mdf_docs,
+            bucket="perimeter",
+        )
 
     mvg = _resolve(ctx, "market_volume_and_growth")
     mvg_docs = docs_for("market_volume_and_growth")
@@ -590,7 +633,22 @@ def _absorb_vdr(book: EvidenceBook, facts: list[dict[str, Any]]) -> None:
             "computed": bool(citations.get("computed")),
         }
         fact.setdefault("module_title", "Data room")
-        fact.setdefault("grade", "established")
+        title_blob = f"{fact.get('section_title') or ''} {fact.get('module_title') or ''}"
+        default_grade = "established"
+        if "generic extract" in title_blob.lower() or fact.get("_generic_extract"):
+            from agetic_cdd_api.services_cdd_databook import scrub_generic_extract_cite
+            from agetic_cdd_api.services_cdd_gate import cap_grade_for_source
+
+            fact["_generic_extract"] = True
+            default_grade = cap_grade_for_source(
+                "established", source="generic extract", section_title=title_blob, single_read=True
+            )
+            # Keep grade-cap signal on the flag; scrub human-facing cites (O1).
+            if fact.get("section_title"):
+                fact["section_title"] = scrub_generic_extract_cite(fact.get("section_title"))
+            if fact.get("module_title"):
+                fact["module_title"] = scrub_generic_extract_cite(fact.get("module_title")) or "Data room"
+        fact.setdefault("grade", default_grade)
         fact.setdefault("class", "fact")
         book.facts.append(fact)
         book.by_id[fid] = fact
@@ -620,29 +678,52 @@ def deal_vdr_dir(deal_slug: str) -> Path | None:
 
 
 def prepare_evidence(ctx: BuildContext, work: Path, vdr_dir: Path | None = None) -> EvidenceBook:
-    """Write evidence.json, then merge v4.1 workbook extracts when a data room is present."""
+    """Write evidence.json, merge VDR extracts, then prefer released databook facts (O1)."""
+    from agetic_cdd_api.services_cdd_databook import absorb_spine_into_book, load_cdd_databook_spine
+    from agetic_cdd_api.services_cdd_gate import cap_grade_for_source
+
     book = build_agent_evidence(ctx)
     work.mkdir(parents=True, exist_ok=True)
     (work / "evidence.json").write_text(json.dumps({"facts": book.facts}), encoding="utf-8")
     if vdr_dir is None:
         vdr_dir = deal_vdr_dir(ctx.deal_slug)
-    if vdr_dir is None:
-        return book
-    skill = Path(__file__).resolve().parents[4] / "tools" / "cdd-report-builder"
-    script = skill / "scripts" / "vdr_extract.py"
-    if not script.is_file():
-        return book
-    subprocess.run(
-        [sys.executable, str(script), "--vdr", str(vdr_dir), "--work", str(work)],
-        cwd=str(skill),
-        check=False,
+    if vdr_dir is not None:
+        skill = Path(__file__).resolve().parents[4] / "tools" / "cdd-report-builder"
+        script = skill / "scripts" / "vdr_extract.py"
+        if script.is_file():
+            subprocess.run(
+                [sys.executable, str(script), "--vdr", str(vdr_dir), "--work", str(work)],
+                cwd=str(skill),
+                check=False,
+            )
+            try:
+                loaded = json.loads((work / "evidence.json").read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                loaded = None
+            facts = loaded.get("facts") if isinstance(loaded, dict) else None
+            if isinstance(facts, list):
+                _absorb_vdr(book, facts)
+                # O6: never leave generic-extract rows as Established.
+                for fact in book.facts:
+                    title = f"{fact.get('section_title') or ''} {fact.get('module_title') or ''}"
+                    if fact.get("_generic_extract") or "generic extract" in title.lower():
+                        fact["_generic_extract"] = True
+                        fact["grade"] = cap_grade_for_source(
+                            fact.get("grade"),
+                            source="generic extract",
+                            section_title=title,
+                            single_read=True,
+                        )
+    # O1 — released / ontology databook facts become the revenue spine.
+    # Scrub generic-extract / forecast-model actuals even when spine is thin.
+    from agetic_cdd_api.services_cdd_databook import prefer_spine_over_vdr
+
+    spine = load_cdd_databook_spine(ctx.deal_slug)
+    absorb_spine_into_book(book, spine)
+    book.vdr_points = prefer_spine_over_vdr(
+        spine,
+        list(book.vdr_points or []),
+        facts=list(book.facts),
     )
-    try:
-        loaded = json.loads((work / "evidence.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return book
-    facts = loaded.get("facts") if isinstance(loaded, dict) else None
-    if isinstance(facts, list):
-        _absorb_vdr(book, facts)
-        (work / "evidence.json").write_text(json.dumps({"facts": book.facts}), encoding="utf-8")
+    (work / "evidence.json").write_text(json.dumps({"facts": book.facts}), encoding="utf-8")
     return book

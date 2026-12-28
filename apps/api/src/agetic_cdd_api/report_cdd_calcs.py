@@ -131,10 +131,20 @@ def _inp(value: float, ref: str) -> dict[str, Any]:
 
 def derive(ctx: BuildContext, book: EvidenceBook) -> DeckMath:
     from agetic_cdd_api.report_cdd_factcheck import drop_mislabeled_contract_revenue
+    from agetic_cdd_api.services_cdd_databook import absorb_spine_into_book, load_cdd_databook_spine
+    from agetic_cdd_api.services_cdd_rules import refuse_check_row_selection
 
     drop_mislabeled_contract_revenue(book)
+    # O1 — prefer databook spine before agent / VDR generic extract.
+    spine = load_cdd_databook_spine(ctx.deal_slug)
+    absorb_spine_into_book(book, spine)
     math = DeckMath()
     _margins(ctx, book, math)
+    # O2 — drop margin rows that came from CHECK labels.
+    math.margins = [
+        row for row in math.margins
+        if not refuse_check_row_selection(str(row.get("metric") or ""))
+    ]
     _lines(ctx, book, math)
     _costs(ctx, book, math)
     _risks(ctx, book, math)
@@ -147,6 +157,26 @@ def derive(ctx: BuildContext, book: EvidenceBook) -> DeckMath:
     _from_data_room(ctx, book, math)
     _quota_coverage(math)
     _from_published(ctx, math)
+    # O7 — history series must be ACTUAL only; drop plan / post-cutoff years.
+    closed_fy = getattr(spine, "closed_fy", None)
+    if getattr(math, "yoy", None):
+        kept = []
+        for row in math.yoy:
+            if str(row.get("basis") or "ACTUAL").upper() not in {"ACTUAL", ""}:
+                continue
+            if closed_fy is not None:
+                from agetic_cdd_api.services_cdd_databook import _label_year
+
+                for key in ("earlier", "later"):
+                    year = _label_year(str(row.get(key) or ""))
+                    if year is not None and year > int(closed_fy):
+                        break
+                else:
+                    kept.append(row)
+                    continue
+                continue
+            kept.append(row)
+        math.yoy = kept
     return math
 
 
@@ -438,6 +468,14 @@ def _bridge_and_momentum(ctx: BuildContext, book: EvidenceBook, math: DeckMath) 
     else:
         actual = _vdr_endpoint(book.vdr_points, "actual") or _last_amount(book, "revenue_actual")
         plan = _vdr_endpoint(getattr(book, "vdr_plan", []), "forecast") or _last_amount(book, "revenue_plan")
+    # Refuse a cross-basis bridge (e.g. consolidated ~45M actual vs channel-model ~15M plan).
+    if actual and plan and actual.get("amount") and plan.get("amount"):
+        try:
+            multiple_probe = float(plan["amount"]) / float(actual["amount"])
+        except (TypeError, ValueError, ZeroDivisionError):
+            multiple_probe = 0.0
+        if multiple_probe < 0.5 or multiple_probe > 10.0:
+            actual, plan = None, None
     if actual and plan and actual["amount"] and actual["year"] and plan["year"] and plan["year"] > actual["year"]:
         delta = round(plan["amount"] - actual["amount"], 2)
         multiple = round(plan["amount"] / actual["amount"], 2)
@@ -659,7 +697,7 @@ def _docs(book: EvidenceBook, bucket: str) -> list[str]:
 
 def _label_from(text: str) -> str:
     match = re.search(r"Revenue\s+(.+?)\s+\(", text)
-    return match.group(1) if match else text[:24]
+    return match.group(1) if match else text
 
 
 def _slug(text: str) -> str:
@@ -685,10 +723,23 @@ def _last_amount(book: EvidenceBook, bucket: str) -> dict[str, Any] | None:
 
 
 def _one_basis_bridge(facts: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """Actual and plan from the same total-revenue row, so the bridge does not mix two bases."""
+    """Actual and plan from the same total-revenue row, so the bridge does not mix two bases.
+
+    Generic-extract and forecast-model rows are refused here: their "actual"
+    columns are not the history spine (O1/N1). The bridge then falls back to
+    databook actuals + a separate plan endpoint.
+    """
     from agetic_cdd_api.report_cdd_evidence import _fact_period_points, _total_revenue_facts
+    from agetic_cdd_api.services_cdd_databook import _is_generic_or_forecast_cite
 
     for fact in _total_revenue_facts(facts):
+        title = f"{fact.get('section_title') or ''} {fact.get('module_title') or ''}"
+        if (
+            fact.get("_generic_extract")
+            or _is_generic_or_forecast_cite(title)
+            or _is_generic_or_forecast_cite(fact.get("source"))
+        ):
+            continue
         actuals = [point for point in _fact_period_points(fact, {"actual"}) if _year(point[0])]
         plans = [point for point in _fact_period_points(fact, {"forecast", "plan"}) if _year(point[0])]
         if not actuals or not plans:
@@ -1774,7 +1825,7 @@ def _vdr_method(book: EvidenceBook, math: DeckMath) -> None:
         if not name or not basis:
             continue
         side = "Commercial" if "commercial" in str(fact.get("row_label") or "").lower() else "Residential"
-        item = {"name": f"{side} {name}"[:40], "basis": basis, "id": str(fact["id"])}
+        item = {"name": f"{side} {name}", "basis": basis, "id": str(fact["id"])}
         if _HAUL.search(name):
             core.append(item)
         else:
@@ -1920,7 +1971,7 @@ def _vdr_room(ctx: BuildContext, book: EvidenceBook, math: DeckMath) -> None:
     _room_concentration(math, facts)
     _room_basis(math, facts)
     _room_subscriber(math, facts)
-    _room_contracts(math, facts)
+    _room_contracts(math, facts, deal_slug=ctx.deal_slug)
     _room_costs(math, facts)
     _room_zips(math, facts)
     _room_forward(math, facts)
@@ -2011,7 +2062,7 @@ def _remember_web_row(
         "id": fid,
         "module": "CID",
         "module_title": "Secondary research (analyst)",
-        "text": " ".join(body.split())[:500],
+        "text": " ".join(body.split()),
         "citations": {
             "doc": [],
             "web": [f"{title} <{url}> {retrieved}".strip()],
@@ -2299,7 +2350,7 @@ def _room_segment_bridge(book: EvidenceBook, math: DeckMath, facts: list[dict[st
         bits = [f"{line['label']} | " + " | ".join(
             f"{year}: {line['years'][year]['text']}" for year in year_list if year in line["years"]
         )]
-        row = [_clip_cell(line["label"], 28)]
+        row = [_clip_cell(line["label"])]
         for year in year_list:
             row.append(line["years"][year]["text"] if year in line["years"] else "—")
         for pair in pairs:
@@ -2529,7 +2580,7 @@ def _room_dc_cases(ctx: BuildContext, book: EvidenceBook, math: DeckMath) -> Non
     for case in (blocks.get("spectrum") or [])[:3]:
         shown = round(case["amount"], 2)
         short = "modeled" if "model" in case["name"].lower() else case["name"].split(",")[0].strip()
-        rows.append([_clip_cell(f"DC 2030 {short}", 40), f"{shown:.2f}"])
+        rows.append([_clip_cell(f"DC 2030 {short}"), f"{shown:.2f}"])
         fact_bits.append(f"DC 2030 {short} {_sheet_amount(case['amount'])} million")
     if not fact_bits:
         return
@@ -2592,11 +2643,9 @@ def _in_section(fact: dict[str, Any], needle: str) -> bool:
     return needle.lower() in str(fact.get("section_title") or "").lower()
 
 
-def _clip_cell(value: Any, limit: int = 80) -> str:
-    text = " ".join(str(value or "").split())
-    if len(text) <= limit:
-        return text or "—"
-    return text[:limit].rsplit(" ", 1)[0] or text[:limit]
+def _clip_cell(value: Any) -> str:
+    """A table cell as one line, whole; the renderer fits it."""
+    return " ".join(str(value or "").split()) or "—"
 
 
 def _room_ties(math: DeckMath, facts: list[dict[str, Any]]) -> None:
@@ -2681,7 +2730,7 @@ def _room_cohorts(math: DeckMath, facts: list[dict[str, Any]]) -> None:
         accounts = str((fact.get("cells") or {}).get("Accounts") or "—")
         if accounts.lower() == "accounts":
             accounts = "—"
-        rows.append([str(fact.get("row_label")), _clip_cell(accounts, 12), *[years.get(key, "—") for key in columns]])
+        rows.append([str(fact.get("row_label")), _clip_cell(accounts), *[years.get(key, "—") for key in columns]])
         ids.append(str(fact["id"]))
         if len(rows) >= 8:
             break
@@ -2705,10 +2754,10 @@ def _room_concentration(math: DeckMath, facts: list[dict[str, Any]]) -> None:
         cumulative = str(cells.get("Cumulative %") or "—")
         rows.append([
             str(fact.get("row_label") or "—"),
-            _clip_cell(cells.get("Account"), 28),
-            _clip_cell(revenue, 16),
-            _clip_cell(share, 12),
-            _clip_cell(cumulative, 12),
+            _clip_cell(cells.get("Account")),
+            _clip_cell(revenue),
+            _clip_cell(share),
+            _clip_cell(cumulative),
         ])
         ids.append(str(fact["id"]))
     last = rows[-1]
@@ -2749,10 +2798,10 @@ def _room_basis(math: DeckMath, facts: list[dict[str, Any]]) -> None:
         if "arpa" in label.lower() or "arpu" in label.lower():
             short = "Price per month"
         rows.append([
-            _clip_cell(short, 32),
-            _clip_cell(cells.get("Commercial"), 14),
-            _clip_cell(cells.get("Municipal"), 14),
-            _clip_cell(cells.get("Residential"), 14),
+            _clip_cell(short),
+            _clip_cell(cells.get("Commercial")),
+            _clip_cell(cells.get("Municipal")),
+            _clip_cell(cells.get("Residential")),
         ])
         ids.append(str(fact["id"]))
         if "gross dollar" in label.lower() and "model basis" in label.lower():
@@ -2800,7 +2849,12 @@ def _room_subscriber(math: DeckMath, facts: list[dict[str, Any]]) -> None:
     }
 
 
-def _room_contracts(math: DeckMath, facts: list[dict[str, Any]]) -> None:
+def _room_contracts(
+    math: DeckMath,
+    facts: list[dict[str, Any]],
+    *,
+    deal_slug: str | None = None,
+) -> None:
     ranked = []
     for fact in facts:
         if not _in_section(fact, "contracts"):
@@ -2853,11 +2907,31 @@ def _room_contracts(math: DeckMath, facts: list[dict[str, Any]]) -> None:
                 used_on=["S074_l1_right_to_win"],
             ))
             share = f"{share_value:.1f}%"
+    share_basis = "accounts"
+    share_alt = ""
+    if deal_slug:
+        try:
+            from agetic_cdd_api.services_pack_basis import concentration_pack
+
+            pack = concentration_pack(deal_slug)
+            if pack.primary is not None:
+                share = f"{pack.primary.share_pct:.1f}%"
+                share_basis = pack.primary.basis
+                if pack.alternate is not None and abs(
+                    pack.alternate.share_pct - pack.primary.share_pct
+                ) >= 0.05:
+                    share_alt = (
+                        f"{pack.alternate.share_pct:.1f}% of {pack.alternate.basis} revenue"
+                    )
+        except Exception:
+            pass
     math.contracts = {
         "columns": ["Contract", "2025", "Lifetime"],
-        "rows": [[_clip_cell(label, 32), _clip_cell(shown, 18), _clip_cell(lifetime, 18)] for _amount, label, shown, lifetime, _fid in ranked[:6]],
+        "rows": [[_clip_cell(label), _clip_cell(shown), _clip_cell(lifetime)] for _amount, label, shown, lifetime, _fid in ranked[:6]],
         "ids": [item[4] for item in ranked[:6]],
         "share": share,
+        "share_basis": share_basis,
+        "share_alt": share_alt,
         "revenue_id": revenue_id,
         "year": "2025",
     }
@@ -3574,7 +3648,7 @@ def _cim_milestones(book: EvidenceBook, math: DeckMath, slides: list[str], docs:
             module="CBG", title="Company Background", text=text, docs=docs, bucket="history", grade="asserted",
         )
         if fid:
-            milestones.append({"when": when, "what": _clip_cell(shown, 80), "id": fid})
+            milestones.append({"when": when, "what": _clip_cell(shown), "id": fid})
     if len(milestones) >= 2:
         math.milestones = milestones
 
@@ -3640,7 +3714,8 @@ _LOGO_WORDS = {
 }
 
 
-def _cim_picture(book: EvidenceBook, math: DeckMath, descrs: list[str], docs: list[str], company: str) -> None:
+def cim_logo_names_from_descrs(descrs: list[str], company: str = "") -> list[str]:
+    """Named peers from CIM logo descriptions. Shares are not invented here."""
     names: list[str] = []
     for descr in descrs:
         if "/" in descr or not re.search(r"(?i)logo|brand", descr):
@@ -3658,6 +3733,39 @@ def _cim_picture(book: EvidenceBook, math: DeckMath, descrs: list[str], docs: li
             names.append(name)
         if len(names) >= 4:
             break
+    return names
+
+
+def load_cim_competitor_names(deal_slug: str, company: str = "") -> list[str]:
+    """Read CIM-named competitors from the deal data room. Missing CIM → empty."""
+    from agetic_cdd_api.services_deals import deals_root
+
+    slug = str(deal_slug or "").strip()
+    if not slug:
+        return []
+    docs = deals_root() / slug / "documents"
+    if not docs.is_dir():
+        return []
+    names: list[str] = []
+    paths = [
+        path for path in docs.rglob("*.pptx")
+        if re.search(r"cim|memorandum", path.name, re.I) and not path.name.startswith("~$")
+    ]
+    for path in paths[:2]:
+        try:
+            _slides, descrs = _cim_prose(path)
+        except Exception:
+            continue
+        for name in cim_logo_names_from_descrs(descrs, company):
+            if name not in names:
+                names.append(name)
+        if names:
+            break
+    return names
+
+
+def _cim_picture(book: EvidenceBook, math: DeckMath, descrs: list[str], docs: list[str], company: str) -> None:
+    names = cim_logo_names_from_descrs(descrs, company)
     if not names:
         return
     shown = ", ".join(names[:-1]) + f", and {names[-1]}" if len(names) > 1 else names[0]
@@ -3766,8 +3874,8 @@ def _cim_archetypes(book: EvidenceBook, math: DeckMath, tables: list[list[list[s
             label = header[index].strip() if index < len(header) else ""
             labels.append(label or "Target")
         keep = indexes[:5]
-        labels = [_clip_cell(header[index].strip() or "Target", 22) for index in keep]
-        omitted = [_clip_cell(header[index].strip(), 22) for index in indexes[5:] if index < len(header) and header[index].strip()]
+        labels = [_clip_cell(header[index].strip() or "Target") for index in keep]
+        omitted = [_clip_cell(header[index].strip()) for index in indexes[5:] if index < len(header) and header[index].strip()]
         rows, ids = [], []
         for row in body[:8]:
             criterion = row[0].strip()
@@ -3778,7 +3886,7 @@ def _cim_archetypes(book: EvidenceBook, math: DeckMath, tables: list[list[list[s
             fid = book.add(module="CID", title="Competitor Identification", text=text, docs=docs, bucket="assessment", grade="asserted")
             if not fid:
                 continue
-            rows.append([_clip_cell(criterion, 36), *cells])
+            rows.append([_clip_cell(criterion), *cells])
             ids.append(fid)
         if len(rows) >= 3:
             math.assessment = {
@@ -3810,9 +3918,9 @@ def _cim_quotas(book: EvidenceBook, math: DeckMath, tables: list[list[list[str]]
             if not fid:
                 continue
             stored.append({
-                "driver": _clip_cell(driver, 36),
-                "baseline": _clip_cell(baseline, 28),
-                "growth_case": _clip_cell(growth, 28),
+                "driver": _clip_cell(driver),
+                "baseline": _clip_cell(baseline),
+                "growth_case": _clip_cell(growth),
                 "id": fid,
                 "quota": _num(baseline),
             })
@@ -3846,10 +3954,10 @@ def _cim_deals(
             if not fid:
                 continue
             stored.append({
-                "name": _clip_cell(name, 28),
-                "status": _clip_cell(status, 22),
+                "name": _clip_cell(name),
+                "status": _clip_cell(status),
                 "scale": "—",
-                "terms_text": _clip_cell(detail, 40),
+                "terms_text": _clip_cell(detail),
                 "id": fid,
                 "price": None,
                 "multiple": None,
@@ -3866,8 +3974,6 @@ def _cim_deals(
     note_id = ""
     if notes:
         paragraph = " ".join(notes[0].split())
-        if len(paragraph) > 300:
-            paragraph = paragraph[:300].rsplit(" ", 1)[0]
         note_id = book.add(module="SYN", title="Synergies", text=paragraph, docs=docs, bucket="deals", grade="asserted")
         if note_id:
             note = paragraph
@@ -3995,7 +4101,7 @@ def _cim_history(book: EvidenceBook, math: DeckMath, tables: list[list[list[str]
                 continue
             history.append({
                 "when": year,
-                "what": _clip_cell("; ".join(bits), 80),
+                "what": _clip_cell("; ".join(bits)),
                 "ids": [fid for _label, _values, fid in metrics],
             })
         if len(history) >= 3:

@@ -20,6 +20,16 @@ from agetic_cdd_api.agent_document_deal_context import (
 from agetic_cdd_api.models import Deal
 
 _COMPUTED = "(COMPUTED FACTS)"
+
+
+def _coerce_list(value: Any) -> list[Any]:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str) and value.strip():
+        return [value]
+    return []
+
+
 _NA = "N/A (data room did not provide it)"
 _SOURCES_MARKER = "<!-- cdd:sources - maintained by the document copilot; [n] in the text resolves here -->"
 
@@ -1720,6 +1730,20 @@ def _normalise_llm_spec(
     ownership.setdefault("history_events", [])
     ownership.setdefault("corporate_record_requests", [])
     llm["ownership"] = ownership
+    for key in ("history_events", "corporate_record_requests"):
+        ownership[key] = _coerce_list(ownership.get(key))
+    for key in (
+        "products_in_company_terms",
+        "revenue_by_service_line",
+        "revenue_by_customer_type",
+        "revenue_by_geography",
+        "omitted_fields",
+        "sites",
+        "headcount_by_function",
+        "questions",
+    ):
+        if key in llm:
+            llm[key] = _coerce_list(llm.get(key))
     # Also refuse Healthcare / EV template bleed when normalising LLM output
     offers = llm.get("offers") if isinstance(llm.get("offers"), dict) else {}
     sells = str(offers.get("sells") or "")
@@ -1824,7 +1848,7 @@ def _normalise_llm_spec(
         )
         qv, rv, rationale = _quality_reliance(
             filled=filled,
-            requests=len(ownership.get("corporate_record_requests") or []),
+            requests=len(_coerce_list(ownership.get("corporate_record_requests"))),
         )
         llm["quality_verdict"] = qv
         llm["reliance_verdict"] = rv

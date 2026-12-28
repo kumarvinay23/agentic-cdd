@@ -249,14 +249,27 @@ def _evidence_rank(facts: list[dict[str, Any]]) -> str:
         return "none"
     if all("UNCITED" in (fact.get("flags") or []) for fact in facts):
         return "asserted"
-    if any(fact.get("source") == "vdr_direct" or fact.get("grade") == "established" for fact in facts):
+    from agetic_cdd_api.services_cdd_gate import historical_performance_grade, module_grade_from_facts
+
+    # O6 — generic-only evidence never yields Established.
+    if all(
+        "generic extract" in f"{f.get('source') or ''} {f.get('section_title') or ''} {f.get('module_title') or ''}".lower()
+        for f in facts
+    ):
+        return historical_performance_grade(facts)
+    if any(
+        (f.get("source") in {"vdr_direct", "databook"} or f.get("grade") == "established")
+        and "generic extract" not in f"{f.get('section_title') or ''} {f.get('module_title') or ''}".lower()
+        for f in facts
+    ):
         return "established"
     if any(fact.get("grade") == "indicated" for fact in facts):
         return "indicated"
-    return "asserted"
+    return module_grade_from_facts(facts)
 
 
 def _adjusted(stated: str, evidence: str, quality: str, reliance: str) -> tuple[str, str]:
+    # O6 — module grade never exceeds evidence (min of stated vs evidence).
     if evidence == "none":
         return "Not produced", "No facts were loaded for this module."
     if stated == "blocked":

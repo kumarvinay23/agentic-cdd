@@ -372,3 +372,36 @@ def test_build_prefers_heuristic_when_flagged() -> None:
     assert spec.get("role_code") == "F-ESG" or spec.get("dd_code") == "F-ESG"
     assert isinstance(spec.get("deal_slots"), dict)
     assert spec.get("esg_evidence_qa")
+
+
+def test_normalise_accepts_boolean_topic_fields() -> None:
+    from agetic_cdd_api.agent_document_esg_and_sustainability import (
+        _heuristic_esg_and_sustainability_spec,
+        _normalise_llm_spec,
+    )
+
+    heur = _heuristic_esg_and_sustainability_spec(
+        company="Test3",
+        corpus=_esg_corpus(),
+        sources=["06_Legal_Due_Diligence.pdf"],
+        sector="Electric Two-Wheelers",
+        geography="India",
+        legacy_spec=_legacy(),
+    )
+    out = _normalise_llm_spec(
+        {
+            "material_topics": True,
+            "measured_metrics": True,
+            "workforce_safety": False,
+            "consequences": True,
+            "product_vs_footprint": True,
+        },
+        heur=heur,
+        corpus=_esg_corpus(),
+        regulatory_spec={"permit_register": True, "obligations": False},
+    )
+    assert isinstance(out.get("material_topics"), list)
+    assert isinstance(out.get("measured_metrics"), list)
+    assert isinstance(out.get("workforce_safety"), list)
+    assert isinstance(out.get("consequences"), list)
+    assert isinstance(out.get("product_vs_footprint"), list)

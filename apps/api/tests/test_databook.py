@@ -1510,8 +1510,21 @@ def test_databook_promoted_csv_endpoint() -> None:
             headers=headers,
         )
         assert csv_res.status_code == 200
-        assert "text/csv" in csv_res.headers.get("content-type", "")
-        assert "metric_key,fiscal_year,value" in csv_res.text
+        assert "zip" in csv_res.headers.get("content-type", "")
+        assert csv_res.content[:2] == b"PK"
+        from zipfile import ZipFile
+
+        with ZipFile(BytesIO(csv_res.content)) as zf:
+            names = set(zf.namelist())
+            assert {
+                "financial-history.csv",
+                "needs-review.csv",
+                "validation-pack.csv",
+                "derived-data.csv",
+                "findings.csv",
+            } <= names
+            derived = zf.read("derived-data.csv").decode("utf-8")
+            assert "row_id,fact_id,caption,metric_key" in derived
         deep = client.post(
             f"/api/v1/portfolios/{deal_id}/cdd/databook/deep",
             headers=headers,
@@ -1575,11 +1588,19 @@ def test_excel_export_import_roundtrip(tmp_path: Path) -> None:
         xlsx = build_editable_workbook(deal)  # type: ignore[arg-type]
         assert xlsx[:2] == b"PK"
         wb = load_workbook(BytesIO(xlsx))
-        assert "Databook" in wb.sheetnames
-        sheet = wb["Databook"]
+        for name in (
+            "README",
+            "Financial history",
+            "Needs review",
+            "Validation pack",
+            "Derived data",
+            "Findings",
+        ):
+            assert name in wb.sheetnames
+        sheet = wb["Derived data"]
         # header + 1 data row
         assert sheet.cell(2, 1).value == "r1"
-        sheet.cell(2, 5).value = 3140.0  # value column
+        sheet.cell(2, 6).value = 3140.0  # value column
         out = BytesIO()
         wb.save(out)
         result = import_edited_workbook(
@@ -1588,11 +1609,152 @@ def test_excel_export_import_roundtrip(tmp_path: Path) -> None:
             actor="tester@example.com",
         )
         assert result["applied"] == 1
+        assert "Derived data" in result["sheets"]
+        assert "Financial history" in result["sheets"]
+        assert "Findings" in result["sheets"]
+        assert result["applied_by_sheet"].get("Derived data") == 1
         rows = load_rows(deal)  # type: ignore[arg-type]
         assert rows[0].value == 3140.0
         assert rows[0].status == RowStatus.PROMOTED
         promoted = load_promoted(deal)  # type: ignore[arg-type]
         assert any(p.value == 3140.0 for p in promoted)
+    finally:
+        store.databook_dir = original
+
+
+def test_excel_import_accepts_history_and_needs_review(tmp_path: Path) -> None:
+    from openpyxl import load_workbook
+
+    from agetic_cdd_api.services_databook_excel import (
+        build_editable_workbook,
+        import_edited_workbook,
+    )
+    from agetic_cdd_api.services_databook_models import (
+        DatabookMeta,
+        ExtractedRow,
+        MetricFamily,
+        RowStatus,
+    )
+    from agetic_cdd_api.services_databook_store import (
+        load_promoted,
+        load_rows,
+        save_issues,
+        save_meta,
+        save_promoted,
+        save_rows,
+    )
+    from agetic_cdd_api import services_databook_store as store
+    from agetic_cdd_api.services_databook_models import PromotedMetric
+    from agetic_cdd_api.services_ingestion import utc_now_iso
+
+    class _Deal:
+        id = "excel-multi"
+        slug = "excel-multi"
+        name = "Excel Multi"
+        company = "Excel Multi Co"
+
+    deal = _Deal()  # type: ignore[assignment]
+    original = store.databook_dir
+    store.databook_dir = lambda _deal: tmp_path  # type: ignore[assignment]
+    try:
+        save_rows(
+            deal,  # type: ignore[arg-type]
+            [
+                ExtractedRow(
+                    row_id="r-rev",
+                    doc_id="1",
+                    source_name="a.xlsx",
+                    caption="Revenue",
+                    metric_key="revenue",
+                    metric_family=MetricFamily.REVENUE,
+                    fiscal_year=2024,
+                    value=100.0,
+                    currency="USD",
+                    status=RowStatus.PROMOTED,
+                ),
+                ExtractedRow(
+                    row_id="r-alt",
+                    doc_id="2",
+                    source_name="b.xlsx",
+                    caption="Revenue",
+                    metric_key="revenue",
+                    metric_family=MetricFamily.REVENUE,
+                    fiscal_year=2024,
+                    value=250.0,
+                    currency="USD",
+                    status=RowStatus.HELD_OUT,
+                ),
+            ],
+        )
+        save_promoted(
+            deal,  # type: ignore[arg-type]
+            [
+                PromotedMetric(
+                    metric_key="revenue",
+                    fiscal_year=2024,
+                    value=100.0,
+                    currency="USD",
+                    row_id="r-rev",
+                    sources=["a.xlsx"],
+                    captions=["Revenue"],
+                )
+            ],
+        )
+        save_issues(
+            deal,  # type: ignore[arg-type]
+            [
+                {
+                    "kind": "conflict",
+                    "metric": "revenue",
+                    "fiscal_year": 2024,
+                    "chosen": 100.0,
+                    "scope": "across documents",
+                    "rule": "test",
+                    "candidates": [
+                        {
+                            "value": 100.0,
+                            "sources": ["a.xlsx"],
+                            "captions": ["Revenue"],
+                            "chosen": True,
+                            "stated_by": 1,
+                            "row_ids": ["r-rev"],
+                        },
+                        {
+                            "value": 250.0,
+                            "sources": ["b.xlsx"],
+                            "captions": ["Revenue"],
+                            "chosen": False,
+                            "stated_by": 1,
+                            "row_ids": ["r-alt"],
+                        },
+                    ],
+                }
+            ],
+        )
+        save_meta(deal, DatabookMeta(last_rescan_at=utc_now_iso(), row_count=2, promoted_count=1))  # type: ignore[arg-type]
+
+        xlsx = build_editable_workbook(deal)  # type: ignore[arg-type]
+        wb = load_workbook(BytesIO(xlsx))
+        needs = wb["Needs review"]
+        # headers: kind, metric, fiscal_year, chosen, row_id, ...
+        assert needs.cell(2, 1).value == "conflict"
+        needs.cell(2, 4).value = 250.0  # chosen
+        needs.cell(2, 5).value = "r-alt"  # row_id
+        out = BytesIO()
+        wb.save(out)
+        result = import_edited_workbook(
+            deal,  # type: ignore[arg-type]
+            out.getvalue(),
+            actor="tester@example.com",
+            reason="Accept alternate revenue from Excel",
+        )
+        assert result["applied"] >= 1
+        assert result["applied_by_sheet"].get("Needs review", 0) >= 1
+        promoted = load_promoted(deal)  # type: ignore[arg-type]
+        assert any(p.metric_key == "revenue" and p.value == 250.0 for p in promoted)
+        rows = {r.row_id: r for r in load_rows(deal)}  # type: ignore[arg-type]
+        assert rows["r-alt"].status == RowStatus.PROMOTED
+        assert rows["r-rev"].status == RowStatus.DROPPED
     finally:
         store.databook_dir = original
 

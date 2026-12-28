@@ -643,6 +643,35 @@ def _agent_output(deal: Deal, *, agent_key: str, index: dict, prior: dict | None
     return _attach_upstream_sources(payload, role_code)
 
 
+def _exception_payload(*, deal: Deal, role, exc: Exception) -> dict:
+    slug = role.slug or role.code.lower().replace("-", "_")
+    meta = get_agent_meta(slug) or {}
+    agent = meta.get("agent") or {"agentName": role.name, "description": ""}
+    message = str(exc) or exc.__class__.__name__
+    return {
+        "stub": False,
+        "status": "failed",
+        "agent_key": slug,
+        "agentName": agent.get("agentName", role.name),
+        "description": agent.get("description", ""),
+        "phase_id": "foundations",
+        "deal_id": deal.id,
+        "deal_name": deal.name,
+        "target_company": None,
+        "sources": [],
+        "primary_sources": [],
+        "source_coverage": "missing",
+        "foundation_role": role.code,
+        "depends_on": list(ROLE_DEPENDENCIES.get(role.code, ())),
+        "summary": f"{role.name} failed: {message}",
+        "findings": [f"{role.name} failed during compose."],
+        "error": message,
+        "spec": None,
+        "generated_at": utc_now_iso(),
+        "output_path": f"outputs/{slug}.json",
+    }
+
+
 def _failed_payload(*, deal: Deal, role, missing: str, prior: dict) -> dict:
     slug = role.slug or role.code.lower().replace("-", "_")
     meta = get_agent_meta(slug) or {}
@@ -761,14 +790,17 @@ def run_foundations(db: Session, *, deal: Deal, agent_keys: list[str] | None = N
             ),
             None,
         )
-        if blocked:
-            payload = _failed_payload(deal=deal, role=role, missing=blocked, prior=prior.get(blocked) or {})
-        elif role.slug:
-            payload = _agent_output(deal, agent_key=role.slug, index=index, prior=prior)
-            payload["depends_on"] = list(ROLE_DEPENDENCIES.get(code, ()))
-            payload["status"] = payload.get("status") or "completed"
-        else:
-            payload = _hidden_role_output(deal, role=role, index=index, prior=prior)
+        try:
+            if blocked:
+                payload = _failed_payload(deal=deal, role=role, missing=blocked, prior=prior.get(blocked) or {})
+            elif role.slug:
+                payload = _agent_output(deal, agent_key=role.slug, index=index, prior=prior)
+                payload["depends_on"] = list(ROLE_DEPENDENCIES.get(code, ()))
+                payload["status"] = payload.get("status") or "completed"
+            else:
+                payload = _hidden_role_output(deal, role=role, index=index, prior=prior)
+        except Exception as exc:
+            payload = _exception_payload(deal=deal, role=role, exc=exc)
         _persist_role(deal, code, payload)
         prior[code] = payload
         if role.slug:

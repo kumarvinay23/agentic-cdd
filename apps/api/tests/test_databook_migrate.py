@@ -5,6 +5,7 @@ import os
 import pytest
 
 from agetic_cdd_api.services_databook_migrate import apply_databook_migrations, psql
+from agetic_cdd_api.services_ontology import load_ontology
 
 _URL = os.environ.get("AGETIC_CDD_DATABOOK_DATABASE_URL", "").strip()
 _DEAL = "step1-constraints"
@@ -21,7 +22,7 @@ def setup_module() -> None:
         f"DELETE FROM fact WHERE deal_id = '{_DEAL}';"
         f"DELETE FROM deal WHERE deal_id = '{_DEAL}';"
         "INSERT INTO deal (deal_id, ontology_version, reporting_currency, fiscal_year_end, latest_actual_month)"
-        f" VALUES ('{_DEAL}', '1.0.0', 'USD', '12-31', DATE '2025-12-31');"
+        f" VALUES ('{_DEAL}', '{load_ontology().version}', 'USD', '12-31', DATE '2025-12-31');"
     )
 
 
@@ -113,7 +114,7 @@ def _fact(
         " period_type, period_start, period_end, months_covered, fiscal_year, basis,"
         " status, evidence_tier, source_location_ids"
         ") VALUES ("
-        f"'{fact_id}', '{_DEAL}', '1.0.0', '{concept}', 1, 'CURRENCY', {currency},"
+        f"'{fact_id}', '{_DEAL}', '{load_ontology().version}', '{concept}', 1, 'CURRENCY', {currency},"
         f" '{period_type}', DATE '{start}', DATE '{end}', {months}, 2025, 'ACTUAL',"
         " 'SELECTED', 'A', ARRAY['loc-1']"
         ");"

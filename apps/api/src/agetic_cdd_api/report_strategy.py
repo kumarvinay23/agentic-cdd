@@ -29,7 +29,10 @@ from agetic_cdd_api.report_builder_base import (
     _evt,
     _recover_legal_name,
     agent_cite_source_names,
+    bind_report_print_ctx,
     ctx_cite_source_names,
+    current_report_print_ctx,
+    recover_truncated_report_text,
     sanitize_report_prose,
 )
 from agetic_cdd_api.report_store import report_artifact_dir
@@ -77,6 +80,10 @@ _NOISE_MARKERS = (
     "technical due diligence software",
     "technology stack assessment",
     "vehicle os (moveos) linux-based",
+    "no representation or warranty",
+    "no responsibility or liability",
+    "this memorandum is for distribution only",
+    "forward-looking information is subject to known and unknown risks",
 )
 _NOISE_PREFIX_RE = re.compile(r"^0\s+\d+\s+")
 
@@ -113,7 +120,11 @@ def _agent_sources(agent: dict[str, Any], limit: int = 2) -> str:
             files.append(s)
     if not files:
         return "-"
-    return ", ".join(files[:limit]) + ("…" if len(files) > limit else "")
+    extra = len(files) - limit
+    printed = ", ".join(files[:limit])
+    if extra > 0:
+        printed += f" and {extra} more"
+    return printed
 
 
 def _company(ctx: BuildContext) -> str:
@@ -141,8 +152,11 @@ def _clean_prose(
     ctx: BuildContext | None = None,
     agent_keys: tuple[str, ...] = (),
 ) -> str:
+    del max_chars  # layout policy: never shorten
     t = re.sub(r"\s+", " ", (text or "").strip())
     t = t.replace("\x7f", " ").replace("■", " ").replace("", " ")
+    ctx = ctx or current_report_print_ctx()
+    t = recover_truncated_report_text(t, ctx)
     cite_sources = sources
     if not cite_sources and ctx is not None:
         cite_sources = ctx_cite_source_names(
@@ -156,18 +170,46 @@ def _clean_prose(
 
         t = _canonicalize_cap_table_text(t) or t
         t = sanitize_report_prose(t, company=company, sources=cite_sources)
-        if re.search(r"(?i)Total evidenced common equity", t):
-            max_chars = max(max_chars, 700)
-    if len(t) > max_chars:
-        t = t[: max_chars - 1].rsplit(" ", 1)[0] + "…"
+    t = recover_truncated_report_text(t, ctx)
+    from agetic_cdd_api.report_builder_base import polish_printed_insight
+
+    t = polish_printed_insight(t)
+    if "…" in t or "..." in t or "\u2026" in t:
+        t = recover_truncated_report_text(t, ctx)
     return t
+
+
+def format_cost_metric_value(key: Any, value: Any) -> str:
+    """Print stored cost-structure metrics without raw USD floats."""
+    raw = str(value).strip() if value is not None else ""
+    if not raw:
+        return raw
+    try:
+        number = float(raw.replace(",", "").replace("$", ""))
+    except (TypeError, ValueError):
+        return raw
+    key_l = str(key or "").replace("-", "_").lower()
+    usd_key = key_l.endswith("_usd") or key_l.endswith(" usd") or "usd" in key_l.split("_")
+    if usd_key:
+        if abs(number) >= 100_000:
+            return f"USD {number / 1_000_000:.1f}M"
+        if abs(number - round(number)) < 1e-9:
+            return f"USD {int(round(number)):,}"
+        return f"USD {number:,.2f}"
+    if abs(number - round(number)) < 1e-9:
+        return f"{int(round(number)):,}"
+    return raw
 
 
 def _is_noisy(text: str) -> bool:
     """True when text looks like pasted CIM/table dump rather than a finding."""
+    from agetic_cdd_api.services_metric_hygiene import is_cim_runon_paste, is_register_dump
+
     raw = (text or "").strip()
     if len(raw) < 12:
         return False
+    if is_cim_runon_paste(raw) or is_register_dump(raw):
+        return True
     if _NOISE_PREFIX_RE.match(raw):
         return True
     t = raw.lower()
@@ -198,6 +240,29 @@ def _is_meta_finding(text: str) -> bool:
     return is_polluted_insight(text)
 
 
+_COUNT_STUB_RE = re.compile(
+    r"(?i)^(?:"
+    r"\d+\s+.+\([^)]*s\)(?:\s+mapped)?"
+    r"|\d+\s+(?:evidenced|hypothesis|additional vs plan)"
+    r"|driver:\s*$"
+    r"|rank\s+\d+:\s*$"
+    r")\.?$"
+)
+
+
+def _is_count_stub(text: str) -> bool:
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw:
+        return False
+    if _COUNT_STUB_RE.match(raw):
+        return True
+    if re.match(r"(?i)^fact ledger:\s*\d+\s+evidenced", raw):
+        return True
+    count_hits = re.findall(r"\d+\s+[\w/-]+\([^)]*s\)", raw)
+    words = re.findall(r"[A-Za-z]{4,}", raw)
+    return bool(count_hits) and len(words) <= 16 and raw.count(".") <= 4
+
+
 def _signal_line(
     text: str,
     *,
@@ -205,12 +270,84 @@ def _signal_line(
     sources: list[Any] | None = None,
 ) -> str | None:
     """Return cleaned signal text, or None if noisy / meta / empty."""
-    t = _clean_prose(text, max_chars=max_chars + 80, sources=sources)
-    if not t or _is_meta_finding(t) or _is_noisy(t):
+    del max_chars
+    t = _clean_prose(text, sources=sources)
+    if not t or _is_meta_finding(t) or _is_noisy(t) or _is_count_stub(t):
         return None
-    if len(t) > max_chars:
-        t = t[: max_chars - 1].rsplit(" ", 1)[0] + "…"
+    if re.fullmatch(r"(?i)placeholder|tbd|todo|n/?a", t):
+        return None
+    if re.search(r'(?i)herein\s+["“].{0,40}["”]\s+or the', t):
+        return None
     return t
+
+
+def printable_person_name(name: str) -> str | None:
+    """Keep stored person names; drop truncated or category tokens."""
+    raw = re.sub(r"\s+", " ", str(name or "")).strip(" -")
+    if not raw or re.fullmatch(r"(?i)n/?a|none|unknown|-", raw):
+        return None
+    tokens = raw.split()
+    if tokens and len(tokens[-1]) <= 2 and not tokens[-1].endswith("."):
+        return None
+    if len(tokens) == 1 and tokens[0].lower() in {
+        "residential",
+        "commercial",
+        "municipal",
+        "operations",
+        "management",
+    }:
+        return None
+    if not re.search(r"[A-Za-z]{3,}", raw):
+        return None
+    return raw
+
+
+_LISTED_ENTITY_RE = re.compile(
+    r"(?i)\b(?:publicly\s+listed|listed\s+(?:company|on)|stock\s+exchange|nyse|nasdaq|lse)\b|\bplc\b"
+)
+_ENTITY_SUFFIXES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)\bllc\b"), "LLC"),
+    (re.compile(r"(?i)\b(?:pvt\.?\s*ltd|private\s+limited)\b"), "Private limited"),
+    (re.compile(r"(?i)\bplc\b"), "PLC"),
+    (re.compile(r"(?i)\b(?:ltd|limited)\b"), "Limited"),
+    (re.compile(r"(?i)\binc\.?\b"), "Inc"),
+)
+_ENTITY_LABELS = {
+    "private_limited": "Private limited",
+    "llc": "LLC",
+    "limited": "Limited",
+    "public": "Public / listed",
+    "inc": "Inc",
+    "plc": "PLC",
+}
+
+
+def printable_entity_type(spec: dict[str, Any] | None, agent: dict[str, Any] | None = None) -> str | None:
+    """Print a legal-form label only when the stored value is supported."""
+    spec = spec or {}
+    raw = str(spec.get("entity_type") or "").strip()
+    legal = str(spec.get("legal_name") or "").strip()
+    blob_bits = [legal, raw]
+    if isinstance(agent, dict):
+        blob_bits.append(str(agent.get("summary") or ""))
+        blob_bits.append(str(spec.get("document") or "")[:2000])
+        for finding in (agent.get("findings") or [])[:8]:
+            blob_bits.append(str(finding))
+    blob = " ".join(blob_bits)
+    key = raw.lower().replace(" ", "_")
+    if key in {"public", "listed"} and not _LISTED_ENTITY_RE.search(blob):
+        for pattern, label in _ENTITY_SUFFIXES:
+            if pattern.search(legal):
+                return label
+        return None
+    if key in _ENTITY_LABELS:
+        return _ENTITY_LABELS[key]
+    if raw:
+        return raw.replace("_", " ")
+    for pattern, label in _ENTITY_SUFFIXES:
+        if pattern.search(legal):
+            return label
+    return None
 
 
 def _recover_field_value(raw: Any) -> str | None:
@@ -264,13 +401,71 @@ def _findings(agent: dict[str, Any], limit: int = 8, *, clean: bool = True) -> l
             ).strip()
         if not text:
             continue
+        if _is_count_stub(text):
+            continue
         if clean:
             sig = _signal_line(text, sources=srcs)
             if not sig:
                 continue
             out.append(sig)
         else:
-            out.append(_clean_prose(text, 500, sources=srcs))
+            cleaned = _clean_prose(text, 500, sources=srcs)
+            if cleaned and not _is_count_stub(cleaned):
+                out.append(cleaned)
+        if len(out) >= limit:
+            break
+    if not out:
+        for fallback in _strategy_fallback_lines(agent, limit=limit):
+            out.append(fallback)
+            if len(out) >= limit:
+                break
+    return _dedupe(out)
+
+
+def _strategy_fallback_lines(agent: dict[str, Any], *, limit: int = 4) -> list[str]:
+    spec = _spec(agent)
+    srcs = agent_cite_source_names(agent, limit=6)
+    candidates: list[str] = []
+    for key in ("insight_snapshot",):
+        val = spec.get(key)
+        if isinstance(val, str):
+            candidates.append(val)
+    summary = agent.get("summary")
+    if isinstance(summary, str):
+        candidates.append(summary)
+    for list_key in (
+        "growth_levers",
+        "options",
+        "material_topics",
+        "themes",
+        "technology_map",
+        "investment_drivers",
+    ):
+        rows = spec.get(list_key)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if isinstance(row, str):
+                candidates.append(row)
+            elif isinstance(row, dict):
+                text = str(
+                    row.get("option")
+                    or row.get("name")
+                    or row.get("topic")
+                    or row.get("theme")
+                    or row.get("finding")
+                    or row.get("fit_rationale")
+                    or ""
+                ).strip()
+                if text:
+                    candidates.append(text)
+    out: list[str] = []
+    for text in candidates:
+        if _is_count_stub(text):
+            continue
+        sig = _signal_line(text, sources=srcs)
+        if sig:
+            out.append(sig)
         if len(out) >= limit:
             break
     return _dedupe(out)
@@ -332,8 +527,13 @@ def _insight_from_agents(*agents: dict[str, Any], fallback: str = "") -> str:
         if not a:
             continue
         summary = a.get("summary")
-        if isinstance(summary, str):
+        if isinstance(summary, str) and not _is_count_stub(summary):
             sig = _signal_line(summary, max_chars=320)
+            if sig:
+                return sig
+        insight = _spec(a).get("insight_snapshot")
+        if isinstance(insight, str) and not _is_count_stub(insight):
+            sig = _signal_line(insight, max_chars=320)
             if sig:
                 return sig
         findings = _findings(a, limit=1)
@@ -624,10 +824,18 @@ def _sources_attribution(doc: Document, agents: list[dict[str, Any]]) -> None:
         return
     parts = ["Source: this deal's diligence workflow output"]
     if names:
-        parts.append("— the " + ", ".join(names[:6]) + ("…" if len(names) > 6 else "") + " agents")
+        extra_n = max(0, len(names) - 6)
+        name_txt = ", ".join(names[:6])
+        if extra_n:
+            name_txt += f" and {extra_n} more"
+        parts.append("— the " + name_txt + " agents")
     parts.append(". Not re-derived here.")
     if files:
-        parts.append(" That analysis cites: " + ", ".join(files[:5]) + ("…" if len(files) > 5 else "") + ".")
+        extra_f = max(0, len(files) - 5)
+        file_txt = ", ".join(files[:5])
+        if extra_f:
+            file_txt += f" and {extra_f} more"
+        parts.append(" That analysis cites: " + file_txt + ".")
     _add_para(doc, "".join(parts), italic=True, size=9, color=_MUTED)
 
 
@@ -820,9 +1028,19 @@ def _compose_executive_summary(doc: Document, ctx: BuildContext) -> None:
 
     narrative = ics_spec.get("verdict_narrative") or ics_spec.get("value_creation_thesis")
     if isinstance(narrative, str) and narrative.strip():
-        sig = _signal_line(narrative, max_chars=900)
-        if sig:
-            _add_para(doc, sig)
+        recovered = _clean_prose(narrative, ctx=ctx)
+        extras: list[str] = []
+        for line in ics_spec.get("opening_lines") or []:
+            text = _clean_prose(str(line or ""), ctx=ctx)
+            if text and text.lower() not in recovered.lower():
+                extras.append(text)
+        picture = ics_spec.get("financial_picture") if isinstance(ics_spec.get("financial_picture"), dict) else {}
+        headline = _clean_prose(str(picture.get("headline") or ""), ctx=ctx)
+        if headline and headline.lower() not in recovered.lower():
+            extras.append(headline)
+        printed = " ".join([recovered] + extras).strip()
+        if printed:
+            _add_para(doc, printed)
 
     pillars = _as_str_list(ics_spec.get("investment_pillars"), limit=6)
     if pillars:
@@ -919,6 +1137,7 @@ def _compose_framing(doc: Document, ctx: BuildContext, section: StorylineSection
     deal_findings = _findings(deal, limit=4)
     if deal_findings:
         _add_heading(doc, "1.1.1 Key context findings", level=3)
+        _add_insight(doc, deal_findings[0])
         rows = [
             (
                 f"Finding {i + 1}",
@@ -1088,7 +1307,7 @@ def _compose_company(doc: Document, ctx: BuildContext, section: StorylineSection
     src = _agent_sources(company_bg)
     snapshot_fields: list[tuple[str, Any]] = [
         ("Legal name", _recover_legal_name(bg_spec.get("legal_name")) or bg_spec.get("legal_name")),
-        ("Entity type", bg_spec.get("entity_type")),
+        ("Entity type", printable_entity_type(bg_spec, company_bg)),
         ("Incorporated", bg_spec.get("incorporation_date")),
         ("Jurisdiction", bg_spec.get("jurisdiction")),
         ("Target name", _company(ctx)),
@@ -1115,9 +1334,12 @@ def _compose_company(doc: Document, ctx: BuildContext, section: StorylineSection
     if isinstance(gaps, list) and gaps:
         _add_heading(doc, "2.1.1 Operational snapshot", level=3)
         lines = []
+        from agetic_cdd_api.report_ops_dashboard import humanize_kpi_status
         for g in gaps[:6]:
             if isinstance(g, dict):
-                lines.append(f"{g.get('kpi', 'KPI')}: {g.get('status', '-')}")
+                lines.append(
+                    f"{g.get('kpi', 'KPI')}: {humanize_kpi_status(g.get('status', '-'))}"
+                )
         if lines:
             _add_insight(doc, "Operational KPI posture from the operational-risk agent.")
             rows = [
@@ -1130,8 +1352,18 @@ def _compose_company(doc: Document, ctx: BuildContext, section: StorylineSection
     cost_metrics = cost_spec.get("cost_metrics")
     if isinstance(cost_metrics, dict) and cost_metrics:
         _add_heading(doc, "2.1.2 Cost structure highlights", level=3)
+        first_key, first_val = next(iter(cost_metrics.items()))
+        _add_insight(
+            doc,
+            f"{str(first_key).replace('_', ' ').title()} is {format_cost_metric_value(first_key, first_val)}.",
+        )
         rows = [
-            (str(k).replace("_", " ").title(), str(v), _agent_name(cost, "Cost Structure"), _agent_sources(cost))
+            (
+                str(k).replace("_", " ").title(),
+                format_cost_metric_value(k, v),
+                _agent_name(cost, "Cost Structure"),
+                _agent_sources(cost),
+            )
             for k, v in list(cost_metrics.items())[:6]
         ]
         _add_agent_source_table(
@@ -1143,6 +1375,7 @@ def _compose_company(doc: Document, ctx: BuildContext, section: StorylineSection
     cf = _findings(comps, limit=5)
     if cf:
         _add_heading(doc, "2.1.3 Competitive context", level=3)
+        _add_insight(doc, cf[0])
         rows = [
             (f"Competitor signal {i + 1}", f, _agent_name(comps, "Competitor Identification"), _agent_sources(comps))
             for i, f in enumerate(cf)
@@ -1211,14 +1444,21 @@ def _compose_company(doc: Document, ctx: BuildContext, section: StorylineSection
     syn_spec = _spec(syn)
     lever_seen = {_norm_key(x)[:60] for x in lever_lines}
     themes = _as_str_list(syn_spec.get("synergy_themes"), limit=5) or _findings(syn, limit=4)
-    themes = [
-        t
-        for t in themes
-        if _norm_key(t)[:60] not in lever_seen
-        and not any(_norm_key(t).startswith(s) or s.startswith(_norm_key(t)[:40]) for s in lever_seen if s)
-    ]
+    cleaned_themes: list[str] = []
+    seen_themes: set[str] = set()
+    for theme in themes:
+        text = re.sub(r"(?i)^(hypothesis|competitive moat)\s*:\s*", "", str(theme or "")).strip()
+        key = _norm_key(text)[:60]
+        if not key or key in seen_themes or key in lever_seen:
+            continue
+        if any(key.startswith(s) or s.startswith(key[:40]) for s in lever_seen if s):
+            continue
+        seen_themes.add(key)
+        cleaned_themes.append(text)
+    themes = cleaned_themes
     if themes:
         _add_heading(doc, "2.2.2 Synergy themes", level=3)
+        _add_insight(doc, themes[0])
         rows = [
             (f"Theme {i + 1}", t, _agent_name(syn, "Synergies"), _agent_sources(syn))
             for i, t in enumerate(themes)
@@ -1227,21 +1467,30 @@ def _compose_company(doc: Document, ctx: BuildContext, section: StorylineSection
 
     int_spec = _spec(internal)
     comps_tech = int_spec.get("tech_components")
-    if isinstance(comps_tech, list) and comps_tech:
-        _add_heading(doc, "2.2.3 Technology & scalability", level=3)
-        rows = []
+    rows = []
+    if isinstance(comps_tech, list):
         for c in comps_tech[:6]:
             if not isinstance(c, dict):
                 continue
+            name = str(c.get("component") or "").strip()
+            risk = str(c.get("key_risk") or "").strip()
+            if not name or _is_noisy(name) or _is_noisy(risk):
+                continue
+            if re.search(r"(?i)\b(?:net income|revenue|ebitda|balance sheet|activities)\b", name):
+                continue
+            if risk and re.fullmatch(r"[-0-9.,\s]+", risk):
+                continue
             detail = f"maturity {c.get('maturity_score', '-')}/5"
-            if c.get("key_risk"):
-                detail += f"; {c.get('key_risk')}"
+            if risk:
+                detail += f"; {risk}"
             rows.append((
-                str(c.get("component") or "Component"),
+                name,
                 detail,
                 _agent_name(internal, "Internal Risk"),
                 _agent_sources(internal),
             ))
+    if rows:
+        _add_heading(doc, "2.2.3 Technology & scalability", level=3)
         _add_agent_source_table(doc, rows)
 
     # --- 2.3 Management Quality (live TOC slot) ---
@@ -1259,16 +1508,19 @@ def _compose_company(doc: Document, ctx: BuildContext, section: StorylineSection
         for person in c_suite[:8]:
             if not isinstance(person, dict):
                 continue
-            name = str(person.get("name") or "-")
+            name = printable_person_name(str(person.get("name") or ""))
+            if not name:
+                continue
             role = str(person.get("role") or "")
             crit = person.get("criticality")
             detail = role + (f" · criticality {crit}/5" if crit is not None else "")
             rows.append((name, detail, _agent_name(mgmt, "Management Quality"), _agent_sources(mgmt)))
-        _add_agent_source_table(
-            doc,
-            rows,
-            col_headers=("Executive", "Role / criticality", "Agent", "Source document(s)"),
-        )
+        if rows:
+            _add_agent_source_table(
+                doc,
+                rows,
+                col_headers=("Executive", "Role / criticality", "Agent", "Source document(s)"),
+            )
     else:
         mf = _findings(mgmt, limit=4)
         if mf:
@@ -1294,17 +1546,21 @@ def _compose_company(doc: Document, ctx: BuildContext, section: StorylineSection
             for ex in execs[:6]:
                 if not isinstance(ex, dict):
                     continue
+                name = printable_person_name(str(ex.get("name") or ""))
+                if not name:
+                    continue
                 rows.append((
-                    str(ex.get("name") or "-"),
+                    name,
                     f"{ex.get('role', '')} · succession {ex.get('succession_risk', '-')}",
                     _agent_name(exec_risk, "Execution Risk"),
                     _agent_sources(exec_risk),
                 ))
-            _add_agent_source_table(
-                doc,
-                rows,
-                col_headers=("Executive", "Succession posture", "Agent", "Source document(s)"),
-            )
+            if rows:
+                _add_agent_source_table(
+                    doc,
+                    rows,
+                    col_headers=("Executive", "Succession posture", "Agent", "Source document(s)"),
+                )
 
     _sources_attribution(doc, agents)
 
@@ -1459,8 +1715,13 @@ def _compose_legal(doc: Document, ctx: BuildContext, section: StorylineSection) 
         if metrics:
             rows = [
                 (str(k), str(v), _agent_name(supply, "Supply Chain Resilience"), _agent_sources(supply))
-                for k, v in list(metrics.items())[:6]
-                if v is not None and str(v).strip()
+                for k, v in list(metrics.items())[:8]
+                if v is not None
+                and str(v).strip()
+                and not (
+                    str(k).lower().endswith("_count")
+                    and str(v).strip() in {"0", "0.0"}
+                )
             ]
             if rows:
                 _add_agent_source_table(
@@ -1484,28 +1745,38 @@ def _compose_appendices(doc: Document, ctx: BuildContext) -> None:
     _add_heading(doc, "Appendices — Source Index", level=1)
     appendices = _resolve_agent(ctx, "appendices")
     ap_spec = _spec(appendices) if appendices else {}
-    snapshot = str(ap_spec.get("insight_snapshot") or "").strip()
+    snapshot = _clean_prose(str(ap_spec.get("insight_snapshot") or "").strip(), ctx=ctx)
     _add_insight(
         doc,
-        snapshot[:400]
+        snapshot
         if snapshot
         else "Agent → primary source document map from this deal's workflow outputs.",
     )
     claims = ap_spec.get("claim_register") if isinstance(ap_spec.get("claim_register"), list) else []
     if claims:
+        from agetic_cdd_api.report_ic_memo import readable_claim_sentence
+        from agetic_cdd_api.services_metric_hygiene import is_register_dump
+
         _add_heading(doc, "Claim register (Appendices agent)", level=2)
         claim_rows: list[tuple[str, str, str, str]] = []
-        for c in claims[:15]:
+        for c in claims:
             if not isinstance(c, dict):
+                continue
+            text = _clean_prose(str(c.get("text") or ""), ctx=ctx)
+            if not text or is_register_dump(text) or _is_noisy(text) or _is_count_stub(text):
+                continue
+            if not readable_claim_sentence(text):
                 continue
             claim_rows.append(
                 (
                     str(c.get("claim_id") or "")[:24],
-                    str(c.get("text") or "")[:80],
+                    text,
                     str(c.get("source_category") or "")[:18],
                     str(c.get("locator") or "")[:40],
                 )
             )
+            if len(claim_rows) >= 15:
+                break
         if claim_rows:
             _add_agent_source_table(
                 doc,
@@ -1539,7 +1810,7 @@ def _compose_appendices(doc: Document, ctx: BuildContext) -> None:
         col_headers=("Agent", "Code", "Slug", "Source document(s)"),
     )
     if len(rows) > 40:
-        _add_para(doc, f"…and {len(rows) - 40} additional agents omitted from the printed index.")
+        _add_para(doc, f"and {len(rows) - 40} additional agents omitted from the printed index.")
 
     # G1 — released databook financial history (honest consume; never agent-only finals).
     try:
@@ -1622,6 +1893,7 @@ class StrategyReportBuilder(ReportBuilder):
         yield _evt("section", "Generating appendices", i=current, total=total)
 
     def export_artifact(self, ctx: BuildContext) -> str:
+        bind_report_print_ctx(ctx)
         doc = Document()
         for section in doc.sections:
             section.top_margin = Inches(0.85)

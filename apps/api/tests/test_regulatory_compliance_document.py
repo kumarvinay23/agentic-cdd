@@ -391,3 +391,34 @@ def test_build_prefers_heuristic_when_flagged() -> None:
     assert spec.get("role_code") == "F-04" or spec.get("dd_code") == "F-04"
     assert isinstance(spec.get("deal_slots"), dict)
     assert spec.get("rc_evidence_qa")
+
+
+def test_normalise_accepts_boolean_register_fields() -> None:
+    from agetic_cdd_api.agent_document_regulatory_compliance import (
+        _heuristic_regulatory_compliance_spec,
+        _normalise_llm_spec,
+    )
+
+    heur = _heuristic_regulatory_compliance_spec(
+        company="Test3",
+        corpus=_rc_corpus(),
+        sources=["06_Legal_Due_Diligence.pdf"],
+        geography="India",
+        legacy_spec=_legacy(),
+    )
+    out = _normalise_llm_spec(
+        {
+            "litigation_register": True,
+            "obligations": False,
+            "permit_register": True,
+            "applicable_regime": True,
+            "counsel_letter": True,
+        },
+        heur=heur,
+        corpus=_rc_corpus(),
+    )
+    assert isinstance(out.get("litigation_register"), list)
+    assert isinstance(out.get("obligations"), list)
+    assert isinstance(out.get("permit_register"), list)
+    assert isinstance(out.get("applicable_regime"), list)
+    assert isinstance(out.get("counsel_letter"), dict)

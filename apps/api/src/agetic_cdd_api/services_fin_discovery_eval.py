@@ -1,7 +1,7 @@
 """Golden VDR eval harness for Gate-2-miss fin discovery.
 
 Measures recovery rate and false-promote rate on curated rooms:
-- miss_recoverable (Umoja-class opaque hist packs)
+- miss_recoverable (opaque hist packs)
 - trap_no_promote (CIM / forecast)
 - gate_pass (discovery must stay off the hot path)
 

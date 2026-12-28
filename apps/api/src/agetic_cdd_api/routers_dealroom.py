@@ -31,11 +31,11 @@ from agetic_cdd_api.services_databook_source import lines_for_deal, view_for_dea
 from agetic_cdd_api.services_databook_consume import (
     filter_material_promoted,
     load_promoted_metrics,
-    promoted_csv,
 )
 from agetic_cdd_api.services_databook_release import create_release, list_releases
 from agetic_cdd_api.services_databook_store import load_current_release
 from agetic_cdd_api.services_databook_excel import (
+    build_databook_export_csv_zip,
     build_editable_workbook,
     import_edited_workbook,
 )
@@ -521,20 +521,22 @@ def cdd_databook_promoted_csv(
     auth: AuthContext = Depends(get_current_auth),
     db: Session = Depends(get_db),
 ):
+    """CSV export of every Databook tab as a zip (legacy path name kept).
+
+    ``material`` / ``min_abs`` remain accepted for API compatibility; the zip
+    always includes Financial history, Needs review, Validation pack,
+    Derived data and Findings.
+    """
     from fastapi.responses import Response
 
+    _ = (material, min_abs)  # retained for callers; full pack is exported
     deal = get_deal(db, org_id=auth.organization.id, deal_id=deal_id)
-    metrics = filter_material_promoted(
-        load_promoted_metrics(deal),
-        material_only=material,
-        min_abs=min_abs,
-    )
-    body = promoted_csv(metrics)
+    body = build_databook_export_csv_zip(deal)
     return Response(
         content=body,
-        media_type="text/csv; charset=utf-8",
+        media_type="application/zip",
         headers={
-            "Content-Disposition": f'attachment; filename="{deal.slug or deal_id}-promoted.csv"',
+            "Content-Disposition": f'attachment; filename="{deal.slug or deal_id}-databook.csv.zip"',
         },
     )
 

@@ -184,6 +184,7 @@ CLAIMS_ABS_TOLERANCE = 0.005
 ClaimVerdict = Literal[
     "agrees",
     "contradicted",
+    "unresolved",  # A6 — two evidenced sources differ; never auto-reject
     "false_gap",
     "wrong_line",
     "wrong_period",
@@ -241,6 +242,7 @@ class ClaimsLedgerDoc(BaseModel):
     qualitative_count: int = 0
     agrees: int = 0
     contradicted: int = 0
+    unresolved: int = 0
     unverifiable: int = 0
     pending: int = 0
     false_gap: int = 0
@@ -1183,6 +1185,14 @@ class ExhibitContract(BaseModel):
     footing_detail: str = ""
     # soft = keep matrix visible with held chrome; hard = refuse-draw stub (Fix 2 default).
     hold_mode: Literal["hard", "soft"] = "hard"
+    # B1 — one source basis per exhibit (accounts | workbook | diligence | unknown).
+    source_basis: Literal["accounts", "workbook", "cim", "diligence", "unknown"] = (
+        "accounts"
+    )
+    # A5 — optional EBITDA definition lock for earnings exhibits.
+    ebitda_concept: (
+        Literal["opinc_da", "accounts_row", "workbook_cim", "diligence", ""] | None
+    ) = None
 
 
 class TocEntry(BaseModel):
@@ -1228,6 +1238,25 @@ class SlideSpec(BaseModel):
     # Fix 4 — fact_ids cited by headline/observations after narrative bind.
     narrative_fact_ids: list[str] = Field(default_factory=list)
     narrative_bind_faults: list[str] = Field(default_factory=list)
+    # RL-1 — insight_ids cited by headline/observations, and comparative or
+    # causal sentences that cite none.
+    narrative_insight_ids: list[str] = Field(default_factory=list)
+    insight_bind_faults: list[str] = Field(default_factory=list)
+    # RL-3 — templates behind a composed headline and observations, the legacy
+    # sentences they replaced, and why the page is only partial.
+    composed_templates: list[str] = Field(default_factory=list)
+    dropped_observations: list[str] = Field(default_factory=list)
+    partial_reason: str = ""
+    # RL-8 — the independent review: pass or the tests the page failed.
+    review_passed: bool | None = None
+    review_failed_tests: list[str] = Field(default_factory=list)
+    # RL-7 — paragraph label, rank and pin by observation text, for the fitted panel.
+    observation_meta: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # RL-4 — method rules fired on this slide; their display text sits in the
+    # footer line or the slide notes, never in the observations.
+    rules_fired: list[str] = Field(default_factory=list)
+    method_footer: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
     # Fix 2 — optional footing contract; failed contracts must not draw a matrix.
     exhibit_contract: ExhibitContract | None = None
     # Fix 8 — completeness instead of silent holes; blocked when schedule has open block flags.

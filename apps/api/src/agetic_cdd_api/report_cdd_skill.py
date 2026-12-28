@@ -23,7 +23,12 @@ import yaml
 from agetic_cdd_api.report_builder_base import BuildContext
 from agetic_cdd_api.report_cdd_audit import audit_exceptions, glossary_terms, slide_blob, verdict_rows
 from agetic_cdd_api.report_cdd_calcs import DeckMath, derive
-from agetic_cdd_api.report_cdd_evidence import EvidenceBook, build_agent_evidence, prepare_evidence
+from agetic_cdd_api.report_cdd_evidence import (
+    EvidenceBook,
+    _format_perimeter,
+    build_agent_evidence,
+    prepare_evidence,
+)
 from agetic_cdd_api.report_cdd_factcheck import contradicts_profit_return, is_debug_line, is_plan_milestone
 from agetic_cdd_api.report_cdd_deck_v4 import (
     _clean,
@@ -66,11 +71,51 @@ def skill_dir() -> Path:
     return Path(__file__).resolve().parents[4] / "tools" / "cdd-report-builder"
 
 
-def _fit_line(text: str, limit: int = 160) -> str:
-    line = " ".join(str(text or "").split())
-    if len(line) <= limit:
-        return line
-    return line[:limit].rsplit(" ", 1)[0]
+def competitor_universe_rows(peers: Any, picture_name: str, company: str) -> list[list[str]]:
+    """Named peers plus the substitute, each kept as its own row."""
+    rows: list[list[str]] = []
+    seen: set[str] = set()
+    if isinstance(peers, list):
+        for row in peers[:6]:
+            if not isinstance(row, dict):
+                continue
+            name = _clean(row.get("name") or "")
+            if not name or name.lower() == company.lower() or name.lower() in seen:
+                continue
+            scope = str(row.get("classification") or row.get("scope") or "").strip()
+            outside = row.get("in_geography") is False or bool(re.search(r"(?i)national|out of geography|outside", scope))
+            local = row.get("in_geography") is True or bool(re.search(r"(?i)\blocal\b", scope))
+            kind = "Outside geography" if outside and not local else (scope or "—")
+            geography = _clean(row.get("geography") or "—")
+            if outside and not local:
+                geography = _clean(f"Outside geography · {geography}")
+            rows.append([
+                name,
+                _clean(kind),
+                geography,
+                _clean(row.get("overlap") or row.get("note") or "—"),
+            ])
+            seen.add(name.lower())
+    for piece in re.split(r",| and ", str(picture_name or "")):
+        name = _clean(piece)
+        if not name or name.lower() in seen or name.lower() == company.lower():
+            continue
+        rows.append([name, "Named in the CIM", "—", "Named on the CIM competitive page"])
+        seen.add(name.lower())
+    return rows
+
+
+def _fit_line(text: str) -> str:
+    """One line of text, whole; the renderer fits it to its box."""
+    return " ".join(str(text or "").split())
+
+
+def _cagr_present(ctx: BuildContext) -> bool:
+    from agetic_cdd_api.services_pack_basis import market_volume_cells
+
+    spec = _spec(_resolve(ctx, "market_volume_and_growth"))
+    rows = market_volume_cells(spec, fmt=lambda block: str(block))
+    return any(label == "CAGR %" and status == "present" for label, _value, status in rows)
 
 
 def _polish_finding_money(text: str) -> str:
@@ -97,29 +142,6 @@ def _polish_finding_money(text: str) -> str:
     )
 
 
-def _format_perimeter(value: Any, limit: int = 150) -> str:
-    """Human perimeter text — never a raw Python dict / list repr."""
-    if isinstance(value, dict):
-        bits = []
-        for key, raw in value.items():
-            label = str(key).replace("_", " ").strip()
-            if isinstance(raw, (list, tuple)):
-                body = ", ".join(str(item).strip() for item in raw if str(item).strip())
-            else:
-                body = " ".join(str(raw or "").split())
-            if label and body:
-                bits.append(f"{label}: {body}")
-        text = "; ".join(bits) if bits else ""
-    elif isinstance(value, (list, tuple)):
-        text = "; ".join(" ".join(str(item or "").split()) for item in value if str(item or "").strip())
-    else:
-        text = " ".join(str(value or "").split())
-        if text.startswith("{") and ":" in text:
-            text = text.strip("{}")
-            text = "; ".join(part.strip().strip("'\"") for part in text.split(",") if part.strip())
-    return _clean(text, limit) if text else ""
-
-
 def _exception_slide_label(gap: dict[str, Any], filled: set[str]) -> str:
     """Prefer a slide that actually shipped; otherwise a count of withheld templates."""
     refs = [str(item) for item in (gap.get("slides") or []) if item]
@@ -134,18 +156,38 @@ def _exception_slide_label(gap: dict[str, Any], filled: set[str]) -> str:
 
 
 def _title(text: str) -> dict[str, Any]:
-    return {"text": _clean(text, 165), "refs": _refs_now(), "kind": "interpretation"}
+    return {"text": _clean(text), "refs": _refs_now(), "kind": "interpretation"}
 
 
 def _text(text: str) -> dict[str, Any]:
-    return {"type": "text", "text": _clean(text, 320), "refs": _refs_now(), "kind": "fact"}
+    return {"type": "text", "text": _clean(text), "refs": _refs_now(), "kind": "fact"}
 
 
 def _bullets(items: list[str]) -> dict[str, Any]:
     return {
         "type": "bullets",
-        "items": [{"text": _clean(item, 170), "refs": _refs_now(), "kind": "fact"} for item in items if _filled(item)],
+        "items": [{"text": _clean(item), "refs": _refs_now(), "kind": "fact"} for item in items if _filled(item)],
     }
+
+
+def _share_rank(item: dict[str, Any]) -> float:
+    match = re.search(r"(\d+(?:\.\d+)?)", str(item.get("share") or ""))
+    if match:
+        return float(match.group(1))
+    amount = re.sub(r"[^0-9.\-]", "", str(item.get("amount") or ""))
+    try:
+        return abs(float(amount))
+    except ValueError:
+        return 0.0
+
+
+def cap_cost_table_rows(costs: list[dict[str, Any]], *, limit: int = 9) -> list[dict[str, Any]]:
+    """Keep the largest stored cost shares so the value-chain table fits the slide."""
+    rows = [item for item in costs if isinstance(item, dict)]
+    if len(rows) <= limit:
+        return rows
+    ranked = sorted(rows, key=_share_rank, reverse=True)
+    return ranked[:limit]
 
 
 def _table(
@@ -156,7 +198,7 @@ def _table(
     return {
         "type": "table",
         "columns": columns,
-        "rows": [[_clean(cell, 90) for cell in row] for row in rows],
+        "rows": [[_clean(cell) for cell in row] for row in rows],
         "row_refs": row_refs if row_refs is not None else [_refs_now() for _ in rows],
     }
 
@@ -548,7 +590,7 @@ def _market_source(raw: object) -> str:
     if re.search(r"(?i)evidenced", text):
         logger.info("Market sizing source %r is not labelled an evidenced model", text)
         text = "company workbook"
-    return _clean(text, 40)
+    return _clean(text)
 
 
 def _graded_rows(math: DeckMath) -> list[list[str]]:
@@ -717,10 +759,13 @@ def _put_room_slides(slides: dict[str, Any], put, math: DeckMath, company: str) 
             _bind_ids([*math.contracts["ids"], math.contracts.get("revenue_id") or ""])
             note = "A contract total is not treated as company revenue."
             if math.contracts.get("share"):
+                basis = math.contracts.get("share_basis") or "accounts"
                 note = (
-                    f"The largest contract is {math.contracts['share']} of {math.contracts['year']} revenue. "
+                    f"The largest contract is {math.contracts['share']} of {math.contracts['year']} {basis} revenue. "
                     "The workbook's own name is kept."
                 )
+                if math.contracts.get("share_alt"):
+                    note = note.rstrip(".") + f". The same numerator is {math.contracts['share_alt']}."
             if math.dc_cases and math.dc_cases.get("run_rate") is not None:
                 note = (
                     note.rstrip(".")
@@ -728,7 +773,8 @@ def _put_room_slides(slides: dict[str, Any], put, math: DeckMath, company: str) 
                 )
             put(sid, {
                 "title": _title(
-                    f"The largest contract is {math.contracts['share']} of {math.contracts['year']} revenue"
+                    f"The largest contract is {math.contracts['share']} of {math.contracts['year']} "
+                    f"{math.contracts.get('share_basis') or 'accounts'} revenue"
                     if math.contracts.get("share") else
                     f"Largest contracts on record for {company}"
                 ),
@@ -773,9 +819,9 @@ def _put_room_slides(slides: dict[str, Any], put, math: DeckMath, company: str) 
                         ["Competitor", "Footprint", "Residential price", "Record"],
                         [
                             [
-                                _fit_line(row["name"], 40),
-                                _fit_line(row["footprint"], 70),
-                                _fit_line(row["price"], 40),
+                                _fit_line(row["name"]),
+                                _fit_line(row["footprint"]),
+                                _fit_line(row["price"]),
                                 "Web, outside the data room",
                             ]
                             for row in rows
@@ -881,7 +927,7 @@ def build_skill_content(
         while len(shown) < 5:
             shown.append(list(fillers[len(shown)]))
         for index, row in enumerate(shown, 1):
-            heads[f"col{index}_head"] = _clean(str(row[2]), 28)
+            heads[f"col{index}_head"] = _clean(str(row[2]))
             if str(row[1]).lower() == "ask":
                 elements[f"col{index}_body"] = _bullets([str(row[0])])
             else:
@@ -1110,17 +1156,17 @@ def build_skill_content(
             "subtitle": _title("These are the CIM's own history lines. They are not accounts."),
             "elements": {
                 "flow": _table(["When", "Event"], [[item["when"], item["what"]] for item in math.milestones[:6]]),
-                "right": _bullets([f"{item['when']}: {item['what']}" for item in math.milestones[:4]]),
+                "right": _bullets([f"{item['when']}: {item['what']}" for item in math.milestones]),
             },
         })
     elif isinstance(events, list) and events:
         rows = []
         for event in events[:6]:
             if isinstance(event, dict):
-                when = _clean(event.get("year") or event.get("date") or "—", 24)
-                what = _clean(event.get("event") or event.get("description") or "", 80)
+                when = _clean(event.get("year") or event.get("date") or "—")
+                what = _clean(event.get("event") or event.get("description") or "")
             else:
-                when, what = "—", _clean(event, 80)
+                when, what = "—", _clean(event)
             if what and not _is_cap_table_text(f"{when} {what}"):
                 rows.append([when, what])
         if rows:
@@ -1140,18 +1186,23 @@ def build_skill_content(
             "subtitle": _title("These are the CIM's figures. They are not a substitute for the accounts."),
             "elements": {
                 "flow": _table(["When", "As the CIM states"], [[item["when"], item["what"]] for item in math.cim_history]),
-                "right": _bullets([f"{item['when']}: {item['what']}" for item in math.cim_history[:4]]),
+                "right": _bullets([f"{item['when']}: {item['what']}" for item in math.cim_history]),
             },
         })
 
     if math.costs:
         cost_ids = [fid for item in math.costs for fid in (item.get("ids") or [item["id"]])]
         _bind_ids(cost_ids)
-        lead = next((item for item in math.costs if "labor" in item["name"].lower() and item.get("share")), None)
+        printed_costs = cap_cost_table_rows(math.costs, limit=9)
+        lead = next((item for item in printed_costs if "labor" in item["name"].lower() and item.get("share")), None)
         title = (
             f"{lead['name']} are {lead['share']} of {lead['year']} revenue"
             if lead else f"Cost lines on record for {company}"
         )
+        omitted = max(0, len(math.costs) - len(printed_costs))
+        takeaway = "Fleet adds maintenance, fuel, risk management, and other fleet. A cost without an amount is omitted."
+        if omitted:
+            takeaway += f" {omitted} smaller stored cost line(s) stay on the financial exhibits."
         put("S011_value_chain", {
             "title": _title(title),
             "subtitle": _title(
@@ -1160,11 +1211,9 @@ def build_skill_content(
             "elements": {
                 "table": _table(
                     ["Cost", "Amount", "Share"],
-                    [[item["name"], item["amount"], item["share"]] for item in math.costs],
+                    [[item["name"], item["amount"], item["share"]] for item in printed_costs],
                 ),
-                "takeaway": _text(
-                    "Fleet adds maintenance, fuel, risk management, and other fleet. A cost without an amount is omitted."
-                ),
+                "takeaway": _text(takeaway),
             },
         })
 
@@ -1177,9 +1226,9 @@ def build_skill_content(
                 continue
             share = seg.get("share_pct")
             share_txt = f"{float(share):.0f}%" if isinstance(share, (int, float)) else "—"
-            rows.append([_clean(seg["name"], 40), share_txt, _clean(seg.get("key_driver") or "", 60)])
+            rows.append([_clean(seg["name"]), share_txt, _clean(seg.get("key_driver") or "")])
             if isinstance(share, (int, float)):
-                cats.append(_clean(seg["name"], 24))
+                cats.append(_clean(seg["name"]))
                 vals.append(float(share))
         econ_rows = []
         for seg in segments:
@@ -1187,7 +1236,7 @@ def build_skill_content(
                 continue
             detail = seg.get("arr") or seg.get("price") or seg.get("arpu") or seg.get("locations")
             if _filled(detail):
-                econ_rows.append([_clean(seg["name"], 40), _clean(detail, 40), _clean(seg.get("locations") or "", 24) or "—"])
+                econ_rows.append([_clean(seg["name"]), _clean(detail), _clean(seg.get("locations") or "") or "—"])
         if len(econ_rows) >= 2:
             _bind(book, "economics")
             put("S012_business_model_flow", {
@@ -1370,7 +1419,14 @@ def build_skill_content(
                     "Market",
                     point_refs=book.buckets.get("sizing", [])[: len(cats)],
                 ),
-                "right": _bullets([f"{label} {value}" for label, value in metrics]),
+                "right": _bullets(
+                    [f"{label} {value}" for label, value in metrics]
+                    + (
+                        []
+                        if _cagr_present(ctx)
+                        else ["CAGR not in the data room"]
+                    )
+                ),
             },
         })
         if len(math.lines) >= 2:
@@ -1603,13 +1659,13 @@ def build_skill_content(
             })
 
     perimeter = _spec(_resolve(ctx, "market_definition")).get("perimeter") or _spec(_resolve(ctx, "market_definition")).get("insight_snapshot")
-    perimeter_text = _format_perimeter(perimeter, 150)
+    perimeter_text = _format_perimeter(perimeter)
     if perimeter_text and not _is_ownership_perimeter(perimeter_text):
         excluded = _spec(_resolve(ctx, "market_definition")).get("excluded") or []
-        rows = [["In perimeter", _format_perimeter(perimeter, 80)]]
+        rows = [["In perimeter", _format_perimeter(perimeter)]]
         if isinstance(excluded, list):
             for item in excluded[:3]:
-                item_text = _format_perimeter(item, 80)
+                item_text = _format_perimeter(item)
                 if item_text and not _is_ownership_perimeter(item_text) and not _is_cap_table_text(item_text):
                     rows.append(["Excluded", item_text])
         _bind(book, "perimeter")
@@ -1635,8 +1691,8 @@ def build_skill_content(
                 and not _is_qa_meta(str(evidence or ""))
             ):
                 rows.append([
-                    _clean(claim, 40),
-                    _clean(evidence or "Not in the data room", 60),
+                    _clean(claim),
+                    _clean(evidence or "Not in the data room"),
                 ])
         if rows:
             _bind(book, "claims")
@@ -1668,37 +1724,18 @@ def build_skill_content(
         })
 
     peers = _spec(_resolve(ctx, "competitor_identification")).get("competitors") or []
-    if isinstance(peers, list):
-        rows = []
-        for row in peers[:6]:
-            if not isinstance(row, dict):
-                continue
-            name = _clean(row.get("name") or "", 40)
-            if not name or name.lower() == company.lower():
-                continue
-            scope = str(row.get("classification") or row.get("scope") or "").strip()
-            outside = row.get("in_geography") is False or bool(re.search(r"(?i)national|out of geography|outside", scope))
-            local = row.get("in_geography") is True or bool(re.search(r"(?i)\blocal\b", scope))
-            kind = "Outside geography" if outside and not local else (scope or "—")
-            geography = _clean(row.get("geography") or "—", 28)
-            if outside and not local:
-                geography = _clean(f"Outside geography · {geography}", 40)
-            rows.append([
-                name,
-                _clean(kind, 28),
-                geography,
-                _clean(row.get("overlap") or row.get("note") or "—", 40),
-            ])
-        if rows:
-            _bind(book, "competitors")
-            put("S060_competitor_archetypes", {
-                "title": _title(f"Named competitors for {company}, with local names kept distinct from the rest"),
-                "subtitle": _title("A name the module marks as outside the stated geography is labelled, not treated as local."),
-                "elements": {
-                    "table": _table(["Competitor", "Type", "Geography", "Overlap"], rows),
-                    "takeaway": _text("A name without overlap is still listed, and marked thin."),
-                },
-            })
+    picture = math.picture if isinstance(getattr(math, "picture", None), dict) else {}
+    rows = competitor_universe_rows(peers, str(picture.get("name") or ""), company)
+    if rows:
+        _bind(book, "competitors")
+        put("S060_competitor_archetypes", {
+            "title": _title(f"Named competitors for {company}, with local names kept distinct from the rest"),
+            "subtitle": _title("A name the module marks as outside the stated geography is labelled, not treated as local."),
+            "elements": {
+                "table": _table(["Competitor", "Type", "Geography", "Overlap"], rows),
+                "takeaway": _text("A name without overlap is still listed, and marked thin. A substitute stays its own row."),
+            },
+        })
 
     same = _spec(_resolve(ctx, "customer_stickiness")).get("retention_on_same_population")
     same = same if isinstance(same, dict) else {}
@@ -1707,7 +1744,7 @@ def build_skill_content(
     nrr = _pct_from(same.get("nrr") if same else _spec(_resolve(ctx, "customer_stickiness")).get("nrr"))
     if math.retention:
         held = math.retention
-        population = _clean(held["population"], 60)
+        population = _clean(held["population"])
         _bind(book, "retention")
         put("S068_churn_triggers", {
             "title": _title(
@@ -1750,7 +1787,7 @@ def build_skill_content(
             cats.append("NRR")
             series_vals.append(nrr)
             notes.append(f"NRR {nrr:.1f}%")
-        population = _clean(same.get("population") or "the stated population", 60)
+        population = _clean(same.get("population") or "the stated population")
         _bind(book, "retention")
         put("S044_gf3_channel_stickiness", {
             "title": _title(f"Retention for {company} on {population}"),
@@ -1825,8 +1862,8 @@ def build_skill_content(
                 and not _is_qa_meta(str(lever.get("effect") or lever.get("evidence") or ""))
             ):
                 rows.append([
-                    _clean(lever.get("name") or lever.get("lever"), 40),
-                    _clean(lever.get("effect") or lever.get("evidence") or "Untested", 60),
+                    _clean(lever.get("name") or lever.get("lever")),
+                    _clean(lever.get("effect") or lever.get("evidence") or "Untested"),
                 ])
         if rows:
             _bind(book, "levers")
@@ -2023,7 +2060,7 @@ def build_skill_content(
                                 unit="$",
                                 point_refs=[ref for _label, _amount, ref in chart_points],
                             ),
-                            "right": _bullets(notes[:5]),
+                            "right": _bullets(notes),
                         },
                     })
     if math.logos:
@@ -2113,7 +2150,7 @@ def build_skill_content(
                     ["Driver", "Baseline", "Growth case"],
                     [[row["driver"], row["baseline"], row["growth_case"]] for row in math.quotas["rows"]],
                 ),
-                "right": _bullets(quota_notes[:5]),
+                "right": _bullets(quota_notes),
             },
         })
     if math.zips:
@@ -2179,7 +2216,7 @@ def build_skill_content(
             "subtitle": _title("Status, actual and plan are shown only where the module stored them."),
             "elements": {
                 "left": _table(["Initiative", "Status", "Actual", "Plan", "Change"], init_rows),
-                "right": _bullets(notes[:4]),
+                "right": _bullets(notes),
             },
         })
     products = (math.forward or {}).get("products") or {}
@@ -2365,7 +2402,7 @@ def build_skill_content(
             ("bottom_up_size", "Bottom-up size"),
         ):
             if _filled(bottom.get(key)) and not _is_ledger_sizing_text(str(bottom.get(key))):
-                rows.append([label, _clean(bottom.get(key), 80)])
+                rows.append([label, _clean(bottom.get(key))])
         for step in math.haircuts:
             rows.append([f"After haircut {step['step']}", f"{step['output']:.2f} million at {step['rate']:.1f}%"])
         if rows:
@@ -2400,7 +2437,7 @@ def build_skill_content(
         flow = []
         for row in math.adjacent:
             actual = f"{row['actual']:.2f}" if row["actual"] is not None else "—"
-            flow.append([row["name"], _clean(row["basis"], 70), f"{row['som']:.2f}", actual])
+            flow.append([row["name"], _clean(row["basis"]), f"{row['som']:.2f}", actual])
             if row["capture"] is not None:
                 notes.append(f"{row['name']}: stated sales are {row['capture']:.1f}% of that line's SOM.")
         put("S090_sizing_method_adjacent", {
@@ -2576,7 +2613,17 @@ def build_skill_content(
         size=8,
     )
     filled.add("S101_exceptions")
-    glossary = _glossary_terms(ctx, slides)
+    # RL-3 — analysis pages take their title and observations from insight records.
+    try:
+        from agetic_cdd_api.services_composer import compose_cdd_pages
+
+        compose_cdd_pages(slides, deal_key=ctx.deal_slug, book=book)
+    except Exception as exc:  # noqa: BLE001 - the deck keeps its drafted text
+        logger.warning("CDD pages for %s were not composed from insights: %s", ctx.deal_slug, exc)
+    from agetic_cdd_api.services_method_rules import cdd_glossary_rows, place_cdd_pages
+
+    fired = place_cdd_pages(slides, exempt_pages=_method_pages(skill_dir()))
+    glossary = _with_rule_terms(_glossary_terms(ctx, slides), cdd_glossary_rows(fired))
     if glossary:
         pages = []
         for start in range(0, len(glossary), 10):
@@ -2592,7 +2639,7 @@ def build_skill_content(
                     "table": {
                         "type": "table",
                         "columns": ["Term", "Meaning in this report"],
-                        "rows": [[term, _clean(meaning, 140)] for term, meaning in chunk],
+                        "rows": [[term, _clean(meaning)] for term, meaning in chunk],
                         "row_refs": [["RUN:glossary"] for _ in chunk],
                     },
                     "takeaway": {
@@ -2611,11 +2658,107 @@ def build_skill_content(
     sm = yaml.safe_load((skill / "config" / "slide_map.yaml").read_text())
     divider_ids = {slide["id"] for slide in sm["slides"] if slide.get("archetype") == "divider"}
     keep = filled | {"S004_contents", "S101_exceptions"} | divider_ids
+    # RL-5 — a blocked page renders from the databook when its schedule is already stored.
+    sections = {str(slide["id"]): str(slide.get("section") or "") for slide in sm["slides"]}
+    deal_key = str(getattr(ctx, "deal_slug", None) or "")
+    try:
+        from agetic_cdd_api.services_schedule_fallback import fallback_page
+
+        for sid in _slide_ids(skill):
+            if sid in keep:
+                continue
+            payload = fallback_page(deal_key, sid, section=sections.get(sid))
+            if payload:
+                slides[sid] = payload
+                filled.add(sid)
+                keep.add(sid)
+        # Fallback runs after compose, so write the analysis title onto those pages.
+        from agetic_cdd_api.services_composer import apply_to_cdd_pages, last_composition
+
+        composition = last_composition(deal_key, "CDD")
+        fallback_slides = {
+            sid: slides[sid]
+            for sid in filled
+            if isinstance(slides.get(sid), dict) and slides[sid].get("fallback")
+        }
+        if composition is not None and fallback_slides:
+            apply_to_cdd_pages(fallback_slides, composition, book)
+        from agetic_cdd_api.services_composer import composer_policy
+        from agetic_cdd_api.services_exhibit_bind import bind_cdd_title
+
+        composer_pages = set(((composer_policy().get("pages") or {}).get("CDD") or {}))
+        for sid, payload in list(slides.items()):
+            if sid not in composer_pages:
+                continue
+            target = payload[0] if isinstance(payload, list) and payload else payload
+            if isinstance(target, dict):
+                alternates = []
+                if composition is not None and sid in composition.pages:
+                    page = composition.pages[sid]
+                    alternates = [item.text for item in ([page.title] if page.title else []) + page.alternate_titles]
+                bind_cdd_title(target, alternates, page_id=sid)
+                from agetic_cdd_api.services_exhibit_bind import align_cdd_reasoning
+
+                align_cdd_reasoning(target, page_id=sid)
+    except Exception as exc:  # noqa: BLE001 - a failed fallback leaves the withhold list unchanged
+        logger.warning("databook fallback was not applied: %s", exc)
+    # RL-8 — asks and review run after fallback overlay so every composer page is scored.
+    try:
+        from agetic_cdd_api.services_fdd_register import attach_cdd_asks
+        from agetic_cdd_api.services_review import review_cdd_pages
+
+        requests = attach_cdd_asks(slides, deal_slug=str(ctx.deal_slug or ""))
+        review_cdd_pages(slides, deal_key=str(ctx.deal_slug or ""), requests=requests)
+    except Exception as exc:  # noqa: BLE001 - a failed review leaves the composed page
+        logger.warning("CDD pages for %s were not reviewed: %s", ctx.deal_slug, exc)
     withhold = [
-        {"id": sid, "exception": "E1-NOT-PROVIDED", "reason": "No exhibit in the loaded modules for this page."}
+        {
+            "id": sid,
+            "page_id": sid,
+            "exception": "E1-NOT-PROVIDED",
+            "reason": "No exhibit in the loaded modules for this page.",
+            "missing_evidence": ["exhibit"],
+            "title": sid,
+        }
         for sid in _slide_ids(skill)
         if sid not in keep
     ]
+    # O11 — one data_gap + info_request per withheld page; row-per-page appendix.
+    from agetic_cdd_api.services_cdd_gate import (
+        assert_deck_release_ok,
+        build_withheld_inventory,
+        exceptions_appendix_rows,
+        sanitise_deck_slides,
+    )
+
+    from agetic_cdd_api.services_composer import layout_policy
+
+    inventory = build_withheld_inventory(withhold)
+    appendix_rows = exceptions_appendix_rows(inventory)
+    # RL-6 — withheld-page requests take register IDs, and the deck resolves those links.
+    try:
+        from agetic_cdd_api.services_fdd_register import cdd_requests_for_inventory, resolve_cdd_links
+
+        cdd_requests = cdd_requests_for_inventory(ctx.deal_slug, inventory)
+        by_page = {
+            item.request_id: item.display_id
+            for item in cdd_requests
+            if item.display_id
+        }
+        for row in appendix_rows:
+            minted = by_page.get(str(row.get("info_request") or ""))
+            if minted:
+                row["info_request"] = minted
+        resolve_cdd_links(slides, cdd_requests)
+    except Exception as exc:  # noqa: BLE001 - the deck keeps its drafted request ids
+        logger.warning("CDD request links were not resolved: %s", exc)
+    o10_issues = sanitise_deck_slides(slides)
+    if o10_issues:
+        assert_deck_release_ok(slides)
+    # GATE-2 — release runs after fallback overlay and after the second review pass.
+    from agetic_cdd_api.services_release import assert_reasoning_release
+
+    assert_reasoning_release(str(ctx.deal_slug or ""), report_type="CDD", slides=slides)
 
     content = {
         "project": {
@@ -2627,7 +2770,10 @@ def build_skill_content(
             "footer": f"{company} · Commercial due diligence · Draft for discussion",
         },
         "slides": slides,
+        "layout": layout_policy(),
         "withhold": withhold,
+        "withheld_inventory": inventory,
+        "exceptions_appendix": appendix_rows,
         "calculations": math.payload(),
         **({"published_pages": math.published_pages} if math.published_pages else {}),
         "exceptions": [
@@ -2644,6 +2790,26 @@ def build_skill_content(
     return content, withhold
 
 
+def _method_pages(skill: Path) -> set[str]:
+    """Pages whose content is method: notice, contents and appendix pages keep their wording."""
+    from agetic_cdd_api.services_method_rules import method_policy
+
+    archetypes = set(method_policy().get("exempt_archetypes") or [])
+    sm = yaml.safe_load((skill / "config" / "slide_map.yaml").read_text())
+    return {
+        slide["id"]
+        for slide in sm["slides"]
+        if slide.get("archetype") in archetypes or slide.get("method_page")
+    }
+
+
+def _with_rule_terms(terms: list[tuple[str, str]], rule_rows: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Fired glossary rules replace a same-named term and are listed even if the term is not printed."""
+    rules = {term.lower(): (term, text) for term, text in rule_rows}
+    merged = [rules.pop(term.lower(), (term, meaning)) for term, meaning in terms]
+    return merged + list(rules.values())
+
+
 def _glossary_terms(ctx: BuildContext, slides: dict[str, Any]) -> list[tuple[str, str]]:
     raw = yaml.safe_load((skill_dir() / "config" / "glossary.yaml").read_text())
     terms = dict(raw.get("terms") or {})
@@ -2655,6 +2821,9 @@ def _glossary_terms(ctx: BuildContext, slides: dict[str, Any]) -> list[tuple[str
 
 
 def render_cdd_with_skill(ctx: BuildContext, out_path: Path) -> None:
+    from agetic_cdd_api.report_builder_base import bind_report_print_ctx
+
+    bind_report_print_ctx(ctx)
     skill = skill_dir()
     renderer = skill / "scripts" / "render_deck.py"
     template = skill / "assets" / "cdd_template.pptx"

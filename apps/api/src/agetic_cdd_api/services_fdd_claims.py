@@ -237,7 +237,10 @@ def _input_key_str(key: Any) -> str | None:
 def extract_financial_from_pl_lines(
     agent_key: str, pl_lines: list[Any]
 ) -> list[ClaimsLedgerEntry]:
-    out: list[ClaimsLedgerEntry] = []
+    from agetic_cdd_api.services_fdd_plausibility import assess_claim_candidate
+
+    # First pass: collect year values per metric for peer checks.
+    staged: list[tuple[str | None, str, int, float, str | None]] = []
     for line in pl_lines:
         if not isinstance(line, dict):
             continue
@@ -257,27 +260,48 @@ def extract_financial_from_pl_lines(
             value = _claim_number(value)
             if _is_absurd_growth(metric, value):
                 continue
-            text = f"{item or metric} FY{year} = {_claim_value_text(value, unit=unit)}"
-            out.append(
-                ClaimsLedgerEntry(
-                    claim_id=_claim_id(agent_key, metric, year, "fin"),
-                    source_agent=agent_key,
-                    text=text,
-                    kind="financial",
-                    metric_key=metric,
-                    fiscal_year=year,
-                    claimed_value=value,
-                    unit=unit,
-                    test_result="pending",
-                )
+            staged.append((metric, item, year, value, unit))
+
+    peers: dict[str, dict[int, float]] = {}
+    for metric, _item, year, value, _unit in staged:
+        key = (metric or "").lower()
+        peers.setdefault(key, {})[year] = value
+
+    out: list[ClaimsLedgerEntry] = []
+    for metric, item, year, value, unit in staged:
+        failure = assess_claim_candidate(
+            metric_key=metric,
+            fiscal_year=year,
+            value=value,
+            peer_by_year=peers.get((metric or "").lower(), {}),
+            source_agent=agent_key,
+            source_cell=f"{agent_key}:pl_lines:{metric}:FY{year}",
+        )
+        if failure is not None:
+            continue
+        text = f"{item or metric} FY{year} = {_claim_value_text(value, unit=unit)}"
+        out.append(
+            ClaimsLedgerEntry(
+                claim_id=_claim_id(agent_key, metric, year, "fin"),
+                source_agent=agent_key,
+                text=text,
+                kind="financial",
+                metric_key=metric,
+                fiscal_year=year,
+                claimed_value=value,
+                unit=unit,
+                test_result="pending",
             )
+        )
     return out
 
 
 def extract_financial_from_performance_metrics(
     agent_key: str, metrics: dict[str, Any]
 ) -> list[ClaimsLedgerEntry]:
-    out: list[ClaimsLedgerEntry] = []
+    from agetic_cdd_api.services_fdd_plausibility import assess_claim_candidate
+
+    staged: list[tuple[str, str | None, int, float]] = []
     for key, raw in metrics.items():
         value = _coerce_float(raw)
         if value is None:
@@ -291,6 +315,33 @@ def extract_financial_from_performance_metrics(
         if _is_absurd_growth(metric or metric_raw, value):
             continue
         year = int(m.group("year"))
+        staged.append((str(key), metric, year, value))
+
+    peers: dict[str, dict[int, float]] = {}
+    for _key, metric, year, value in staged:
+        peers.setdefault((metric or "").lower(), {})[year] = value
+
+    out: list[ClaimsLedgerEntry] = []
+    for key, metric, year, value in staged:
+        failure = assess_claim_candidate(
+            metric_key=metric,
+            fiscal_year=year,
+            value=value,
+            peer_by_year=peers.get((metric or "").lower(), {}),
+            source_agent=agent_key,
+            source_cell=f"{agent_key}:performance_metrics:{key}",
+        )
+        if failure is not None:
+            # B2 — never mint; caller / ledger also logs when run_id is known.
+            logger.info(
+                "extraction_failed skip_claim agent=%s metric=%s year=%s value=%s reason=%s",
+                agent_key,
+                metric,
+                year,
+                value,
+                failure.reason,
+            )
+            continue
         out.append(
             ClaimsLedgerEntry(
                 claim_id=_claim_id(agent_key, metric, year, "fin"),
@@ -347,28 +398,28 @@ def extract_qualitative_snippets(
     for key in ("summary", "findings"):
         val = payload.get(key)
         if isinstance(val, str) and len(val.strip()) >= 40:
-            candidates.append(val.strip()[:400])
+            candidates.append(val.strip())
         elif isinstance(val, list):
             for item in val[:5]:
                 if isinstance(item, str) and len(item.strip()) >= 40:
-                    candidates.append(item.strip()[:400])
+                    candidates.append(item.strip())
                 elif isinstance(item, dict):
                     text = item.get("text") or item.get("finding") or item.get("summary")
                     if isinstance(text, str) and len(text.strip()) >= 40:
-                        candidates.append(text.strip()[:400])
+                        candidates.append(text.strip())
 
     for key in ("insight_snapshot", "bridge_notes", "quality_verdict", "quality_flags"):
         val = spec.get(key)
         if isinstance(val, str) and len(val.strip()) >= 40:
-            candidates.append(val.strip()[:400])
+            candidates.append(val.strip())
         elif isinstance(val, list):
             for item in val[:5]:
                 if isinstance(item, str) and len(item.strip()) >= 24:
-                    candidates.append(item.strip()[:400])
+                    candidates.append(item.strip())
                 elif isinstance(item, dict):
                     text = item.get("text") or item.get("note") or item.get("flag")
                     if isinstance(text, str) and len(text.strip()) >= 24:
-                        candidates.append(text.strip()[:400])
+                        candidates.append(text.strip())
 
     seen: set[str] = set()
     for text in candidates[:8]:
@@ -641,6 +692,29 @@ def _format_claim_subject_percent(subject: str, claim: ClaimsLedgerEntry) -> str
     return text
 
 
+def _humanize_claim_subject(subject: str, claim: ClaimsLedgerEntry) -> str:
+    """A6 — ledger subjects are plain words, not snake_case variable names."""
+    text = " ".join(str(subject or "").split())
+    # Rewrite ``revenue_fy2024_usd_m = 11.869`` → ``Revenue FY2024 = 11.869``.
+    m = re.match(
+        r"(?i)^([a-z0-9_]+)_fy(\d{4})(?:_[a-z0-9_]+)?\s*=\s*(.+)$",
+        text,
+    )
+    if m:
+        from agetic_cdd_api.services_databook_consume import humanize_metric_key
+
+        lab = humanize_metric_key(m.group(1)) or m.group(1).replace("_", " ").title()
+        return f"{lab} FY{m.group(2)} = {m.group(3).strip()}"
+    if claim.metric_key and re.search(r"^[a-z0-9_]+$", text.split("=", 1)[0].strip()):
+        from agetic_cdd_api.services_databook_consume import humanize_metric_key
+
+        lab = humanize_metric_key(claim.metric_key) or claim.metric_key
+        rest = text.split("=", 1)[1].strip() if "=" in text else text
+        fy = f" FY{claim.fiscal_year}" if claim.fiscal_year else ""
+        return f"{lab}{fy} = {rest}" if "=" in text else f"{lab}{fy}: {text}"
+    return text
+
+
 def _stamp_claim(
     claim: ClaimsLedgerEntry,
     *,
@@ -654,15 +728,16 @@ def _stamp_claim(
         if claim.metric_key
         else (claim.text or "")
     )
+    subject = _humanize_claim_subject(subject, claim)
     subject = _format_claim_subject_percent(subject, claim)
     doc, loc = _target_from_fact(fact)
     if not doc and claim.cited_pages:
         doc = str(claim.cited_pages[0])
         loc = loc or (", ".join(claim.cited_pages[1:3]) if len(claim.cited_pages) > 1 else None)
     update = {
-        "subject": subject[:400],
-        "target_document": doc[:240],
-        "target_location": (loc[:240] if loc else None),
+        "subject": subject,
+        "target_document": doc,
+        "target_location": (loc if loc else None),
         "verdict": verdict,
         "test_result": verdict,  # keep legacy field in sync
         "failed": failed,
@@ -764,7 +839,8 @@ def evaluate_financial_claim(
             return _stamp_claim(claim, verdict="unverifiable", failed=True, fact=fact)
         if is_zero_claim_false_gap(float(claim.claimed_value), float(fact.value)):
             return _stamp_claim(claim, verdict="false_gap", failed=True, fact=fact)
-        return _stamp_claim(claim, verdict="contradicted", failed=True, fact=fact)
+        # A6 — dual evidenced sources differ → unresolved (never auto-reject).
+        return _stamp_claim(claim, verdict="unresolved", failed=False, fact=fact)
 
     if fact.value is None:
         return _stamp_claim(claim, verdict="unverifiable", failed=True, fact=fact)
@@ -784,7 +860,8 @@ def evaluate_financial_claim(
         return _stamp_claim(claim, verdict="unverifiable", failed=True, fact=fact)
     if is_zero_claim_false_gap(float(claim.claimed_value), float(fact.value)):
         return _stamp_claim(claim, verdict="false_gap", failed=True, fact=fact)
-    stamped = _stamp_claim(claim, verdict="contradicted", failed=True, fact=fact)
+    # A6 — store both values; unresolved, not contradicted/rejected.
+    stamped = _stamp_claim(claim, verdict="unresolved", failed=False, fact=fact)
     if not stamped.target_document:
         return stamped.model_copy(
             update={
@@ -896,7 +973,7 @@ def _append_claim_requests(
             # Empty/missing book cell (0) vs material claimed — not a real gap.
             if b < 1e-9 and c >= 0.1:
                 return True
-            # Empty/zero agent claim vs material databook — false gap (Test6/Umoja).
+            # Empty/zero agent claim vs material databook — false gap.
             if is_zero_claim_false_gap(float(claimed), float(book)):
                 return True
             if c < 1e-9 and b >= 1000.0:
@@ -939,6 +1016,8 @@ def _append_claim_requests(
             verdict = str(claim.test_result or "").strip()
         # wrong_period is a ledger classification for open/plan years — not a
         # client RFI (those titles were leaking "(wrong period)" across the deck).
+        # A6 — unresolved dual-source diffs stay on the ledger / recon page;
+        # they do not mint client RFIs that reject an accounts figure.
         if claim.kind != "financial" or verdict not in {
             "contradicted",
             "unverifiable",
@@ -948,6 +1027,15 @@ def _append_claim_requests(
             continue
         claimed = claim.claimed_value
         book = claim.databook_value
+        # B2 — never open RFIs from scale-outlier claims (e.g. -808.91 USD M).
+        from agetic_cdd_api.services_fdd_plausibility import is_scale_outlier
+
+        if is_scale_outlier(
+            claim.metric_key,
+            float(claimed) if claimed is not None else None,
+            peer_values=[float(book)] if book is not None else None,
+        ):
+            continue
         # Scale-mismatch / sticky grains: do not open "98097" / "9436" RFIs.
         if _sticky_rfi(
             float(claimed) if claimed is not None else None,
@@ -1011,7 +1099,15 @@ def _append_claim_requests(
         updated_at=_now(),
         items=items,
     )
-    return save_request_list(doc)
+    saved = save_request_list(doc)
+    from agetic_cdd_api.services_fdd_register import sync_register
+
+    _findings, synced = sync_register(
+        deal_slug,
+        run_id,
+        prior_requests=list(existing.items) if existing is not None else None,
+    )
+    return synced or saved
 
 
 def build_claims_ledger(
@@ -1032,6 +1128,16 @@ def build_claims_ledger(
     raw_claims: list[ClaimsLedgerEntry] = []
     for agent in agents:
         raw_claims.extend(extract_claims_from_agent(deal_slug, agent))
+
+    # B2 — second-pass plausibility: drop scale outliers / zero-amid-nonzero
+    # before evaluation or RFI mint; log to extraction_failures.jsonl.
+    from agetic_cdd_api.services_fdd_plausibility import (
+        filter_plausible_financial_claims,
+    )
+
+    raw_claims, extraction_failures = filter_plausible_financial_claims(
+        raw_claims, deal_slug=deal_slug, run_id=run_id
+    )
 
     tested: list[ClaimsLedgerEntry] = []
     dropped_self = 0
@@ -1058,8 +1164,8 @@ def build_claims_ledger(
             tested.append(
                 claim.model_copy(
                     update={
-                        "subject": (claim.subject or claim.text or "")[:400],
-                        "target_document": doc[:240],
+                        "subject": (claim.subject or claim.text or ""),
+                        "target_document": doc,
                         "target_location": (
                             ", ".join(cites[1:3]) if len(cites) > 1 else None
                         ),
@@ -1079,6 +1185,7 @@ def build_claims_ledger(
     counts = {
         "agrees": sum(1 for c in tested if _verdict_of(c) == "agrees"),
         "contradicted": sum(1 for c in tested if _verdict_of(c) == "contradicted"),
+        "unresolved": sum(1 for c in tested if _verdict_of(c) == "unresolved"),
         "unverifiable": sum(1 for c in tested if _verdict_of(c) == "unverifiable"),
         "pending": sum(1 for c in tested if _verdict_of(c) == "pending"),
         "false_gap": sum(1 for c in tested if _verdict_of(c) == "false_gap"),
@@ -1097,6 +1204,7 @@ def build_claims_ledger(
         qualitative_count=sum(1 for c in tested if c.kind == "qualitative"),
         agrees=counts["agrees"],
         contradicted=counts["contradicted"],
+        unresolved=counts["unresolved"],
         unverifiable=counts["unverifiable"],
         pending=counts["pending"],
         false_gap=counts["false_gap"],
@@ -1108,13 +1216,25 @@ def build_claims_ledger(
         claims=tested,
         notes=[
             "Fix 6 — Subject = agent assertion; Target = document + source location.",
-            "Verdicts: agrees | contradicted | false_gap | wrong_line | wrong_period | unverifiable.",
+            "Verdicts: agrees | contradicted | unresolved | false_gap | wrong_line | "
+            "wrong_period | unverifiable.",
             "Self-comparisons (databook vs databook) are dropped.",
             "Agent figures never seed exhibits (R2).",
+            "A6 — dual-source differences are unresolved (never auto-reject).",
+            "B2 — implausible extracts (scale / zero-amid-nonzero / material gap) "
+            "are extraction_failed and never mint claims or RFIs.",
             f"Module unreliable when fail_rate > {CLAIMS_RELIABILITY_FAIL_THRESHOLD:.0%}.",
             *(
                 [f"Dropped {dropped_self} self-comparison row(s)."]
                 if dropped_self
+                else []
+            ),
+            *(
+                [
+                    f"B2 dropped {len(extraction_failures)} extraction_failed "
+                    "candidate(s)."
+                ]
+                if extraction_failures
                 else []
             ),
         ],
