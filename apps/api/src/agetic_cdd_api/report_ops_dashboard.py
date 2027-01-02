@@ -297,6 +297,7 @@ def revenue_ebitda_summary_rows(
     fy_cols: list[tuple[int, str]],
     grid_by_family: dict[str, dict[int, float]],
     closed_fy: int | None = None,
+    deal_slug: str | None = None,
 ) -> tuple[list[list[Any]], str]:
     """Closed-year Revenue & EBITDA summary.
 
@@ -350,12 +351,21 @@ def revenue_ebitda_summary_rows(
             grid_ev = (grid_by_family.get("ebitda") or {}).get(year)
             if isinstance(grid_ev, (int, float)):
                 ev = float(grid_ev)
+        try:
+            from agetic_cdd_api.services_pack_basis import labelled_fy_ebitda_views
+
+            labelled = labelled_fy_ebitda_views(deal_slug).get(int(year))
+            if labelled is not None:
+                _view, value, _currency = labelled
+                ev = value / 1_000_000.0 if abs(value) >= 1000 else value
+        except Exception:
+            pass
         growth: Any = "-"
         if isinstance(rv, float) and isinstance(prev_rev, float) and prev_rev != 0:
             growth = f"{round((rv - prev_rev) / abs(prev_rev) * 100, 1)}%"
         margin: Any = "-"
         if isinstance(rv, float) and isinstance(ev, float) and rv != 0:
-            margin = f"{round(ev / rv * 100, 1)}%"
+            margin = f"{round(ev / rv * 100, 2)}%"
         rows.append([
             f"FY{year}",
             _grid_display(rv, "revenue") if isinstance(rv, float) else "-",
@@ -475,6 +485,8 @@ def _canonical_family(name: str) -> str:
     aliases = {
         "net_revenue": "revenue",
         "revenue_usd": "revenue",
+        "rev_actual_usd": "revenue",
+        "rev_actual": "revenue",
         "total_revenue": "revenue",
         "total_revenues": "revenue",
         "gross_margin": "gross_margin",
@@ -948,11 +960,63 @@ def ops_cash_pack_check(
     return ops_cash_matches_series(cash.latest, grid_by_family, closed_fy=closed_fy)
 
 
+def overlay_labelled_ebitda_facts(
+    facts: list[MetricFact],
+    deal_slug: str | None,
+) -> list[MetricFact]:
+    """Use the labelled databook EBITDA view on scorecard and financial rows."""
+    from agetic_cdd_api.services_pack_basis import labelled_fy_ebitda_views
+
+    views = labelled_fy_ebitda_views(deal_slug)
+    if not views:
+        return facts
+    out: list[MetricFact] = []
+    seen: set[int] = set()
+    for fact in facts:
+        family = _canonical_family(fact.family or fact.label)
+        if family == "ebitda" and fact.year in views:
+            view, value, _currency = views[int(fact.year)]
+            printed = value / 1_000_000.0 if abs(value) >= 1000 else value
+            out.append(
+                MetricFact(
+                    family="ebitda",
+                    label=f"EBITDA ({view} view)",
+                    value=printed,
+                    year=fact.year,
+                    unit=fact.unit or "USD M",
+                    agent_key="databook",
+                    agent_name=fact.agent_name or "Databook",
+                    sources=list(fact.sources),
+                )
+            )
+            seen.add(int(fact.year))
+            continue
+        out.append(fact)
+    for year, (view, value, _currency) in views.items():
+        if year in seen:
+            continue
+        printed = value / 1_000_000.0 if abs(value) >= 1000 else value
+        out.append(
+            MetricFact(
+                family="ebitda",
+                label=f"EBITDA ({view} view)",
+                value=printed,
+                year=year,
+                unit="USD M",
+                agent_key="databook",
+                agent_name="Databook",
+                sources=[],
+            )
+        )
+    return out
+
+
 def derive_kpi_scorecard(
     facts: list[MetricFact],
     pl_lines: list[dict],
     *,
     closed_fy: int | None = None,
+    deal_slug: str | None = None,
 ) -> list[KpiRow]:
     """Build scorecard from P&L YoY logic + latest facts by family priority.
 
@@ -967,7 +1031,7 @@ def derive_kpi_scorecard(
 
     kpis: list[KpiRow] = []
     seen: set[str] = set()
-    facts = sanitize_metric_facts_scale(facts)
+    facts = overlay_labelled_ebitda_facts(sanitize_metric_facts_scale(facts), deal_slug)
 
     rev_by_year: dict[int, float] = {}
     ebitda_by_year: dict[int, float] = {}
@@ -981,13 +1045,14 @@ def derive_kpi_scorecard(
     for fact in facts:
         if fact.year is None or fact.agent_key != "databook":
             continue
-        if fact.family == "revenue":
+        family = _canonical_family(fact.family or fact.label)
+        if family == "revenue":
             rev_by_year[fact.year] = fact.value
             databook_rev_years.add(fact.year)
-        elif fact.family == "ebitda":
+        elif family == "ebitda":
             ebitda_by_year[fact.year] = fact.value
             databook_ebitda_years.add(fact.year)
-        elif fact.family == "gross_margin":
+        elif family == "gross_margin":
             gm_by_year[fact.year] = fact.value
             databook_gm_years.add(fact.year)
 
@@ -996,13 +1061,14 @@ def derive_kpi_scorecard(
     for fact in facts:
         if fact.year is None or fact.agent_key == "databook":
             continue
-        if fact.family == "revenue":
+        family = _canonical_family(fact.family or fact.label)
+        if family == "revenue":
             if fact.year not in rev_by_year:
                 rev_by_year[fact.year] = fact.value
             agent_rev_years.add(fact.year)
-        elif fact.family == "ebitda":
+        elif family == "ebitda":
             ebitda_by_year.setdefault(fact.year, fact.value)
-        elif fact.family == "gross_margin":
+        elif family == "gross_margin":
             gm_by_year.setdefault(fact.year, fact.value)
 
     # Prefer released coverage for lock/cluster; else agent revenue years.
@@ -1174,20 +1240,30 @@ def derive_kpi_scorecard(
             prior_ebitda = ebitda_by_year[prior_years[-1]] if prior_years else None
             period = _period_tag(yr, type_by_year.get(yr))
             ebitda_disp = _format_display(ebitda, "USD M", "ebitda")
+            view_label = ""
+            try:
+                from agetic_cdd_api.services_pack_basis import labelled_fy_ebitda_views
+
+                labelled = labelled_fy_ebitda_views(deal_slug).get(int(yr))
+                if labelled:
+                    view_label = f"{labelled[0]} view"
+            except Exception:
+                view_label = ""
+            shown = f"{ebitda_disp} ({view_label})" if view_label else ebitda_disp
             kpis.append(KpiRow(
                 "EBITDA",
-                f"{ebitda_disp} ({period})" if period else ebitda_disp,
+                f"{shown} ({period})" if period else shown,
                 "-",
                 _rag_for_metric("ebitda", ebitda, prior=prior_ebitda),
                 period=period,
             ))
             seen.add("ebitda")
             if yr in rev_by_year and rev_by_year[yr] != 0:
-                margin = round(ebitda / rev_by_year[yr] * 100, 1)
+                margin = round(ebitda / rev_by_year[yr] * 100, 2)
                 prior_margin = None
                 if prior_years and prior_years[-1] in rev_by_year and rev_by_year[prior_years[-1]] != 0:
                     prior_margin = round(
-                        ebitda_by_year[prior_years[-1]] / rev_by_year[prior_years[-1]] * 100, 1
+                        ebitda_by_year[prior_years[-1]] / rev_by_year[prior_years[-1]] * 100, 2
                     )
                 margin_disp = _format_display(margin, "%", "ebitda_margin")
                 kpis.append(KpiRow(
@@ -1198,6 +1274,27 @@ def derive_kpi_scorecard(
                     period=period,
                 ))
                 seen.add("ebitda_margin")
+            prior_rev_years = [y for y in sorted(rev_by_year) if y < yr]
+            if (
+                "revenue_growth" not in seen
+                and prior_rev_years
+                and rev_by_year.get(prior_rev_years[-1]) not in (None, 0)
+                and yr in rev_by_year
+            ):
+                growth = round(
+                    (rev_by_year[yr] - rev_by_year[prior_rev_years[-1]]) / abs(rev_by_year[prior_rev_years[-1]]) * 100,
+                    1,
+                )
+                growth_disp = _format_display(growth, "%", "yoy_growth")
+                kpis.append(KpiRow(
+                    "Revenue Growth",
+                    f"{growth_disp} ({period})" if period else growth_disp,
+                    "-",
+                    _rag_for_metric("yoy_growth", growth),
+                    period=period,
+                ))
+                seen.add("yoy_growth")
+                seen.add("revenue_growth")
 
     latest_by_family: dict[str, MetricFact] = {}
     for fact in facts:
@@ -1495,6 +1592,16 @@ def build_year_metric_grid(
     if "yoy_growth" in series and not series["yoy_growth"]:
         series.pop("yoy_growth", None)
         labels.pop("yoy_growth", None)
+    ebitda = series.get("ebitda") or {}
+    margin = dict(series.get("ebitda_margin") or {})
+    for yr, ebitda_val in ebitda.items():
+        revenue_val = rev.get(yr)
+        if yr in margin or revenue_val in (None, 0) or ebitda_val is None:
+            continue
+        margin[yr] = float(ebitda_val) / float(revenue_val) * 100.0
+    if margin:
+        series["ebitda_margin"] = margin
+        labels["ebitda_margin"] = "EBITDA Margin"
     rows = [(labels[k], series[k]) for k in sorted(series.keys())]
     return years, rows
 
@@ -1511,6 +1618,14 @@ def humanize_kpi_status(status: Any) -> str:
     if not text or _MISSING_KPI_RE.search(text) or re.fullmatch(r"(?i)not[_\s-]*provided", text):
         return MISSING_KPI_LABEL
     return text.replace("_", " ")
+
+
+def printed_cost_share(value: Any) -> Any:
+    """Print a sourced cost share. A missing or seeded-zero share stays unnamed."""
+    share = share_pct_number(value)
+    if share is None or share == 0:
+        return MISSING_KPI_LABEL
+    return share
 
 
 def share_pct_number(value: Any) -> float | None:
@@ -1694,7 +1809,7 @@ def _build_exec_dashboard(wb: Workbook, ctx: BuildContext, facts: list[MetricFac
     r += 1
 
     closed_fy = _deal_closed_fy(ctx.deal_slug)
-    kpis = derive_kpi_scorecard(facts, pl_lines, closed_fy=closed_fy)
+    kpis = derive_kpi_scorecard(facts, pl_lines, closed_fy=closed_fy, deal_slug=ctx.deal_slug)
     years_grid, grid_rows = build_year_metric_grid(facts, closed_fy=closed_fy)
     grid_by_family = {
         _canonical_family(str(label)): dict(by_year) for label, by_year in grid_rows
@@ -2186,7 +2301,7 @@ def _build_ops_risk(wb: Workbook, ctx: BuildContext, facts: list[MetricFact] | N
         for comp in bom:
             if not isinstance(comp, dict):
                 continue
-            _write_row(ws, r, [comp.get("category", ""), _safe_num(comp.get("share_pct"))])
+            _write_row(ws, r, [comp.get("category", ""), printed_cost_share(comp.get("share_pct"))])
             r += 1
         r += 1
 
@@ -2272,6 +2387,16 @@ def _build_financial(wb: Workbook, ctx: BuildContext, facts: list[MetricFact]) -
             fam = _canonical_family(str(label))
             grid_by_family[fam] = dict(by_year)
             shown = label
+            if fam == "ebitda":
+                try:
+                    from agetic_cdd_api.services_pack_basis import labelled_fy_ebitda_views
+
+                    labelled = labelled_fy_ebitda_views(ctx.deal_slug)
+                    if labelled:
+                        view = labelled[max(labelled)][0]
+                        shown = f"{label} ({view} view)"
+                except Exception:
+                    shown = label
             if fam == "revenue":
                 try:
                     from agetic_cdd_api.services_pack_basis import (
@@ -2331,6 +2456,17 @@ def _build_financial(wb: Workbook, ctx: BuildContext, facts: list[MetricFact]) -
             label = str(line.get("line_item", ""))
             fam = _canonical_family(label)
             fy_status = line.get("fy_status") if isinstance(line.get("fy_status"), dict) else {}
+            if fam == "ebitda" and "%" not in label:
+                try:
+                    from agetic_cdd_api.services_pack_basis import labelled_fy_ebitda_views
+
+                    labelled_views = labelled_fy_ebitda_views(ctx.deal_slug)
+                    if labelled_views:
+                        label = f"EBITDA ({labelled_views[max(labelled_views)][0]} view)"
+                except Exception:
+                    labelled_views = {}
+            else:
+                labelled_views = {}
             vals: list[Any] = [label]
             for yr, col in fy_cols:
                 raw = line.get(col)
@@ -2343,6 +2479,9 @@ def _build_financial(wb: Workbook, ctx: BuildContext, facts: list[MetricFact]) -
                     vals.append("doubtful †")
                     continue
                 num = _safe_num(raw)
+                if fam == "ebitda" and "%" not in str(line.get("line_item", "")) and yr in labelled_views:
+                    _view, value, _currency = labelled_views[int(yr)]
+                    num = value / 1_000_000.0 if abs(value) >= 1000 else value
                 shown = (
                     _format_display(float(num), str(line.get("unit") or ""), fam)
                     if isinstance(num, (int, float))
@@ -2383,11 +2522,21 @@ def _build_financial(wb: Workbook, ctx: BuildContext, facts: list[MetricFact]) -
             fy_cols=fy_cols,
             grid_by_family=grid_by_family,
             closed_fy=closed_fy,
+            deal_slug=ctx.deal_slug,
         )
         if summary_rows:
             ws.cell(row=r, column=1, value="Revenue & EBITDA Summary").font = _SUBHEADER_FONT
             r += 1
-            _write_header_row(ws, r, ["Period", "Revenue", "EBITDA", "Rev Growth", "EBITDA Margin"])
+            ebitda_head = "EBITDA"
+            try:
+                from agetic_cdd_api.services_pack_basis import labelled_fy_ebitda_views
+
+                labelled = labelled_fy_ebitda_views(ctx.deal_slug)
+                if labelled:
+                    ebitda_head = f"EBITDA ({labelled[max(labelled)][0]} view)"
+            except Exception:
+                ebitda_head = "EBITDA"
+            _write_header_row(ws, r, ["Period", "Revenue", ebitda_head, "Rev Growth", "EBITDA Margin"])
             r += 1
             for row in summary_rows:
                 _write_row(ws, r, row)
@@ -2655,7 +2804,7 @@ class OpsDashboardBuilder(ReportBuilder):
     report_type = "ops_dashboard"
 
     def build_sections(self, ctx: BuildContext) -> Iterator[dict[str, Any]]:
-        facts = harvest_metric_facts(ctx)
+        facts = overlay_labelled_ebitda_facts(harvest_metric_facts(ctx), ctx.deal_slug)
         warnings = detect_figure_conflicts(facts)
         pl = _get_spec(ctx, "historical_performance").get("pl_lines", []) or []
         if not isinstance(pl, list):
@@ -2671,7 +2820,7 @@ class OpsDashboardBuilder(ReportBuilder):
         except Exception:
             pl_for_kpi = agent_pl
         closed_fy = _deal_closed_fy(ctx.deal_slug)
-        kpis = derive_kpi_scorecard(facts, pl_for_kpi, closed_fy=closed_fy)
+        kpis = derive_kpi_scorecard(facts, pl_for_kpi, closed_fy=closed_fy, deal_slug=ctx.deal_slug)
         yield _evt("section", f"Building Executive Dashboard ({len(kpis)} KPIs, {len(warnings)} validation warnings)")
         yield _evt("section", "Building Customer Analysis sheet")
         yield _evt("section", "Building Operational & Risk sheet")
@@ -2682,7 +2831,7 @@ class OpsDashboardBuilder(ReportBuilder):
 
     def export_artifact(self, ctx: BuildContext) -> str:
         bind_report_print_ctx(ctx)
-        facts = harvest_metric_facts(ctx)
+        facts = overlay_labelled_ebitda_facts(harvest_metric_facts(ctx), ctx.deal_slug)
         wb = Workbook()
 
         _build_exec_dashboard(wb, ctx, facts)

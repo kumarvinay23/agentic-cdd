@@ -21,6 +21,8 @@ from agetic_cdd_api.services_release import (
     perturb_facts,
     perturbation_changed,
     recall_threshold,
+    rendered_deck_text,
+    rendered_leakage_faults,
     score_deal,
 )
 
@@ -48,6 +50,7 @@ def test_release_policy_is_configuration():
     assert policy["recall_threshold"] == 0.8
     assert policy["title_separator"]
     assert policy["truncated_endings"]
+    assert policy["strict_checks"] == "enforce"
 
 
 def test_deck_level_tests_pass_on_a_composed_synthetic_deal():
@@ -95,8 +98,9 @@ def test_a_restating_observation_fails_the_deck_gate():
         if row.get("value") is not None
     ]
     assert values
-    page.sentences[0].text = f"The exhibit shows {values[0]:.0f}."
-    page.sentences[0].insight_ids = []
+    from dataclasses import replace
+
+    page.sentences = (replace(page.sentences[0], text=f"The exhibit shows {values[0]:.0f}.", insight_ids=[]), *page.sentences[1:])
     report = deck_faults(composition)
     assert any(item.test_id == "observation_restatement" for item in report.faults)
 
@@ -134,6 +138,20 @@ def _rooms():
     return list((yaml.safe_load((_KEYS / "rooms.yaml").read_text()) or {}).get("rooms") or [])
 
 
+def _held_out():
+    return dict((yaml.safe_load((_KEYS / "rooms.yaml").read_text()) or {}).get("held_out") or {})
+
+
+def _release_pages():
+    from agetic_cdd_api.services_composer import analysis_schedules
+    from agetic_cdd_api.services_deck_pages import primary_pages
+
+    pages = {schedule: [schedule] for schedule in analysis_schedules()}
+    pages.update(primary_pages("FDD"))
+    pages.update(primary_pages("CDD"))
+    return pages
+
+
 @pytest.mark.skipif(not _URL, reason="databook URL not set")
 def test_five_rooms_score_against_their_answer_keys():
     rooms = _rooms()
@@ -148,7 +166,7 @@ def test_five_rooms_score_against_their_answer_keys():
         if not rows:
             failures.append(f"{room['id']}: no facts")
             continue
-        composition = compose_deal(deal_id, rows, sector_packs=room.get("sector_packs") or None)
+        composition = compose_deal(deal_id, rows, pages=_release_pages(), sector_packs=room.get("sector_packs") or None)
         outputs[deal_id] = composition
         key = load_answer_key(_KEYS / room["key"])
         identities[deal_id] = {
@@ -158,6 +176,7 @@ def test_five_rooms_score_against_their_answer_keys():
         scored = score_deal(composition, key)
         if scored.golden_fact_faults:
             failures.append(f"{room['id']} golden facts: {scored.golden_fact_faults}")
+        assert len(scored.hits) == len(key.get("golden_insights") or [])
         if scored.recall < threshold:
             misses = [hit.insight_id + ":" + hit.detail for hit in scored.hits if not hit.found]
             failures.append(f"{room['id']} recall {scored.recall:.2f} by schedule {scored.by_schedule}: {misses}")
@@ -174,10 +193,65 @@ def test_five_rooms_score_against_their_answer_keys():
 def test_live_perturbation_on_the_first_room():
     room = _rooms()[0]
     rows = with_annual_rollups(comparison_facts(room["deal_id"]))
-    before = compose_deal(room["deal_id"], rows, sector_packs=room.get("sector_packs") or None)
+    before = compose_deal(room["deal_id"], rows, pages=_release_pages(), sector_packs=room.get("sector_packs") or None)
     after = compose_deal(
         room["deal_id"],
         perturb_facts(rows, "fin.pl.revenue", 1.1),
+        pages=_release_pages(),
         sector_packs=room.get("sector_packs") or None,
     )
     assert perturbation_changed(before, after, "fin.pl.revenue")
+
+
+@pytest.mark.skipif(not _URL, reason="databook URL not set")
+def test_held_out_room_builds_end_to_end():
+    from agetic_cdd_api.services_review import review_composition
+
+    held = _held_out()
+    assert held.get("deal_id")
+    rows = with_annual_rollups(comparison_facts(held["deal_id"]))
+    assert rows
+    composition = compose_deal(
+        held["deal_id"], rows, pages=_release_pages(), sector_packs=held.get("sector_packs") or None
+    )
+    key = load_answer_key(_KEYS / held["key"])
+    scored = score_deal(composition, key)
+    assert not scored.golden_fact_faults, scored.golden_fact_faults
+    assert scored.recall >= recall_threshold(), [hit for hit in scored.hits if not hit.found]
+    review_composition(composition, log=False)
+    gate = deck_faults(composition)
+    assert gate.passed, gate.as_dict()
+
+
+@pytest.mark.skipif(not _URL, reason="databook URL not set")
+def test_rendered_decks_do_not_leak_rounded_figures():
+    rooms = _rooms()
+    deals = Path(__file__).resolve().parents[1] / "data" / "deals"
+    identities = {}
+    decks = {}
+    facts_by_deal = {}
+    for room in rooms:
+        key = load_answer_key(_KEYS / room["key"])
+        identities[room["deal_id"]] = {
+            "names": room.get("names") or [],
+            "figures": [item["value"] for item in key.get("golden_facts") or [] if item.get("value") is not None],
+        }
+        facts_by_deal[room["deal_id"]] = [
+            float(row["value"]) for row in comparison_facts(room["deal_id"]) if row.get("value") is not None
+        ]
+        folder = deals / room["id"] / "reports"
+        texts = []
+        for report_dir in ("fdd_report", "cdd_deck"):
+            found = (
+                sorted((folder / report_dir).glob("*.pptx"), key=lambda path: path.stat().st_mtime)
+                if (folder / report_dir).is_dir()
+                else []
+            )
+            found = [path for path in found if not path.name.startswith("~$")]
+            if found:
+                texts.append(rendered_deck_text(found[-1]))
+        if texts:
+            decks[room["deal_id"]] = "\n".join(texts)
+    if len(decks) < 2:
+        pytest.skip("fewer than two rendered rooms")
+    assert rendered_leakage_faults(decks, identities, facts_by_deal=facts_by_deal) == []

@@ -514,6 +514,11 @@ def ensure_phase0_run(
         if refreshed is not None:
             manifest = refreshed
     except (OSError, ValueError, TypeError, ImportError):
+        from pydantic import ValidationError
+
+        # A chapter schema error is a ValueError; falling back would ship stub pages.
+        if isinstance(sys.exc_info()[1], ValidationError):
+            raise
         spec = build_phase0_report_spec(
             run_id=manifest.run_id,
             deal_slug=deal_slug,

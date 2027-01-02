@@ -27,8 +27,8 @@ version: 2
 namespace: cddo
 title: DiligenceIQ CDD Ontology
 status: |
-  Derived from: the Compost Crew agent-output corpus (34 modules, v3/v4/v7,
-  Sept 2026), the Compost Crew VDR (8 sections), the 97-slide CDD reporting
+  Derived from: a worked agent-output corpus (34 modules), a worked data room
+  (8 sections), the 97-slide CDD reporting
   blueprint, and a 97-page sell-side reference report used for storyline only.
   Rules carry [O] observed in those inputs or [I] inferred design rule.
 
@@ -51,7 +51,7 @@ classes:
       industry:         {type: string,  required: true}
       geography:        {type: "string[]", required: true}
       currency:         {type: string,  required: true, doc: "Reporting currency. All C-rules present in it."}
-      horizon:          {type: string,  required: false, doc: "Forecast horizon, e.g. 'FY26-FY30'."}
+      horizon:          {type: string,  required: false, doc: "Forecast horizon as a period range."}
       report_status:    {type: enum,    values: [draft, draft_illustrative, final], required: true}
       as_of:            {type: date,    required: true}
     axioms:
@@ -118,7 +118,7 @@ classes:
     doc: >
       One diligence agent's output document. The unit the DiligenceIQ platform
       produces and the unit this skill ingests. Observed as a 2-4 page PDF of
-      numbered sections; in the Compost Crew corpus they are image-only PDFs
+      numbered sections; in the worked corpus they are image-only PDFs
       rendered by jsPDF, so ingestion is OCR-first. [O]
     key: code
     properties:

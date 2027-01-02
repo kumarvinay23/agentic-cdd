@@ -1,25 +1,41 @@
+# Answer key frozen from the live databook. Figures are test data only.
 deal_id: 1a6a31281b1c5c69c3ef0093
 golden_facts:
   - concept: fin.pl.revenue
     period_type: FY
-    period_end: "2024-12-31"
+    period_end: "2023-12-31"
     basis: ACTUAL
-    value: 42763366.31
+    value: 49792176.60
   - concept: fin.pl.revenue
     period_type: FY
-    period_end: "2025-12-31"
+    period_end: "2024-12-31"
     basis: ACTUAL
-    value: 73267133.69
+    value: 48410427.82
 golden_insights:
   - id: fdd02-ebitda
     schedule_id: FDD-02
-    figures: [8108623.29, 1912352.76]
-    source: databook FY EBITDA
+    kind: [trend]
+    figures:
+      - {value: -1272087.94, unit: CURRENCY, currency: USD}
+      - {value: -3824800.56, unit: CURRENCY, currency: USD}
+    source: databook FY reported EBITDA
   - id: fdd07-revenue
     schedule_id: FDD-07
-    figures: [73267133.69, 42763366.31]
+    kind: [trend]
+    figures:
+      - {value: 48410427.82, unit: CURRENCY, currency: USD}
+      - {value: 49792176.60, unit: CURRENCY, currency: USD}
     source: databook FY revenue
   - id: cdd01-revenue
     schedule_id: CDD-01
-    figures: [0.713]
+    kind: [trend]
+    figures:
+      - {value: 48410427.82, unit: CURRENCY, currency: USD}
+      - {value: 0.02775, unit: PERCENT}
     source: databook FY revenue
+  - id: fdd03-earnings
+    schedule_id: FDD-03
+    kind: [trend]
+    figures:
+      - {value: -1777729.68, unit: CURRENCY, currency: USD}
+    source: databook FY reported EBITDA

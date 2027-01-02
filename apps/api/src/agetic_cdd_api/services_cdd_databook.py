@@ -33,6 +33,10 @@ class CddDatabookSpine:
     fallbacks: list[str] = field(default_factory=list)
     closed_fy: int | None = None
     latest_actual: date | None = None
+    ytd_revenue: list[tuple[str, float, str, str]] = field(default_factory=list)
+
+    def ytd_points(self) -> list[tuple[str, float, str, str]]:
+        return list(self.ytd_revenue)
 
     def get(self, metric: str, year: int) -> PublishedPlCell | None:
         return (self.cells.get(metric) or {}).get(int(year))
@@ -238,6 +242,95 @@ def overlay_release_closed_years(
     return out
 
 
+def load_cdd_plan_series(
+    deal_slug: str,
+    *,
+    metrics: tuple[str, ...] = ("revenue", "ebitda"),
+) -> dict[str, dict[int, PublishedPlCell]]:
+    """FORECAST / BUDGET / MGMT_CASE fiscal-year figures from the same databook facts."""
+    from agetic_cdd_api.services_comparisons import comparison_facts
+    from agetic_cdd_api.services_fdd_facts import _to_store_millions
+    from agetic_cdd_api.services_published_pages import _deal_id
+
+    slug = str(deal_slug or "").strip()
+    out: dict[str, dict[int, PublishedPlCell]] = {metric: {} for metric in metrics}
+    if not slug:
+        return out
+    concept_for = {"revenue": "fin.pl.revenue", "ebitda": "fin.pl.ebitda", "gross_profit": "fin.pl.gross_profit"}
+    wanted = {concept_for[metric]: metric for metric in metrics if metric in concept_for}
+    try:
+        rows = comparison_facts(_deal_id(slug))
+    except Exception:
+        return out
+    plan_bases = {"FORECAST", "BUDGET", "MGMT_CASE", "PLAN"}
+    for row in rows:
+        concept = str(row.get("concept_id") or "")
+        metric = wanted.get(concept)
+        if metric is None or str(row.get("basis") or "") not in plan_bases:
+            continue
+        if row.get("period_type") != "FY" or row.get("value") is None:
+            continue
+        if row.get("dimensions"):
+            continue
+        if row.get("status") not in {None, "SELECTED", "DERIVED"}:
+            continue
+        end = str(row.get("period_end") or "")
+        try:
+            year = int(end[:4])
+        except ValueError:
+            continue
+        scaled = _to_store_millions(float(row["value"]))
+        if scaled is None:
+            continue
+        prior = (out.get(metric) or {}).get(year)
+        if prior is not None and abs(float(prior.value)) >= abs(float(scaled)):
+            continue
+        out.setdefault(metric, {})[year] = PublishedPlCell(
+            value=float(scaled),
+            fact_id=str(row.get("fact_id") or ""),
+            source=str((row.get("mapping") or {}).get("file_name") or "Databook plan fact"),
+            metric_key=metric,
+            fiscal_year=year,
+            basis=str(row.get("basis") or "FORECAST"),
+        )
+    return out
+
+
+def absorb_plan_into_book(book: Any, plan: dict[str, dict[int, PublishedPlCell]]) -> list[str]:
+    """Put databook plan figures on the CDD evidence book."""
+    injected: list[str] = []
+    if book is None or not plan:
+        return injected
+    for metric, by_year in plan.items():
+        for year, cell in by_year.items():
+            bucket = "revenue_plan" if metric == "revenue" else "ebitda_plan"
+            text = f"{metric} FY{year} plan: {cell.value}"
+            try:
+                fid = book.add(
+                    module="DBK",
+                    title="Published databook plan",
+                    text=text,
+                    docs=[cell.source or "Published databook"],
+                    period_status="forecast",
+                    bucket=bucket,
+                    grade="established",
+                    fact_id=cell.fact_id,
+                )
+            except TypeError:
+                fid = book.add(
+                    module="DBK",
+                    title="Published databook plan",
+                    text=text,
+                    docs=[cell.source or "Published databook"],
+                    period_status="forecast",
+                    bucket=bucket,
+                )
+            if fid and hasattr(book, "stamp"):
+                book.stamp(fid, float(cell.value), f"FY{year}")
+            injected.append(cell.fact_id or str(fid or ""))
+    return injected
+
+
 def load_cdd_databook_spine(
     deal_slug: str,
     *,
@@ -271,7 +364,46 @@ def load_cdd_databook_spine(
     spine.source_line = source_line_from_cells(
         flat, fallback="Published databook; Diligence analysis"
     )
+    spine.ytd_revenue = _ytd_revenue_points(slug)
     return spine
+
+
+def _ytd_revenue_points(deal_slug: str) -> list[tuple[str, float, str, str]]:
+    """Stored year-to-date revenue, labelled so a snapshot can name the partial period."""
+    from agetic_cdd_api.services_comparisons import comparison_facts
+    from agetic_cdd_api.services_fdd_facts import _to_store_millions
+    from agetic_cdd_api.services_published_pages import _deal_id
+
+    months = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    try:
+        rows = comparison_facts(_deal_id(deal_slug))
+    except Exception:
+        return []
+    chosen: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if str(row.get("concept_id") or "") != "fin.pl.revenue":
+            continue
+        if str(row.get("period_type") or "") != "YTD" or str(row.get("basis") or "") != "ACTUAL":
+            continue
+        if row.get("dimensions") or row.get("value") is None:
+            continue
+        if str(row.get("status") or "") not in {"SELECTED", "DERIVED"}:
+            continue
+        end = str(row.get("period_end") or "")
+        if len(end) < 7:
+            continue
+        prior = chosen.get(end)
+        if prior is None or str(row.get("fact_id") or "") < str(prior.get("fact_id") or ""):
+            chosen[end] = row
+    out: list[tuple[str, float, str, str]] = []
+    for end in sorted(chosen):
+        row = chosen[end]
+        scaled = _to_store_millions(float(row["value"]))
+        if scaled is None:
+            continue
+        year, month = int(end[:4]), int(end[5:7])
+        out.append((f"YTD {months[month - 1]}-{year}", float(scaled), str(row.get("fact_id") or ""), "ytd"))
+    return out
 
 
 def require_fact_id(value: Any, fact_id: str | None, *, label: str = "cell") -> str:
@@ -395,8 +527,9 @@ def prefer_spine_over_vdr(
     after the deal's closed FY are stripped (O7).
     """
     points = spine.as_points("revenue")
+    ytd = spine.ytd_points() if hasattr(spine, "ytd_points") else []
     if len(points) >= 2:
-        return points
+        return [*points, *ytd]
     cleaned = strip_unusable_vdr_actuals(
         vdr_points,
         facts=facts,

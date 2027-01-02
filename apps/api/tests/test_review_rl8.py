@@ -7,7 +7,7 @@ from pathlib import Path
 
 import test_comparisons_rl2 as rl2
 from agetic_cdd_api.fdd_schemas import KpiTile, RequestListItem, SlideSpec, SlideTable
-from agetic_cdd_api.services_composer import apply_to_cdd_pages, apply_to_fdd_slides, compose_deal
+from agetic_cdd_api.services_composer import apply_to_cdd_pages, apply_to_fdd_slides, compose_deal, rework_page
 from agetic_cdd_api.services_review import (
     PageView,
     log_scores,
@@ -45,6 +45,7 @@ def test_rubric_is_configuration_and_lists_the_six_tests():
     assert max_reworks() == 2
     assert policy["by_report"]["FDD"]["required"]
     assert policy["by_report"]["CDD"]["required"]
+    assert policy["pass_rate_target"] == 0.8
 
 
 def test_rubric_can_be_tuned_by_report_type(monkeypatch):
@@ -96,6 +97,36 @@ def test_a_page_that_contradicts_its_insight_fails_the_exhibit_test():
     assert "fell" in exhibit.detail or "not on the exhibit" in exhibit.detail
 
 
+def test_rework_replaces_an_ask_that_does_not_cite_a_request():
+    composition = _compose()
+    page = composition.pages["FDD-08"]
+    from agetic_cdd_api.services_composer import Sentence
+
+    unbound = Sentence(
+        question="so_what",
+        kind="ask",
+        template="Ask management to support this figure.",
+        text="Ask management to support this figure.",
+        insight_ids=[page.sentences[0].insight_ids[0]] if page.sentences and page.sentences[0].insight_ids else [],
+        label="Ask",
+        rank=0,
+    )
+    page.sentences = tuple([item for item in page.sentences if item.kind != "ask"] + [unbound])
+    updated = rework_page(page, need_kinds=["ask"], ask_text="Provide support for item 1 ({{req:R01}}).", ask_insight_id="R01")
+    asks = [item.text for item in updated.sentences if item.kind == "ask"]
+    assert asks == ["Provide support for item 1 ({{req:R01}})."]
+    assert len(updated.sentences) <= 6
+    if any(item.kind == "implication" for item in page.sentences):
+        assert any(item.kind == "implication" for item in updated.sentences)
+
+
+def test_exhibit_does_not_read_another_sentence_direction_into_a_cited_title():
+    composition = _compose(pages={"ch_es_kpi": ["FDD-02"]})
+    view = view_from_draft(composition.pages["ch_es_kpi"], composition, report_type="FDD")
+    exhibit = next(item for item in score_page(view) if item.test_id == "exhibit")
+    assert exhibit.passed, exhibit.detail
+
+
 def test_rework_adds_the_ask_and_a_passing_page_is_not_marked_partial():
     composition = _compose()
     run = review_composition(composition, requests=_requests(), log=False)
@@ -110,13 +141,12 @@ def test_rework_adds_the_ask_and_a_passing_page_is_not_marked_partial():
 def test_a_page_that_still_fails_after_two_reworks_is_marked_partial_with_the_failed_test():
     composition = _compose()
     run = review_composition(composition, requests=_requests(), log=False)
-    page = next(item for item in run.pages if item.page_id == "FDD-01")
-    assert page.partial
+    page = next(item for item in run.pages if item.partial)
     assert page.reworks == 2
     assert page.failed_tests
     assert page.partial_line.startswith("Partial page, failed review:")
     assert page.failed_tests[0] in page.partial_line
-    draft = composition.pages["FDD-01"]
+    draft = composition.pages[page.page_id]
     assert draft.partial
     assert "failed review" in draft.partial_reason
     assert any(page.partial_line in line for line in draft.lines)
@@ -140,6 +170,9 @@ def test_pass_rates_are_tracked_by_deal_and_by_schedule():
     assert "FDD-02" in rates["by_schedule"]
     assert rates["by_schedule"]["FDD-02"]["rate"] == 1.0
     assert 0.0 <= rates["rate"] <= 1.0
+    assert rates["target"] == 0.8
+    assert "meets_target" in rates
+    assert rates["by_schedule"]["FDD-02"]["target"] == 0.8
 
 
 def test_scores_are_logged_per_run(tmp_path: Path):
@@ -192,6 +225,15 @@ def test_fdd_slide_review_marks_partial_or_pass_and_shows_the_failed_test():
     assert by_id["ch_intro_1"].review_failed_tests
     assert any(line.startswith("Partial page, failed review:") for line in by_id["ch_intro_1"].observations)
     assert all(item.passed or item.partial for item in run.pages)
+    from agetic_cdd_api.services_insights import insight_markers
+
+    for slide in reviewed:
+        meta = slide.observation_meta or {}
+        for line in slide.observations or []:
+            if str(line).lower().startswith("partial page"):
+                continue
+            if insight_markers(line):
+                assert (meta.get(line) or {}).get("insight_ids"), (slide.slide_id, line)
 
 
 def test_cdd_page_review_marks_partial_or_pass():

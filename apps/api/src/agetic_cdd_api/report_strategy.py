@@ -176,6 +176,13 @@ def _clean_prose(
     t = polish_printed_insight(t)
     if "…" in t or "..." in t or "\u2026" in t:
         t = recover_truncated_report_text(t, ctx)
+    try:
+        from agetic_cdd_api.services_pack_basis import apply_pack_print_text
+
+        slug = getattr(ctx, "deal_slug", None) if ctx is not None else None
+        t = apply_pack_print_text(t, deal_slug=slug, sources=cite_sources)
+    except Exception:
+        pass
     return t
 
 
@@ -1024,6 +1031,14 @@ def _compose_executive_summary(doc: Document, ctx: BuildContext) -> None:
         insight_bits.append(f"Overall rating: {score}/5" + (f" ({label})" if label else "") + ".")
     if conf:
         insight_bits.append(f"Confidence: {conf}.")
+    blockers = ics_spec.get("blockers") if isinstance(ics_spec.get("blockers"), list) else []
+    named = [
+        str(item.get("item") or item.get("name") or "").strip()
+        for item in blockers
+        if isinstance(item, dict) and str(item.get("item") or item.get("name") or "").strip()
+    ]
+    if str(conf or "").lower() == "blocked" and named:
+        insight_bits.append("Blocked pending: " + "; ".join(named[:4]) + ".")
     _add_insight(doc, " ".join(insight_bits))
 
     narrative = ics_spec.get("verdict_narrative") or ics_spec.get("value_creation_thesis")
@@ -1038,6 +1053,11 @@ def _compose_executive_summary(doc: Document, ctx: BuildContext) -> None:
         headline = _clean_prose(str(picture.get("headline") or ""), ctx=ctx)
         if headline and headline.lower() not in recovered.lower():
             extras.append(headline)
+        from agetic_cdd_api.report_ic_memo import _labelled_ebitda_sentence
+
+        labelled = _labelled_ebitda_sentence(ctx)
+        if labelled and labelled.lower() not in recovered.lower():
+            extras.append(labelled)
         printed = " ".join([recovered] + extras).strip()
         if printed:
             _add_para(doc, printed)
@@ -1823,6 +1843,13 @@ def _compose_appendices(doc: Document, ctx: BuildContext) -> None:
             else []
         )
         fin_rows, _, footnote = released_pl_display_rows(ctx.deal_slug, hist_pl, limit=12)
+        try:
+            from agetic_cdd_api.services_pack_basis import label_pl_ebitda_rows, label_pl_revenue_rows
+
+            fin_rows = label_pl_revenue_rows(fin_rows, ctx.deal_slug)
+            fin_rows = label_pl_ebitda_rows(fin_rows, ctx.deal_slug)
+        except Exception:
+            pass
         if fin_rows:
             _add_heading(doc, "Appendix — Databook financial history (released)", level=2)
             _add_para(

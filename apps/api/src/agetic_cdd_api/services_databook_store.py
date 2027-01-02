@@ -161,10 +161,33 @@ def load_meta(deal: DealLike) -> DatabookMeta:
     if not isinstance(raw, dict) or not raw:
         return DatabookMeta()
     try:
-        return DatabookMeta.model_validate(raw)
+        meta = DatabookMeta.model_validate(raw)
     except Exception as exc:
         logger.warning("Failed to validate DatabookMeta for deal %s: %s", _deal_slug(deal), exc)
         return DatabookMeta()
+    return _align_meta_to_published(deal, meta)
+
+
+def _align_meta_to_published(deal: DealLike, meta: DatabookMeta) -> DatabookMeta:
+    """Keep stored currency and scale on the published reporting profile."""
+    try:
+        from agetic_cdd_api.services_deal_profile import published_databook
+
+        deal_id = str(getattr(deal, "id", None) or getattr(deal, "slug", None) or deal or "")
+        published = published_databook(deal_id) or {}
+        if not published and getattr(deal, "slug", None):
+            published = published_databook(str(deal.slug)) or {}
+    except Exception:
+        return meta
+    currency = str(published.get("reporting_currency") or "").strip().upper()
+    if not currency:
+        return meta
+    scale = meta.params.scale
+    if currency != "INR" and str(scale or "") == "Cr":
+        scale = "M"
+    if meta.params.currency == currency and meta.params.scale == scale:
+        return meta
+    return meta.model_copy(update={"params": meta.params.model_copy(update={"currency": currency, "scale": scale})})
 
 
 def save_meta(deal: DealLike, meta: DatabookMeta) -> None:

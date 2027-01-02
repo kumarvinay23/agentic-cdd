@@ -44,8 +44,11 @@ class PageView:
     exhibit_numbers: list[float] = field(default_factory=list)
     insights: list[Insight] = field(default_factory=list)
     insight_ids: list[str] = field(default_factory=list)
+    # Every insight the page cites or shows, from any schedule; only the unit-aware check reads them.
+    bound_insights: list[Insight] = field(default_factory=list)
     facts: dict[str, dict[str, Any]] = field(default_factory=dict)
     report_type: str = ""
+    line_insights: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -67,6 +70,7 @@ class PageReview:
     partial: bool = False
     failed_tests: list[str] = field(default_factory=list)
     partial_line: str = ""
+    unbound_figures: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +83,7 @@ class PageReview:
             "failed_tests": list(self.failed_tests),
             "partial_line": self.partial_line,
             "scores": [asdict(item) for item in self.scores],
+            "unbound_figures": list(self.unbound_figures),
         }
 
 
@@ -154,32 +159,76 @@ def _page_text(view: PageView) -> str:
     return "\n".join([view.title, *view.lines])
 
 
+def _cited_ids(view: PageView) -> set[str]:
+    ids = {str(item) for item in view.insight_ids if item}
+    for cited in (view.line_insights or {}).values():
+        ids.update(str(item) for item in cited if item)
+    return ids
+
+
+def _insight_pool(view: PageView) -> list[Insight]:
+    by_id = {item.insight_id: item for item in [*view.insights, *view.bound_insights]}
+    return list(by_id.values())
+
+
+def _exhibit_concepts(view: PageView) -> set[str]:
+    concepts: set[str] = set()
+    for row in view.facts.values():
+        if row.get("value") is None or not row.get("concept_id"):
+            continue
+        if _exhibit_has(float(row["value"]), view.exhibit_numbers):
+            concepts.add(str(row["concept_id"]))
+    return concepts
+
+
+def _concerns_exhibit(insight: Insight, view: PageView) -> bool:
+    """True when the insight is about the exhibit: a printed figure, or the same concept."""
+    if not view.exhibit_numbers:
+        return True
+    values: list[float] = []
+    for result in insight.results:
+        if result.value is not None:
+            values.append(float(result.value))
+    for fact_id in insight.input_fact_ids:
+        row = view.facts.get(fact_id) or {}
+        if row.get("value") is not None:
+            values.append(float(row["value"]))
+    if not values:
+        return True
+    if any(_exhibit_has(value, view.exhibit_numbers) for value in values):
+        return True
+    concepts = _exhibit_concepts(view)
+    if not concepts:
+        return False
+    return any(str((view.facts.get(fact_id) or {}).get("concept_id") or "") in concepts for fact_id in insight.input_fact_ids)
+
+
+def _page_insights(view: PageView) -> list[Insight]:
+    """Bound insights of the required schedule that the page cites and that concern the exhibit."""
+    cited = _cited_ids(view)
+    schedules = {str(item) for item in view.schedule_ids if item}
+    out: list[Insight] = []
+    for insight in _insight_pool(view):
+        if cited and insight.insight_id not in cited:
+            continue
+        if not cited:
+            continue
+        if schedules and insight.schedule_id not in schedules:
+            continue
+        if not _concerns_exhibit(insight, view):
+            continue
+        out.append(insight)
+    return out
+
+
 def _cited(view: PageView) -> list[Insight]:
-    wanted = set(view.insight_ids) if view.insight_ids else {item.insight_id for item in view.insights}
-    by_id = {item.insight_id: item for item in view.insights}
-    cited = [by_id[item] for item in wanted if item in by_id]
-    return cited or list(view.insights)
+    """Cited insights are the bound insights of the page's own schedule."""
+    return _page_insights(view)
 
 
 def _on_page_kinds(view: PageView) -> set[str]:
-    text = _page_text(view)
-    kinds: set[str] = set()
-    for insight in _cited(view):
-        if insight.insight_id and insight.insight_id in text:
-            kinds.add(insight.kind)
-        elif _insight_named(insight, text) and not view.labels:
-            kinds.add(insight.kind)
-    for line in [view.title, *view.lines]:
-        if "no matching insight" in str(line or "").lower():
-            continue
-        kinds.update(_marker_kinds(line))
-        label = view.labels.get(line) or ""
-        for kind, spec in insight_kinds().items():
-            if label and label == str((load_ontology().b.get("layout_policy") or {}).get("paragraph_labels", {}).get(kind) or ""):
-                kinds.add(kind)
-            if spec.get("label") and label == spec.get("label"):
-                kinds.add(kind)
-    return kinds
+    """Kinds come from bound insights of the page's own schedule, not from labels or keywords."""
+    return {insight.kind for insight in _page_insights(view)}
 
 
 def _form_in_text(form: str, text: str) -> bool:
@@ -218,38 +267,22 @@ def _marker_kinds(text: str) -> set[str]:
 
 
 def _states_finding(spec: Mapping[str, Any], view: PageView) -> tuple[bool, str]:
-    title = " ".join(str(view.title or "").split())
     kinds = set(spec.get("kinds") or [])
-    on_page = _on_page_kinds(view)
-    if title and (on_page & kinds or _marker_kinds(title) or _has_figure(title)):
-        if not _only_restates(title, view.exhibit_numbers) or (on_page & kinds):
-            return True, ""
-    for line in view.lines:
-        if _only_restates(line, view.exhibit_numbers):
-            continue
-        if _marker_kinds(line) & kinds or _has_figure(line):
-            return True, ""
+    if _on_page_kinds(view) & kinds:
+        return True, ""
     return False, "the page does not state a finding"
 
 
 def _covers_kind(spec: Mapping[str, Any], view: PageView) -> tuple[bool, str]:
     wanted = set(spec.get("kinds") or [])
-    on_page = _on_page_kinds(view)
-    if on_page & wanted:
+    if _on_page_kinds(view) & wanted:
         return True, ""
-    labelled = any((view.labels.get(line) or "") for line in view.lines)
-    if labelled:
-        label = str(spec.get("label") or spec.get("id"))
-        return False, f"the page does not {label}"
-    text = _page_text(view)
-    for insight in view.insights:
-        if insight.kind in wanted and _insight_named(insight, text):
-            return True, ""
     label = str(spec.get("label") or spec.get("id"))
     return False, f"the page does not {label}"
 
 
 def _names_ask(spec: Mapping[str, Any], view: PageView) -> tuple[bool, str]:
+    """Ask passes only when a bound ask insight concerns the exhibit, or a request is cited."""
     policy = review_policy()
     text = _page_text(view)
     token = str(policy.get("request_token") or "req")
@@ -258,18 +291,9 @@ def _names_ask(spec: Mapping[str, Any], view: PageView) -> tuple[bool, str]:
     pattern = str(policy.get("request_id_pattern") or r"\bR\d{2,}\b")
     if re.search(pattern, text):
         return True, ""
-    ask_label = str(policy.get("ask_label") or "Ask")
-    if any((view.labels.get(line) or "") == ask_label for line in view.lines):
-        return True, ""
-    if any(line.lower().startswith(ask_label.lower() + ":") for line in view.lines):
-        return True, ""
     wanted = set(spec.get("kinds") or ["ask"])
-    for insight in view.insights:
-        if insight.kind not in wanted:
-            continue
-        if any(rid and rid in text for rid in insight.request_ids):
-            return True, ""
-        if insight.insight_id and insight.insight_id in text:
+    for insight in _page_insights(view):
+        if insight.kind in wanted:
             return True, ""
     return False, "the page does not name the ask"
 
@@ -293,9 +317,18 @@ def _agrees_with_exhibit(view: PageView) -> tuple[bool, str]:
         if signed is None:
             continue
         named = [
-            line for line in [view.title, *view.lines]
-            if _insight_move_named(insight, line) or (insight.insight_id and insight.insight_id in line)
+            line for line in view.lines
+            if insight.insight_id and insight.insight_id in (view.line_insights.get(line) or [])
         ]
+        if not named:
+            named = [
+                line for line in [view.title, *view.lines]
+                if _insight_move_named(insight, line) or (insight.insight_id and insight.insight_id in line)
+            ]
+            named = [
+                line for line in named
+                if insight.insight_id in (view.line_insights.get(line) or [insight.insight_id])
+            ]
         check_lines = named or ([text] if not view.insight_ids else [])
         for line in check_lines:
             line_plain = norm(line)
@@ -379,13 +412,9 @@ def _figures(text: str) -> list[tuple[str, float]]:
 
 
 def _exhibit_has(value: float, shown: Iterable[float]) -> bool:
-    for number in shown:
-        for factor in (1.0, 1e3, 1e6):
-            if abs(value - number * factor) <= max(0.05, abs(value) * 0.02):
-                return True
-            if abs(value - number / factor) <= max(0.05, abs(value) * 0.02) and factor != 1.0:
-                return True
-    return False
+    from agetic_cdd_api.services_exhibit_bind import exhibit_has
+
+    return exhibit_has(value, shown)
 
 
 def _insight_has(value: float, insights: Iterable[Insight], facts: Mapping[str, dict[str, Any]]) -> bool:
@@ -469,8 +498,42 @@ def _formatted_support(view: PageView) -> set[str]:
     return shown
 
 
+def strict_figures_enforced() -> bool:
+    policy = load_ontology().b.get("release_policy") or {}
+    return str(policy.get("strict_checks") or "report") == "enforce"
+
+
+def unbound_figures(text: str, view: PageView) -> list[str]:
+    """Printed figures that no insight bound to this page explains at the printed precision."""
+    from agetic_cdd_api.services_figures import insight_expected, label_text, unsupported
+
+    by_id = {item.insight_id: item for item in view.insights}
+    bound = [by_id[item] for item in view.insight_ids if item in by_id]
+    if not bound and not view.insights and not view.facts:
+        return []
+    support = [value for insight in bound for value in insight_expected(insight, view.facts)]
+    return [item.text for item in unsupported(text, support, labels=label_text(bound, view.facts))]
+
+
+def _narrative_text(view: PageView) -> str:
+    """Title and panel lines, leaving out asks and partial markers."""
+    policy = review_policy()
+    ask_label = str(policy.get("ask_label") or "Ask")
+    request = re.compile(str(policy.get("request_id_pattern") or r"\bR\d{2,}\b"))
+    lines = [
+        line for line in view.lines
+        if (view.labels.get(line) or "") != ask_label
+        and not request.search(str(line))
+        and "{{" + str(policy.get("request_token") or "req") + ":" not in str(line)
+        and not str(line).lower().startswith("partial page")
+    ]
+    return "\n".join([view.title, *lines])
+
+
 def _unmatched_figures(text: str, view: PageView) -> list[str]:
     """Figures that match neither the exhibit nor a cited insight or its facts."""
+    if strict_figures_enforced():
+        return unbound_figures(_narrative_text(view), view)
     if not view.exhibit_numbers and not view.insights and not view.facts:
         return []
     support = _formatted_support(view)
@@ -533,6 +596,7 @@ def review_page(
         partial=not passed,
         failed_tests=failed,
         partial_line=partial_line,
+        unbound_figures=unbound_figures(_narrative_text(view), view),
     )
 
 
@@ -540,11 +604,16 @@ def _all_passed(scores: Iterable[TestScore]) -> bool:
     return all(item.passed for item in scores)
 
 
+def pass_rate_target() -> float:
+    return float(review_policy().get("pass_rate_target") or 0.0)
+
+
 def pass_rates(run: ReviewRun) -> dict[str, Any]:
     """Pass rates by deal and by schedule. A partial page is not a pass."""
+    target = pass_rate_target()
     by_schedule: dict[str, dict[str, Any]] = {}
     for page in run.pages:
-        keys = page.schedule_ids or [page.page_id]
+        keys = page.schedule_ids[:1] or [page.page_id]
         for schedule_id in keys:
             row = by_schedule.setdefault(schedule_id, {"pages": 0, "passed": 0, "partial": 0})
             row["pages"] += 1
@@ -552,15 +621,20 @@ def pass_rates(run: ReviewRun) -> dict[str, Any]:
             row["partial"] += int(page.partial)
     for row in by_schedule.values():
         row["rate"] = (row["passed"] / row["pages"]) if row["pages"] else 0.0
+        row["target"] = target
+        row["meets_target"] = row["rate"] >= target if row["pages"] else True
     pages = len(run.pages)
     passed = sum(1 for item in run.pages if item.passed)
     partial = sum(1 for item in run.pages if item.partial)
+    rate = (passed / pages) if pages else 0.0
     return {
         "deal_id": run.deal_id,
         "pages": pages,
         "passed": passed,
         "partial": partial,
-        "rate": (passed / pages) if pages else 0.0,
+        "rate": rate,
+        "target": target,
+        "meets_target": rate >= target if pages else True,
         "by_schedule": by_schedule,
     }
 
@@ -589,6 +663,31 @@ def log_scores(run: ReviewRun, *, deal_key: str = "", root: Optional[Path] = Non
 # ------------------------------------------------------------------ views from drafts and decks
 
 
+def _shown_ids(draft: Any, texts: Iterable[str]) -> list[str]:
+    """Insights behind composed sentences the page still shows."""
+    if draft is None:
+        return []
+    shown = set(texts)
+    sentences = [s for s in [draft.title, *draft.alternate_titles, *draft.sentences, *draft.overflow] if s is not None]
+    return [i for s in sentences if s.text in shown for i in s.insight_ids]
+
+
+def _shown_ids(draft: Any, texts: Iterable[str]) -> list[str]:
+    """Insights behind composed sentences the page still shows."""
+    if draft is None:
+        return []
+    shown = set(texts)
+    sentences = [s for s in [draft.title, *draft.alternate_titles, *draft.sentences, *draft.overflow] if s is not None]
+    return [i for s in sentences if s.text in shown for i in s.insight_ids]
+
+
+def _bound_insights(composition: Any, ids: Iterable[str]) -> list[Insight]:
+    """Insights the page cites, including those that belong to another schedule."""
+    wanted = set(ids)
+    rows = composition.insights if composition is not None else []
+    return [item for item in rows if item.insight_id in wanted]
+
+
 def view_from_draft(page: Any, composition: Any, *, report_type: str = "") -> PageView:
     insights = [item for item in composition.insights if item.schedule_id in page.schedule_ids]
     ids = list(dict.fromkeys(
@@ -604,8 +703,10 @@ def view_from_draft(page: Any, composition: Any, *, report_type: str = "") -> Pa
         exhibit_numbers=[],
         insights=insights,
         insight_ids=ids,
+        bound_insights=_bound_insights(composition, ids),
         facts=dict(composition.facts),
         report_type=report_type or report_type_of(page.schedule_ids),
+        line_insights={s.text: list(s.insight_ids) for s in page.sentences},
     )
 
 
@@ -618,11 +719,8 @@ def _exhibit_numbers(node: Any) -> list[float]:
 def view_from_fdd_slide(slide: Any, composition: Any) -> PageView:
     pages = composition.pages if composition is not None else {}
     draft = pages.get(str(slide.slide_id))
-    schedule_ids = list(getattr(slide, "schedule_ids", None) or (draft.schedule_ids if draft else []) or [])
-    if not schedule_ids:
-        from agetic_cdd_api.services_composer import composer_policy
-
-        schedule_ids = list(((composer_policy().get("pages") or {}).get("FDD") or {}).get(str(slide.slide_id)) or [])
+    own = getattr(slide, "schedule_ids", None)
+    schedule_ids = [str(item) for item in own] if own else list(draft.schedule_ids if draft else [])
     insights = [item for item in (composition.insights if composition is not None else []) if item.schedule_id in schedule_ids]
     exhibit = []
     if getattr(slide, "table", None) is not None:
@@ -641,9 +739,18 @@ def view_from_fdd_slide(slide: Any, composition: Any) -> PageView:
         exhibit_numbers=exhibit,
         insights=insights,
         insight_ids=list(slide.narrative_insight_ids or []),
+        bound_insights=_bound_insights(composition, [*(slide.narrative_insight_ids or []), *_shown_ids(
+            draft,
+            [str(slide.headline or ""), *(slide.observations or [])])]),
         facts=dict(composition.facts) if composition is not None else {},
         report_type="FDD",
+        line_insights={line: list((meta or {}).get("insight_ids") or []) for line, meta in (slide.observation_meta or {}).items()},
     )
+
+
+def _is_ask_line(text: str, label: Any = None) -> bool:
+    ask = str(review_policy().get("ask_label") or "Ask")
+    return str(label or "") == ask or str(text or "").startswith(f"{ask}:") or str(text or "").lower().startswith("ask ")
 
 
 def _cdd_payload(slides: Mapping[str, Any], page_id: str) -> Optional[dict[str, Any]]:
@@ -654,11 +761,8 @@ def _cdd_payload(slides: Mapping[str, Any], page_id: str) -> Optional[dict[str, 
 
 def view_from_cdd_page(page_id: str, payload: Mapping[str, Any], composition: Any) -> PageView:
     draft = (composition.pages if composition is not None else {}).get(page_id)
-    schedule_ids = list(draft.schedule_ids if draft else [])
-    if not schedule_ids:
-        from agetic_cdd_api.services_composer import composer_policy
-
-        schedule_ids = list(((composer_policy().get("pages") or {}).get("CDD") or {}).get(page_id) or [])
+    own = payload.get("schedule_ids") if isinstance(payload, Mapping) else None
+    schedule_ids = [str(item) for item in own] if own else list(draft.schedule_ids if draft else [])
     insights = [item for item in (composition.insights if composition is not None else []) if item.schedule_id in schedule_ids]
     title_block = payload.get("title") or {}
     title = str(title_block.get("text") if isinstance(title_block, dict) else title_block or "")
@@ -689,6 +793,14 @@ def view_from_cdd_page(page_id: str, payload: Mapping[str, Any], composition: An
             exhibit_nodes.append(element)
     if isinstance(title_block, dict):
         ids.extend(str(i) for i in title_block.get("insight_ids") or [])
+    line_insights = {}
+    for element in elements.values():
+        if isinstance(element, dict) and element.get("type") == "bullets":
+            for item in element.get("items") or []:
+                if isinstance(item, dict):
+                    line_insights[str(item.get("text") or "")] = [str(i) for i in item.get("insight_ids") or []]
+        elif isinstance(element, dict) and element.get("type") == "text":
+            line_insights[str(element.get("text") or "")] = [str(i) for i in element.get("insight_ids") or []]
     return PageView(
         page_id=page_id,
         schedule_ids=schedule_ids,
@@ -698,8 +810,10 @@ def view_from_cdd_page(page_id: str, payload: Mapping[str, Any], composition: An
         exhibit_numbers=_exhibit_numbers(exhibit_nodes),
         insights=insights,
         insight_ids=list(dict.fromkeys(ids)),
+        bound_insights=_bound_insights(composition, [*ids, *_shown_ids(draft, [title, *lines])]),
         facts=dict(composition.facts) if composition is not None else {},
         report_type="CDD",
+        line_insights=line_insights,
     )
 
 
@@ -764,8 +878,15 @@ def apply_draft_to_view(view: PageView, page: Any) -> PageView:
         or re.search(str(review_policy().get("request_id_pattern") or r"\bR\d{2,}\b"), line)
     ]
     view.title = page.title.text if page.title else view.title
+    kept_gaps = [
+        line for line in view.lines
+        if str(line).startswith("Not compared.") or str(line).lower().startswith("partial page")
+    ]
     view.lines = list(page.lines)
     view.labels = {s.text: s.label for s in page.sentences if s.label}
+    for line in kept_gaps:
+        if line not in view.lines:
+            view.lines.append(line)
     for line in kept_asks:
         if line not in view.lines:
             view.lines.append(line)
@@ -773,6 +894,8 @@ def apply_draft_to_view(view: PageView, page: Any) -> PageView:
     view.insight_ids = list(dict.fromkeys(
         [i for s in ([page.title] if page.title else []) + list(page.sentences) for i in s.insight_ids]
     ))
+    view.bound_insights = [item for item in [*view.insights, *view.bound_insights] if item.insight_id in set(view.insight_ids)]
+    view.line_insights = {s.text: list(s.insight_ids) for s in page.sentences}
     return view
 
 
@@ -826,11 +949,11 @@ def review_fdd_slides(
     root: Optional[Path] = None,
 ) -> tuple[list[Any], ReviewRun]:
     """Review FDD analysis slides after they have been composed and asked."""
-    from agetic_cdd_api.services_composer import _compose_for_deck, composer_policy, last_composition
+    from agetic_cdd_api.services_composer import _compose_for_deck, last_composition
 
     composition = composition or last_composition(deal_key, "FDD") or _compose_for_deck(deal_key, "FDD")
     request_rows = list(getattr(requests, "items", None) or requests or [])
-    deck_pages = set(((composer_policy().get("pages") or {}).get("FDD") or {}))
+    deck_pages = set(composition.pages)
     run = ReviewRun(deal_id=str(composition.deal_id or deal_key), report_type="FDD")
     out = []
     for slide in slides:
@@ -840,41 +963,29 @@ def review_fdd_slides(
         view = view_from_fdd_slide(slide, composition)
         draft = composition.pages.get(str(slide.slide_id))
 
-        def _rework(current: PageView, failed: list[str], attempt: int, page=draft, current_slide=slide) -> PageView:
+        def _rework(current: PageView, failed: list[str], attempt: int, page=draft) -> PageView:
             if page is not None:
                 page = rework_draft(page, failed, attempt, requests=request_rows)
                 composition.pages[page.page_id] = page
                 current = apply_draft_to_view(current, page)
-            if "ask" in failed and not _names_ask({"kinds": ["ask"]}, current)[0]:
-                text, _rid = _ask_for_page(current.schedule_ids, request_rows)
-                if text and text not in current.lines:
-                    current.lines = list(current.lines) + [text]
-                    current.labels[text] = str(review_policy().get("ask_label") or "Ask")
             current.lines = [line for line in current.lines if not str(line).startswith("Partial page, failed review:")]
             return current
 
         view, scored = review_page(view, rework=_rework)
         run.pages.append(scored)
         out.append(_write_fdd_review(slide, view, scored))
-    from agetic_cdd_api.services_exhibit_bind import bind_fdd_slides
-
-    bound = bind_fdd_slides(out)
-    rescored = ReviewRun(deal_id=run.deal_id, report_type="FDD")
     written = []
-    by_id = {str(slide.slide_id): slide for slide in bound}
-    for slide in bound:
+    for slide in out:
         page_id = str(slide.slide_id)
         if page_id not in deck_pages or getattr(slide, "completeness_state", "") == "blocked":
             written.append(slide)
             continue
         view = view_from_fdd_slide(slide, composition)
-        view, scored = review_page(view, rework=None)
-        rescored.pages.append(scored)
-        written.append(_write_fdd_review(slide, view, scored))
+        _view, scored = review_page(view, rework=None)
+        written.append(slide.model_copy(update={"review_passed": scored.passed, "review_failed_tests": list(scored.failed_tests)}))
     if log:
-        log_scores(rescored, deal_key=deal_key, root=root)
-    del by_id
-    return written, rescored
+        log_scores(run, deal_key=deal_key, root=root)
+    return written, run
 
 
 def _write_fdd_review(slide: Any, view: PageView, scored: PageReview) -> Any:
@@ -884,20 +995,51 @@ def _write_fdd_review(slide: Any, view: PageView, scored: PageReview) -> Any:
         meta.setdefault(line, {})
         if label:
             meta[line] = {**meta[line], "label": label}
-        if label or scored.passed:
+        meta[line] = {**meta[line], "pin": False}
+    for line in observations:
+        ids = list((view.line_insights or {}).get(line) or [])
+        if not ids:
+            continue
+        meta.setdefault(line, {})
+        meta[line] = {**meta[line], "insight_ids": ids}
+    lead = next((line for line in observations if not _is_ask_line(line, view.labels.get(line))), "")
+    for line in observations:
+        if (
+            line == lead
+            or _is_ask_line(line, view.labels.get(line))
+            or str(line).lower().startswith("partial page")
+        ):
+            meta.setdefault(line, {})
             meta[line] = {**meta[line], "pin": True}
+    insight_ids = list(dict.fromkeys([
+        *(i for line in [view.title, *observations] for i in (meta.get(line) or {}).get("insight_ids") or []),
+        *view.insight_ids,
+    ]))
     updates: dict[str, Any] = {
         "headline": view.title or slide.headline,
         "observations": observations,
         "observation_meta": meta,
         "review_passed": scored.passed,
         "review_failed_tests": list(scored.failed_tests),
+        "narrative_insight_ids": insight_ids,
+        "schedule_ids": list(view.schedule_ids or slide.schedule_ids or []),
     }
     if scored.partial:
-        observations = observations + [scored.partial_line]
-        meta[scored.partial_line] = {"pin": True}
+        draft = None
+        try:
+            draft = composition.pages.get(str(slide.slide_id)) if composition is not None else None
+        except Exception:
+            draft = None
+        partial_line = scored.partial_line
+        missing = list(getattr(draft, "not_compared", None) or [])
+        if "explains a cause" in scored.failed_tests and missing:
+            partial_line = "Partial page, " + missing[0]
+        observations = observations + [partial_line]
+        meta[partial_line] = {"pin": True}
         reason = slide.partial_reason or ""
         extra = "failed review: " + "; ".join(scored.failed_tests)
+        if missing and "explains a cause" in scored.failed_tests:
+            extra = missing[0]
         updates.update({
             "observations": observations,
             "observation_meta": meta,
@@ -920,18 +1062,18 @@ def review_cdd_pages(
     root: Optional[Path] = None,
 ) -> ReviewRun:
     """Review CDD analysis pages after they have been composed and asked."""
-    from agetic_cdd_api.services_composer import _compose_for_deck, composer_policy, last_composition
+    from agetic_cdd_api.services_composer import _compose_for_deck, last_composition
 
     composition = composition or last_composition(deal_key, "CDD") or _compose_for_deck(deal_key, "CDD")
     request_rows = list(getattr(requests, "items", None) or requests or [])
-    deck_pages = list(((composer_policy().get("pages") or {}).get("CDD") or {}))
+    deck_pages = sorted(composition.pages)
     run = ReviewRun(deal_id=str(composition.deal_id or deal_key), report_type="CDD")
     for page_id in deck_pages:
         payload = _cdd_payload(slides, page_id)
         if payload is None:
             missing = PageReview(
                 page_id=page_id,
-                schedule_ids=list(((composer_policy().get("pages") or {}).get("CDD") or {}).get(page_id) or []),
+                schedule_ids=list(composition.pages[page_id].schedule_ids),
                 report_type="CDD",
                 scores=[],
                 passed=False,
@@ -941,9 +1083,6 @@ def review_cdd_pages(
             )
             run.pages.append(missing)
             continue
-        from agetic_cdd_api.services_exhibit_bind import align_cdd_reasoning
-
-        align_cdd_reasoning(payload, page_id=page_id)
         view = view_from_cdd_page(page_id, payload, composition)
         draft = composition.pages.get(page_id)
 
@@ -952,40 +1091,15 @@ def review_cdd_pages(
                 page = rework_draft(page, failed, attempt, requests=request_rows)
                 composition.pages[page.page_id] = page
                 current = apply_draft_to_view(current, page)
-            if "ask" in failed and not _names_ask({"kinds": ["ask"]}, current)[0]:
-                text, _rid = _ask_for_page(current.schedule_ids, request_rows)
-                if text and text not in current.lines:
-                    current.lines = list(current.lines) + [text]
-                    current.labels[text] = str(review_policy().get("ask_label") or "Ask")
             current.lines = [line for line in current.lines if not str(line).startswith("Partial page, failed review:")]
             return current
 
         view, scored = review_page(view, rework=_rework)
         run.pages.append(scored)
         _write_cdd_review(payload, view, scored)
-    from agetic_cdd_api.services_exhibit_bind import bind_cdd_title
-
-    rescored = ReviewRun(deal_id=run.deal_id, report_type="CDD")
-    for page_id in deck_pages:
-        payload = _cdd_payload(slides, page_id)
-        if payload is None:
-            missing = next((item for item in run.pages if item.page_id == page_id), None)
-            if missing is not None:
-                rescored.pages.append(missing)
-            continue
-        bind_cdd_title(payload, page_id=page_id)
-        from agetic_cdd_api.services_exhibit_bind import align_cdd_reasoning, dedupe_cdd_lines
-
-        align_cdd_reasoning(payload, page_id=page_id)
-        view = view_from_cdd_page(page_id, payload, composition)
-        view, scored = review_page(view, rework=None)
-        rescored.pages.append(scored)
-        _write_cdd_review(payload, view, scored)
-        align_cdd_reasoning(payload, page_id=page_id)
-        dedupe_cdd_lines(payload)
     if log:
-        log_scores(rescored, deal_key=deal_key, root=root)
-    return rescored
+        log_scores(run, deal_key=deal_key, root=root)
+    return run
 
 
 def _write_cdd_review(payload: dict[str, Any], view: PageView, scored: PageReview) -> None:
@@ -1016,27 +1130,41 @@ def _write_cdd_review(payload: dict[str, Any], view: PageView, scored: PageRevie
             prior = existing.get(line)
             row = dict(prior) if isinstance(prior, dict) else {"text": line, "refs": [], "kind": "calc"}
             row["text"] = line
+            if not row.get("insight_ids") and view.schedule_ids:
+                row["insight_ids"] = list((view.line_insights or {}).get(line) or [])
             if view.labels.get(line):
                 row["label"] = view.labels[line]
-            if scored.passed or view.labels.get(line):
-                row["pin"] = True
+            row["pin"] = False
             if line == scored.partial_line:
                 row["pin"] = True
                 row["kind"] = "gap"
             items.append(row)
+        lead = next((item["text"] for item in items if not _is_ask_line(item["text"], item.get("label"))), "")
+        for item in items:
+            if item["text"] == lead or _is_ask_line(item["text"], item.get("label")) or str(item["text"]).lower().startswith("partial page"):
+                item["pin"] = True
         elements[bullets]["items"] = items
     elif lines:
+        from agetic_cdd_api.services_deck_pages import cdd_slots
+
+        slots = cdd_slots(view.page_id)
+        panel = next((name for name, kind in slots.items() if kind == "bullets"), None)
         items = []
         for line in lines:
-            row = {"text": line, "refs": [], "kind": "calc"}
+            row = {"text": line, "refs": [], "kind": "calc",
+                   "insight_ids": list((view.line_insights or {}).get(line) or [])}
             if view.labels.get(line):
                 row["label"] = view.labels[line]
-            if scored.passed or view.labels.get(line) or line == scored.partial_line:
-                row["pin"] = True
+            row["pin"] = False
             if line == scored.partial_line:
                 row["kind"] = "gap"
             items.append(row)
-        elements["left"] = {"type": "bullets", "items": items}
+        lead = next((item["text"] for item in items if not _is_ask_line(item["text"], item.get("label"))), "")
+        for item in items:
+            if item["text"] == lead or _is_ask_line(item["text"], item.get("label")) or str(item["text"]).lower().startswith("partial page"):
+                item["pin"] = True
+        if panel:
+            elements[panel] = {"type": "bullets", "items": items}
     if scored.partial:
         payload["partial_reason"] = "failed review: " + "; ".join(scored.failed_tests)
         payload["notes"] = "\n".join([str(payload.get("notes") or ""), scored.partial_line]).strip()

@@ -71,7 +71,7 @@ _NON_TOTAL_REVENUE_RE = re.compile(
 )
 # BS plug line (assets = liabilities + equity) — not equity itself.
 _BS_PLUG_TOTAL_RE = re.compile(
-    r"(?i)\bliabilit(?:y|ies)\b.+\bequity\b|\bequity\b.+\bliabilit(?:y|ies)\b"
+    r"(?i)\bliabilit\w*\b.+\bequity\b|\bequity\b.+\bliabilit\w*\b"
 )
 # Asset-register lines ("Vehicle Loans:501 F-250…") — model/ID after colon, not a balance.
 _ASSET_SCHEDULE_LOAN_RE = re.compile(

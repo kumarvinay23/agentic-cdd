@@ -482,6 +482,7 @@ def sync_register(
         findings = save_findings(findings)
     if requests is not None:
         requests = save_request_list(requests)
+    findings, requests = persist_deal_register(deal_slug, findings=findings, requests=requests)
     link_deal_insights(deal_slug, findings, requests)
     return findings, requests
 
@@ -522,6 +523,11 @@ def open_ask(
         ),
         None,
     )
+    if match is None:
+        match = next(
+            (item for item in requests.items if _asks_overlap(item.title, title)),
+            None,
+        )
     if match is None:
         match = RequestListItem(
             request_id=f"req_ask_{issue_stem(title)[:24] or 'item'}".replace(" ", "_"),
@@ -664,38 +670,134 @@ def _slide_pages(slides: list[Any]) -> dict[str, str]:
     return pages
 
 
+def page_ask_title(
+    *,
+    page_id: str,
+    headline: str,
+    schedule_ids: Iterable[str] | None = None,
+    composition: Any = None,
+) -> str:
+    """The ask a page raises: a missing concept, an unresolved contradiction, or the page topic."""
+    topic = str(headline or page_id).split(" — ")[0].strip() or page_id
+    page = None
+    if composition is not None:
+        page = (getattr(composition, "pages", None) or {}).get(page_id)
+        wanted = {str(item) for item in (schedule_ids or []) if item}
+        for insight in list(getattr(composition, "insights", None) or []):
+            if str(getattr(insight, "kind", "")) != "contradiction":
+                continue
+            if wanted and str(getattr(insight, "schedule_id", "") or "") not in wanted:
+                continue
+            return f"Reconcile the unresolved contradiction on {topic}"
+        if page is not None:
+            for sentence in [*(getattr(page, "sentences", None) or []), *(getattr(page, "overflow", None) or [])]:
+                if str(getattr(sentence, "kind", "")) == "contradiction":
+                    return f"Reconcile the unresolved contradiction on {topic}"
+            missing = [str(line) for line in (getattr(page, "not_compared", None) or []) if str(line).strip()]
+            if missing:
+                concept = missing[0].split(":")[0].strip()
+                if concept:
+                    return f"Provide {concept} so this page can be compared"
+            reason = " ".join(str(getattr(page, "partial_reason", "") or "").split())
+            if reason:
+                return f"Provide the missing {reason}"
+    return f"Provide support for {topic}"
+
+
+def _composition_for(deal_key: str, deck: str) -> Any:
+    try:
+        from agetic_cdd_api.services_composer import last_composition
+
+        return last_composition(deal_key, deck)
+    except Exception:
+        return None
+
+
+def _choose_or_open_request(
+    items: list[RequestListItem],
+    *,
+    title: str,
+    request_id: str,
+    slide_id: str,
+    used: set[str],
+    findings: Mapping[str, Finding] | None = None,
+    topic: set[str] | None = None,
+    chapter: str = "",
+) -> tuple[RequestListItem, list[RequestListItem]]:
+    """Reuse a matching unused request, otherwise mint one from this page's ask."""
+    findings = findings or {}
+    chosen = best_request_for_topic(items, topic or set(), used, findings) if topic else None
+    if chosen is None and chapter and chapter not in {"intro", "es", "deal"}:
+        for item in items:
+            if not item.display_id or item.display_id in used:
+                continue
+            finding = findings.get(str(item.finding_id or ""))
+            if request_matches_chapter(item, chapter, finding):
+                chosen = item
+                break
+    if chosen is None:
+        chosen = next(
+            (
+                item
+                for item in items
+                if issue_stem(item.title) == issue_stem(title) or _asks_overlap(item.title, title)
+            ),
+            None,
+        )
+    if chosen is None:
+        chosen = RequestListItem(
+            request_id=request_id,
+            title=title,
+            detail=title,
+            owner="deal_lead",
+            status="pending",
+            slide_ref=slide_id,
+        )
+        items = mint_request_ids([*items, chosen], prior=items)
+        chosen = next(item for item in items if item.request_id == chosen.request_id)
+    elif not chosen.slide_ref:
+        chosen = chosen.model_copy(update={"slide_ref": slide_id})
+        items = [chosen if (item.request_id == chosen.request_id) else item for item in items]
+    return chosen, items
+
+
 def attach_fdd_asks(
     slides: list[Any],
     *,
     deal_id: str,
     findings: FindingsDoc | None,
     requests: RequestListDoc | None,
+    analysis_ids: set[str] | None = None,
 ) -> list[Any]:
     """Put one linked ask on each analysis slide whose topic has an open request."""
-    if requests is None or not requests.items:
-        return slides
+    if requests is None:
+        requests = RequestListDoc(run_id="", deal_slug=deal_id, updated_at="", items=[])
     by_finding = {
         str(f.finding_id): f
         for f in list(getattr(findings, "findings", None) or [])
     }
     request_slide = next(
         (s.slide_id for s in slides if str(s.slide_id).startswith("ch_deal_requests")),
-        "",
+        "ch_deal_requests_1",
     )
-    if not request_slide:
-        return slides
+    composition = _composition_for(deal_id, "FDD")
     used: set[str] = set()
     asks = []
     out = []
+    items = list(requests.items)
     for slide in slides:
         chapter = str(getattr(slide, "chapter", "") or "")
         slide_id = str(getattr(slide, "slide_id", "") or "")
         headline = str(getattr(slide, "headline", "") or "")
         cover = f"{slide_id} {headline}".lower()
-        if chapter not in {"intro", "es", "transaction", "qoe", "trading", "cash", "bs", "appendix"}:
+        if analysis_ids is not None:
+            if slide_id not in analysis_ids:
+                out.append(slide)
+                continue
+        elif chapter not in {"intro", "es", "transaction", "qoe", "trading", "cash", "bs", "appendix"}:
             out.append(slide)
             continue
-        if "glossary" in cover or "document register" in cover or "ch_app_register" in slide_id:
+        elif "glossary" in cover or "document register" in cover or "ch_app_register" in slide_id:
             out.append(slide)
             continue
         topic = page_topic_tokens(
@@ -705,36 +807,31 @@ def attach_fdd_asks(
             chapter=chapter,
             extra=" ".join(slide.observations or []),
         )
-        chosen = best_request_for_topic(list(requests.items), topic, used, by_finding)
-        if chosen is None and chapter not in {"intro", "es", "deal"}:
-            for item in requests.items:
-                if not item.display_id or item.display_id in used:
-                    continue
-                finding = by_finding.get(str(item.finding_id or ""))
-                if request_matches_chapter(item, chapter, finding):
-                    chosen = item
-                    break
-        minted_title = ""
-        if chosen is None:
-            minted_title = f"Provide support for {str(slide.headline or slide.slide_id).split(' — ')[0]}"
-            chosen = RequestListItem(
-                request_id=f"req_{slide.slide_id}",
-                title=minted_title,
-                detail=minted_title,
-                owner="deal_lead",
-                status="pending",
-            )
-            minted = mint_request_ids([*requests.items, chosen], prior=list(requests.items))
-            requests.items = minted
-            chosen = next(item for item in requests.items if item.request_id == chosen.request_id)
+        title = page_ask_title(
+            page_id=slide_id,
+            headline=headline,
+            schedule_ids=list(getattr(slide, "schedule_ids", None) or []),
+            composition=composition,
+        )
+        chosen, items = _choose_or_open_request(
+            items,
+            title=title,
+            request_id=f"req_{slide.slide_id}",
+            slide_id=slide_id,
+            used=used,
+            findings=by_finding,
+            topic=topic,
+            chapter=chapter,
+        )
         used.add(chosen.display_id or chosen.request_id)
         schedule = (list(getattr(slide, "schedule_ids", None) or []) or ["GOV-03"])[0]
+        insight = None
         try:
             _item, insight = open_ask(
                 deal_id=deal_id or "deal",
                 schedule_id=schedule if schedule else "GOV-03",
                 title=chosen.title,
-                requests=requests,
+                requests=requests.model_copy(update={"items": items}),
                 finding_id=chosen.finding_id,
             )
             asks.append(insight)
@@ -745,7 +842,8 @@ def attach_fdd_asks(
         if line not in observations:
             observations.append(line)
         meta = dict(slide.observation_meta or {})
-        meta[line] = {"label": "Ask", "rank": 0, "pin": True}
+        meta[line] = {"label": "Ask", "rank": 0, "pin": True,
+                      **({"insight_ids": [insight.insight_id]} if insight is not None else {})}
         ids = list(slide.narrative_insight_ids or [])
         if insight is not None and insight.insight_id not in ids:
             ids.append(insight.insight_id)
@@ -754,6 +852,8 @@ def attach_fdd_asks(
             "observation_meta": meta,
             "narrative_insight_ids": ids,
         }))
+    requests.items = items
+    out = cite_remaining_fdd(out, requests, analysis_ids=analysis_ids, request_slide=request_slide)
     if asks and deal_id:
         try:
             from agetic_cdd_api.services_insights import store_insights
@@ -761,11 +861,89 @@ def attach_fdd_asks(
             store_insights(deal_id, asks, replace=False)
         except Exception:
             pass
+    persist_deal_register(deal_id, findings=findings, requests=requests)
+    return out
+
+
+def cite_remaining_fdd(
+    slides: list[Any],
+    requests: RequestListDoc | None,
+    *,
+    analysis_ids: set[str] | None = None,
+    request_slide: str = "",
+) -> list[Any]:
+    """Cite each request that no analysis slide has named yet, on the slide that raised it."""
+    cited: set[str] = set()
+    analysis: list[int] = []
+    for index, slide in enumerate(slides):
+        slide_id = str(getattr(slide, "slide_id", "") or "")
+        if analysis_ids is not None:
+            is_analysis = slide_id in analysis_ids
+        else:
+            is_analysis = str(getattr(slide, "chapter", "") or "") not in {"cover", "contents", "deal", "appendix"}
+        if not is_analysis:
+            continue
+        analysis.append(index)
+        blob = "\n".join([
+            str(getattr(slide, "headline", "") or ""),
+            *(getattr(slide, "observations", None) or []),
+        ])
+        cited.update(re.findall(r"\bR\d{2,}\b", blob))
+        cited.update(match.group(1) for match in REQ_TOKEN_RE.finditer(blob))
+    if not analysis:
+        return slides
+    by_id = {str(getattr(slides[i], "slide_id", "")): i for i in analysis}
+    out = list(slides)
+    for item in list(getattr(requests, "items", None) or []):
+        display = item.display_id or ""
+        if not display or display in cited:
+            continue
+        slide_ref = str(item.slide_ref or "")
+        request_id = str(item.request_id or "")
+        # CDD-raised requests stay on the CDD deck. FDD cites the asks this deck raised.
+        if slide_ref.startswith("S") or request_id.startswith(("ir-", "req_S")):
+            continue
+        target = by_id.get(slide_ref)
+        if target is None:
+            topic = page_topic_tokens(display, title=item.title)
+            ranked = []
+            for index in analysis:
+                slide = out[index]
+                score = _topic_score(item, page_topic_tokens(
+                    str(slide.slide_id),
+                    schedule_ids=list(getattr(slide, "schedule_ids", None) or []),
+                    title=str(slide.headline or ""),
+                    chapter=str(slide.chapter or ""),
+                ))
+                ranked.append((score, index))
+            ranked.sort(key=lambda pair: (-pair[0], pair[1]))
+            target = ranked[0][1] if ranked else analysis[0]
+        slide = out[target]
+        line = ask_line(item, slide_id=request_slide or str(slide.slide_id))
+        observations = list(slide.observations or [])
+        meta = dict(slide.observation_meta or {})
+        ask_at = next((i for i, text in enumerate(observations) if (meta.get(text) or {}).get("label") == "Ask"), None)
+        if line in observations:
+            cited.add(display)
+            continue
+        if ask_at is not None:
+            old = observations[ask_at]
+            updated = old.rstrip(".") + f"; also {cite_request(item)}."
+            observations[ask_at] = updated
+            meta[updated] = meta.pop(old, {"label": "Ask", "rank": 0, "pin": True})
+        elif len(observations) < 6:
+            observations.append(line)
+            meta[line] = {"label": "Ask", "rank": 0, "pin": True}
+        else:
+            observations.append(line)
+            meta[line] = {"label": "Ask", "rank": 0, "pin": True}
+        out[target] = slide.model_copy(update={"observations": observations, "observation_meta": meta})
+        cited.add(display)
     return out
 
 
 def resolve_fdd_links(slides: list[Any], requests: RequestListDoc | None) -> list[Any]:
-    """Resolve request and slide tokens, then cite any request the deck has not named."""
+    """Resolve request and slide tokens against the numbered slide order."""
     index = _request_index(requests)
     pages = _slide_pages(slides)
     out = []
@@ -796,19 +974,6 @@ def resolve_fdd_links(slides: list[Any], requests: RequestListDoc | None) -> lis
             *(cell for row in ((slide.table.rows if slide.table else []) or []) for cell in row),
         ])
         cited.update(re.findall(r"\bR\d{2,}\b", blob))
-    missing = [
-        item for item in list(getattr(requests, "items", None) or [])
-        if item.display_id and item.display_id not in cited
-    ]
-    if missing:
-        target = next((i for i, s in enumerate(out) if str(s.slide_id).startswith("ch_deal_requests")), None)
-        if target is None:
-            target = len(out) - 1 if out else None
-        if target is not None:
-            slide = out[target]
-            notes = list(slide.notes or [])
-            notes.append("Also open: " + ", ".join(item.display_id for item in missing) + ".")
-            out[target] = slide.model_copy(update={"notes": notes})
     return out
 
 
@@ -847,29 +1012,43 @@ def register_faults(
 def cdd_requests_for_inventory(
     deal_slug: str,
     inventory: list[dict[str, Any]],
+    *,
+    prior: list[RequestListItem] | None = None,
 ) -> list[RequestListItem]:
-    """Mint a stable request ID for each withheld CDD page, reusing the deal's FDD register when it has one."""
-    from agetic_cdd_api.services_fdd_store import get_current_run_id, load_request_list
-
-    run_id = get_current_run_id(deal_slug) if deal_slug else None
-    existing = load_request_list(deal_slug, run_id) if run_id else None
-    items = list(existing.items) if existing is not None else []
-    known = {issue_stem(item.title) for item in items}
+    """Mint a stable request ID for each withheld CDD page from the deal register."""
+    _findings, loaded = load_deal_register(deal_slug)
+    items = list(prior) if prior is not None else list(getattr(loaded, "items", None) or [])
+    by_stem = {issue_stem(item.title): item for item in items}
+    by_id = {item.request_id: item for item in items}
     for row in inventory:
+        ir_id = str(row.get("info_request_id") or row.get("page_id") or "")
         title = f"Provide the evidence for {row.get('title') or row.get('page_id')}"
-        if issue_stem(title) in known:
+        match = by_id.get(ir_id) or by_stem.get(issue_stem(title))
+        if match is not None:
+            if ir_id and match.request_id != ir_id and ir_id not in by_id:
+                # Keep the withheld-page key so the appendix can find this request.
+                match = match.model_copy(update={"slide_ref": match.slide_ref or "S101_exceptions"})
             continue
         items.append(
             RequestListItem(
-                request_id=str(row.get("info_request_id") or row.get("page_id")),
+                request_id=ir_id or str(row.get("page_id")),
                 title=title,
                 detail=str(row.get("reason") or ""),
                 owner="deal_lead",
                 status="pending",
+                slide_ref="S101_exceptions",
             )
         )
-        known.add(issue_stem(title))
-    return mint_request_ids(items, prior=items)
+        by_stem[issue_stem(title)] = items[-1]
+        by_id[items[-1].request_id] = items[-1]
+    minted = mint_request_ids(items, prior=items)
+    persist_deal_register(deal_slug, requests=RequestListDoc(
+        run_id=str(getattr(loaded, "run_id", "") or ""),
+        deal_slug=deal_slug,
+        updated_at="",
+        items=minted,
+    ))
+    return minted
 
 
 def attach_cdd_asks(
@@ -877,24 +1056,28 @@ def attach_cdd_asks(
     *,
     deal_slug: str,
     requests: RequestListDoc | list[RequestListItem] | None = None,
+    pages: dict[str, list[str]] | None = None,
 ) -> list[RequestListItem]:
     """Put one linked ask on each CDD analysis page that has an open request."""
-    from agetic_cdd_api.services_composer import composer_policy
+    from agetic_cdd_api.services_deck_pages import assign_schedules, primary_pages
     from agetic_cdd_api.services_fdd_store import get_current_run_id, load_request_list
     from agetic_cdd_api.services_published_pages import _deal_id
 
     if requests is None:
-        run_id = get_current_run_id(deal_slug) if deal_slug else None
-        loaded = load_request_list(deal_slug, run_id) if run_id else None
-        items = list(loaded.items) if loaded is not None else []
+        _findings, loaded = load_deal_register(deal_slug)
+        items = list(getattr(loaded, "items", None) or [])
     elif isinstance(requests, RequestListDoc):
         items = list(requests.items)
     else:
         items = list(requests)
-    deck_pages = (composer_policy().get("pages") or {}).get("CDD") or {}
+    if not items:
+        _findings, loaded = load_deal_register(deal_slug)
+        items = list(getattr(loaded, "items", None) or [])
+    deck_pages = pages if pages is not None else (assign_schedules("CDD", slides) or primary_pages("CDD"))
     used: set[str] = set()
     asks = []
     deal_id = _deal_id(deal_slug) or deal_slug
+    composition = _composition_for(deal_slug, "CDD")
     for page_id, schedule_ids in deck_pages.items():
         payload = slides.get(page_id)
         target = payload[0] if isinstance(payload, list) and payload else payload
@@ -903,19 +1086,20 @@ def attach_cdd_asks(
         title_block = target.get("title") or {}
         title = str(title_block.get("text") if isinstance(title_block, dict) else title_block or page_id)
         topic = page_topic_tokens(page_id, schedule_ids=list(schedule_ids) or [], title=title)
-        chosen = best_request_for_topic(items, topic, used)
-        if chosen is None:
-            minted_title = f"Provide support for {title.split(' — ')[0] or page_id}"
-            chosen = RequestListItem(
-                request_id=f"req_{page_id}",
-                title=minted_title,
-                detail=minted_title,
-                owner="deal_lead",
-                status="pending",
-            )
-            items.append(chosen)
-            items[:] = mint_request_ids(items, prior=items)
-            chosen = next(item for item in items if item.request_id == chosen.request_id)
+        ask_title = page_ask_title(
+            page_id=page_id,
+            headline=title,
+            schedule_ids=list(schedule_ids) or [],
+            composition=composition,
+        )
+        chosen, items = _choose_or_open_request(
+            items,
+            title=ask_title,
+            request_id=f"req_{page_id}",
+            slide_id=page_id,
+            used=used,
+            topic=topic,
+        )
         used.add(chosen.display_id or chosen.request_id)
         schedule = (list(schedule_ids) or ["GOV-03"])[0]
         insight = None
@@ -930,16 +1114,20 @@ def attach_cdd_asks(
             asks.append(insight)
         except Exception:
             insight = None
-        line = ask_line(chosen, slide_id=page_id)
+        line = ask_line(chosen, slide_id="S101_exceptions")
         elements = target.setdefault("elements", {})
         bullets = next((name for name, element in elements.items() if isinstance(element, dict) and element.get("type") == "bullets"), None)
         if bullets:
             rows = list(elements[bullets].get("items") or [])
             texts = [str(item.get("text") if isinstance(item, dict) else item) for item in rows]
             if line not in texts:
+                cited = next(
+                    (list(item.get("refs") or []) for item in rows if isinstance(item, dict) and item.get("refs")),
+                    [],
+                )
                 rows.append({
                     "text": line,
-                    "refs": [],
+                    "refs": cited or ["RUN-1"],
                     "kind": "calc",
                     "label": "Ask",
                     "rank": 0,
@@ -948,13 +1136,22 @@ def attach_cdd_asks(
                 })
                 elements[bullets]["items"] = rows
         else:
+            from agetic_cdd_api.services_deck_pages import cdd_slots
+
+            slots = cdd_slots(page_id)
+            panel = next((name for name, kind in slots.items() if kind == "bullets"), None)
             notes = str(target.get("notes") or "")
             if line not in notes:
                 target["notes"] = (notes + "\n" + line).strip()
-            takeaway = elements.get("takeaway")
-            if isinstance(takeaway, dict) and line not in str(takeaway.get("text") or ""):
-                # Keep the takeaway, and name the ask on the page beside it.
-                elements["ask"] = {"type": "text", "text": line, "kind": "calc", "insight_ids": [insight.insight_id] if insight is not None else []}
+            if panel:
+                elements[panel] = {
+                    "type": "bullets",
+                    "items": [{
+                        "text": line, "refs": ["RUN-1"], "kind": "calc", "label": "Ask",
+                        "rank": 0, "pin": True,
+                        "insight_ids": [insight.insight_id] if insight is not None else [],
+                    }],
+                }
     if asks and deal_id:
         try:
             from agetic_cdd_api.services_insights import store_insights
@@ -962,23 +1159,79 @@ def attach_cdd_asks(
             store_insights(deal_id, asks, replace=False)
         except Exception:
             pass
+    persist_deal_register(deal_slug, requests=RequestListDoc(
+        run_id="", deal_slug=deal_slug, updated_at="", items=items,
+    ))
     return items
 
 
-def resolve_cdd_links(slides: dict[str, Any], requests: list[RequestListItem]) -> None:
-    """Resolve request and slide tokens on CDD pages, and cite any request not yet named."""
+def cite_remaining_cdd(slides: dict[str, Any], requests: list[RequestListItem]) -> None:
+    """Cite each request that no analysis page has named yet."""
+    from agetic_cdd_api.services_deck_pages import ANALYSIS, cdd_slide_class
+
+    blob = json_blob(slides)
+    cited = set(re.findall(r"\bR\d{2,}\b", blob))
+    cited.update(match.group(1) for match in REQ_TOKEN_RE.finditer(blob))
+    analysis = [page_id for page_id in slides if cdd_slide_class(page_id) == ANALYSIS]
+    for item in requests:
+        display = item.display_id or ""
+        if not display or display in cited:
+            continue
+        page_id = str(item.slide_ref or "")
+        # FDD-raised requests stay on the FDD deck. CDD cites the asks this deck raised.
+        if page_id.startswith("ch_"):
+            continue
+        if page_id not in slides:
+            page_id = "S101_exceptions" if "S101_exceptions" in slides else next((sid for sid in analysis if sid), "")
+        if not page_id or page_id not in slides:
+            continue
+        payload = slides[page_id]
+        target = payload[0] if isinstance(payload, list) and payload else payload
+        if not isinstance(target, dict):
+            continue
+        line = ask_line(item, slide_id="S101_exceptions")
+        elements = target.setdefault("elements", {})
+        bullets = next((name for name, element in elements.items() if isinstance(element, dict) and element.get("type") == "bullets"), None)
+        if bullets:
+            rows = list(elements[bullets].get("items") or [])
+            texts = [str(row.get("text") if isinstance(row, dict) else row) for row in rows]
+            if line not in texts:
+                rows.append({"text": line, "refs": ["RUN-1"], "kind": "calc", "label": "Ask", "rank": 0, "pin": True})
+                elements[bullets]["items"] = rows
+        else:
+            notes = str(target.get("notes") or "")
+            if display not in notes:
+                target["notes"] = (notes + "\n" + line).strip()
+        cited.add(display)
+
+
+def resolve_cdd_links(
+    slides: dict[str, Any],
+    requests: list[RequestListItem],
+    *,
+    resolve_slides: bool = True,
+) -> None:
+    """Resolve request tokens on CDD pages. Slide tokens can wait for the rendered order."""
     index = {}
     for item in requests:
         if item.display_id:
             index[item.display_id] = item
         index[item.request_id] = item
     pages = {}
-    for slide_id in slides:
-        digits = re.match(r"S(\d+)", str(slide_id))
-        pages[str(slide_id)] = digits.group(1) if digits else str(slide_id)
+    order = [slide_id for slide_id in slides]
+    for position, slide_id in enumerate(order, start=1):
+        payload = slides[slide_id]
+        target = payload[0] if isinstance(payload, list) and payload else payload
+        numbered = target.get("page_no") if isinstance(target, dict) else None
+        pages[str(slide_id)] = str(numbered or position)
 
     def walk(value: Any) -> Any:
         if isinstance(value, str):
+            if not resolve_slides and "{{slide:" in value:
+                return REQ_TOKEN_RE.sub(
+                    lambda match: resolve_register_text(match.group(0), requests=index, slides=pages)[0],
+                    value,
+                )
             return resolve_register_text(value, requests=index, slides=pages)[0]
         if isinstance(value, list):
             return [walk(item) for item in value]
@@ -986,14 +1239,9 @@ def resolve_cdd_links(slides: dict[str, Any], requests: list[RequestListItem]) -
             return {key: walk(item) for key, item in value.items()}
         return value
 
+    cite_remaining_cdd(slides, requests)
     for slide_id, payload in list(slides.items()):
         slides[slide_id] = walk(payload)
-    blob = json_blob(slides)
-    missing = [item.display_id for item in requests if item.display_id and item.display_id not in blob]
-    target = slides.get("S101_exceptions")
-    page = target[0] if isinstance(target, list) and target else target
-    if missing and isinstance(page, dict):
-        page["notes"] = (str(page.get("notes") or "") + "\nAlso open: " + ", ".join(missing) + ".").strip()
 
 
 def json_blob(value: Any) -> str:
@@ -1004,3 +1252,214 @@ def json_blob(value: Any) -> str:
     if isinstance(value, dict):
         return "\n".join(json_blob(item) for item in value.values())
     return ""
+
+
+# ------------------------------------------------------------------ GOV-03 databook register
+
+_GOV03_CLASSES = ("finding", "protection", "info_request")
+
+
+def register_deal_id(deal_key: str) -> str:
+    from agetic_cdd_api.services_published_pages import _deal_id
+
+    return _deal_id(deal_key) or str(deal_key or "").strip()
+
+
+def _gov03_record_id(deal_id: str, record_class: str, key: str) -> str:
+    return f"{deal_id}:GOV-03:{record_class}:{key}"
+
+
+def persist_gov03(
+    deal_key: str,
+    findings: FindingsDoc | None,
+    requests: RequestListDoc | None,
+) -> None:
+    """Write findings, protections and requests as GOV-03 records for this deal."""
+    from agetic_cdd_api.services_document_readers import _RECORD_MEMORY, _json, _sql, _store_records
+    from agetic_cdd_api.settings import settings
+
+    deal_id = register_deal_id(deal_key)
+    if not deal_id:
+        return
+    records: list[dict[str, Any]] = []
+    for finding in list(getattr(findings, "findings", None) or []):
+        key = str(finding.display_id or finding.finding_id)
+        payload = finding.model_dump(mode="json")
+        records.append({
+            "record_id": _gov03_record_id(deal_id, "finding", key),
+            "record_class": "finding",
+            "fields": {
+                "finding_id": finding.display_id or finding.finding_id,
+                "area": finding.area,
+                "finding": finding.title,
+                "rating": str(getattr(finding.severity, "value", finding.severity) or ""),
+                "quantified_effect": finding.quantified_effect,
+                "tier_or_grade": finding.tier_or_grade,
+                "protection": finding.protection,
+                "slide_ref": finding.slide_ref or "",
+                "payload": payload,
+            },
+            "source_location_ids": list(finding.evidence_refs or []),
+            "evidence_tier": "B",
+        })
+        if finding.protection or finding.mechanism:
+            records.append({
+                "record_id": _gov03_record_id(deal_id, "protection", key),
+                "record_class": "protection",
+                "fields": {
+                    "finding_id": finding.display_id or finding.finding_id,
+                    "protection": finding.protection or finding.ask_management or "",
+                    "mechanism": finding.mechanism or "information",
+                    "priority": str(getattr(finding.severity, "value", finding.severity) or ""),
+                    "payload": payload,
+                },
+                "source_location_ids": list(finding.evidence_refs or []),
+                "evidence_tier": "B",
+            })
+    for item in list(getattr(requests, "items", None) or []):
+        key = str(item.display_id or item.request_id)
+        payload = item.model_dump(mode="json")
+        records.append({
+            "record_id": _gov03_record_id(deal_id, "info_request", key),
+            "record_class": "info_request",
+            "fields": {
+                "ref": item.display_id or item.request_id,
+                "document_requested": item.title,
+                "why_it_matters": item.detail or item.figure_impact or "",
+                "affects": ", ".join(item.blocking_sections) if item.blocking_sections else (item.metric_key or ""),
+                "priority": "High" if item.finding_id or item.blocking_sections else "Medium",
+                "status": item.status,
+                "payload": payload,
+            },
+            "source_location_ids": [],
+            "evidence_tier": "B",
+        })
+    memory = _RECORD_MEMORY.setdefault(deal_id, {})
+    for record_id in [key for key, row in memory.items() if str(row.get("record_class") or "") in _GOV03_CLASSES]:
+        memory.pop(record_id, None)
+    url = settings.databook_database_url.strip()
+    if url:
+        from agetic_cdd_api.services_databook_migrate import psql
+
+        classes = ", ".join(_sql(item) for item in _GOV03_CLASSES)
+        psql(url, f"DELETE FROM record WHERE deal_id = {_sql(deal_id)} AND record_class IN ({classes});")
+    if records:
+        try:
+            _store_records(deal_id, records)
+        except Exception:
+            for record in records:
+                memory[str(record["record_id"])] = record
+    _ = _json  # kept for the same quoting helpers the record writer uses
+
+
+def load_gov03(deal_key: str) -> tuple[FindingsDoc | None, RequestListDoc | None]:
+    """Read the deal's GOV-03 register from databook records."""
+    from agetic_cdd_api.fdd_schemas import Finding as FindingModel
+    from agetic_cdd_api.services_document_readers import load_records
+
+    deal_id = register_deal_id(deal_key)
+    if not deal_id:
+        return None, None
+    findings_rows = []
+    request_rows = []
+    for record in load_records(deal_id):
+        kind = str(record.get("record_class") or "")
+        fields = record.get("fields") or {}
+        payload = fields.get("payload") if isinstance(fields, dict) else None
+        if kind == "finding" and isinstance(payload, dict):
+            try:
+                findings_rows.append(FindingModel.model_validate(payload))
+            except Exception:
+                continue
+        elif kind == "info_request" and isinstance(payload, dict):
+            try:
+                request_rows.append(RequestListItem.model_validate(payload))
+            except Exception:
+                continue
+    findings = None
+    requests = None
+    if findings_rows:
+        findings = FindingsDoc(run_id="", deal_slug=deal_key, updated_at="", findings=findings_rows)
+    if request_rows:
+        requests = RequestListDoc(run_id="", deal_slug=deal_key, updated_at="", items=request_rows)
+    return findings, requests
+
+
+def load_deal_register(
+    deal_key: str,
+    run_id: str = "",
+) -> tuple[FindingsDoc | None, RequestListDoc | None]:
+    """One register per deal: databook records first, then the current FDD run files."""
+    from agetic_cdd_api.services_fdd_store import get_current_run_id, load_findings, load_request_list
+
+    findings, requests = load_gov03(deal_key)
+    run = run_id or (get_current_run_id(deal_key) if deal_key else None) or ""
+    file_findings = load_findings(deal_key, run) if run else None
+    file_requests = load_request_list(deal_key, run) if run else None
+    if findings is None:
+        findings = file_findings
+    elif file_findings is not None:
+        findings = findings.model_copy(update={
+            "run_id": file_findings.run_id,
+            "deal_slug": file_findings.deal_slug,
+            "updated_at": file_findings.updated_at,
+            "population": file_findings.population,
+            "counts": file_findings.counts,
+        })
+    if requests is None:
+        requests = file_requests
+    elif file_requests is not None:
+        known = {item.display_id or item.request_id for item in requests.items}
+        extra = [item for item in file_requests.items if (item.display_id or item.request_id) not in known]
+        requests = requests.model_copy(update={
+            "run_id": file_requests.run_id,
+            "deal_slug": file_requests.deal_slug,
+            "updated_at": file_requests.updated_at,
+            "items": [*requests.items, *extra],
+        })
+    return findings, requests
+
+
+def persist_deal_register(
+    deal_key: str,
+    *,
+    findings: FindingsDoc | None = None,
+    requests: RequestListDoc | None = None,
+) -> tuple[FindingsDoc | None, RequestListDoc | None]:
+    """Write the register to the databook and, when a run exists, to the FDD files."""
+    from agetic_cdd_api.services_fdd_store import get_current_run_id, save_findings, save_request_list
+
+    current_findings, current_requests = load_deal_register(deal_key)
+    if findings is None:
+        findings = current_findings
+    if requests is None:
+        requests = current_requests
+    elif current_requests is not None:
+        # Keep IDs already minted for this deal, and keep prior requests the other deck still cites.
+        minted = mint_request_ids(list(requests.items), prior=list(current_requests.items))
+        incoming_keys = {request_key(item) for item in minted}
+        incoming_ids = {
+            str(item.display_id or item.request_id)
+            for item in minted
+            if item.display_id or item.request_id
+        }
+        kept_prior = [
+            item
+            for item in current_requests.items
+            if str(item.display_id or item.request_id) not in incoming_ids
+        ]
+        requests = requests.model_copy(update={"items": [*minted, *kept_prior]})
+    persist_gov03(deal_key, findings, requests)
+    run_id = get_current_run_id(deal_key) if deal_key else None
+    if run_id:
+        if findings is not None:
+            findings = save_findings(findings.model_copy(update={"run_id": run_id, "deal_slug": deal_key}))
+        if requests is not None:
+            requests = save_request_list(requests.model_copy(update={"run_id": run_id, "deal_slug": deal_key}))
+    return findings, requests
+
+
+def inventory_display_id(item: RequestListItem, inventory_row: Mapping[str, Any]) -> bool:
+    ir_id = str(inventory_row.get("info_request_id") or "")
+    title = f"Provide the evidence for {inventory_row.get('title') or inventory_row.get('page_id')}"
+    return item.request_id == ir_id or issue_stem(item.title) == issue_stem(title)

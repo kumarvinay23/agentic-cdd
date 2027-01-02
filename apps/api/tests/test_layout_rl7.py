@@ -83,6 +83,25 @@ def test_a_panel_holds_at_most_the_policy_number_of_paragraphs():
     assert len(moved) == 4
 
 
+def test_a_restating_paragraph_moves_before_a_lower_ranked_implication():
+    items = [
+        {"text": "Revenue came to USD 8.1m, 3.0% higher than USD 7.8m.", "rank": 1},
+        {"text": "Gross profit came to USD 2.51m, 0.0% higher than USD 2.51m.", "rank": 3},
+        {"text": "EBITDA came to USD 439.2k, 11.8% lower than USD 497.9k.", "rank": 4},
+        {"text": "Reaching EBITDA of USD 859.0k needs a further USD 419.8k, USD 84.0k a month.", "rank": 5},
+        {"text": "Ask: provide the latest forecast.", "rank": 0, "pin": True},
+        {"text": "Partial page, failed review: explains a cause.", "rank": 6, "pin": True},
+        {"text": "The lead claim stays on the page.", "rank": 0, "pin": True},
+        {"text": "A further comparison that does not restate the exhibit.", "rank": 2},
+    ]
+    shown = ["Revenue", "7,817", "8,055", "3.0%", "Gross profit", "2,513", "2,514", "0.0%", "EBITDA", "498", "439", "-11.8%"]
+    _size, kept, moved = fit_paragraphs(items, 600, 600, 10.5, 9, max_items=6, min_items=3, family="arial", shown=shown)
+    kept_text = [item["text"] for item in kept]
+    assert "Reaching EBITDA of USD 859.0k needs a further USD 419.8k, USD 84.0k a month." in kept_text
+    assert any("439.2k" in item["text"] or "2.51m" in item["text"] or "8.1m" in item["text"] for item in moved)
+    assert len([item for item in kept if not str(item["text"]).lower().startswith("partial page")]) <= 6
+
+
 def test_helpers_no_longer_shorten_strings():
     text = (LONG * 6).strip()
     assert fit_text(text, max_chars=60) == text
@@ -230,9 +249,7 @@ def test_the_deck_slide_carries_labels_for_the_renderer():
     page = composition.pages["ch_es_kpi"]
     assert slide.observation_meta[page.sentences[0].text]["label"] == page.sentences[0].label
     drafted = "The lease is not in the data room."
-    if drafted in slide.observations:
-        assert slide.observation_meta[drafted]["rank"] >= 100
-    else:
-        assert any(drafted in note for note in slide.notes)
+    assert drafted not in slide.observations
+    assert any(drafted in note for note in slide.notes)
     shown, _notes = _render(slide)
     assert f"{page.sentences[0].label}: {page.sentences[0].text}" in shown

@@ -36,10 +36,21 @@ _TYPES: list[dict[str, Any]] | None = None
 
 def document_type(doc_id: str) -> str | None:
     """The ontology document type recorded for a file."""
+    row = document_row(doc_id)
+    if row is None:
+        return None
+    return str(row.get("doc_type") or "") or None
+
+
+def document_row(doc_id: str) -> dict[str, Any] | None:
+    """The register row for one document id."""
+    wanted = str(doc_id or "")
+    if not wanted:
+        return None
     for rows in _ROOMS.values():
         for row in rows:
-            if row.get("doc_id") == doc_id:
-                return str(row.get("doc_type") or "") or None
+            if row.get("doc_id") == wanted:
+                return row
     return None
 
 
@@ -145,10 +156,21 @@ def register_room(deal: Any) -> list[dict[str, Any]]:
     deal_id = _deal_id(deal)
     hashed = [(path, hashlib.sha256(path.read_bytes()).hexdigest()) for path in files]
     cached = _ROOMS.get(deal_id)
-    if cached and _hashes_match(cached, hashed):
+    if cached and _hashes_match(cached, hashed) and _ontology_current(cached):
         return cached
     loaded = _load_sql_rows(deal_id)
     if loaded and _hashes_match(loaded, hashed):
+        if not _ontology_current(loaded):
+            loaded = _reclassify_rows(deal, loaded, hashed)
+            _persist_reclassification(deal_id, loaded)
+        else:
+            refreshed = _reclassify_spreadsheet_rows(deal, loaded, hashed)
+            if any(
+                str(before.get("doc_type") or "") != str(after.get("doc_type") or "")
+                for before, after in zip(loaded, refreshed)
+            ):
+                loaded = refreshed
+                _persist_reclassification(deal_id, loaded)
         _ROOMS[deal_id] = loaded
         return loaded
     ranked = _ranks(files)
@@ -343,7 +365,9 @@ def _kind(path: Path, parts: list[dict[str, Any]], text: str) -> dict[str, Any]:
         pointer = _type_by_id("POINTER_NOTE")
         if pointer:
             return {**pointer, "confidence": 0.9}
-    haystack = f" {path.stem.lower()} {text.lower()} "
+    sheets = _sheet_names(parts)
+    shaped = _kind_from_shape(path, sheets, text)
+    haystack = f" {_norm_name(path.stem)} {_norm_name(text)} {' '.join(_norm_name(name) for name in sheets)} "
     best: dict[str, Any] | None = None
     best_score = (0, 0)
     for kind in _document_types():
@@ -351,6 +375,10 @@ def _kind(path: Path, parts: list[dict[str, Any]], text: str) -> dict[str, Any]:
         score = (len(hits), sum(len(hint) for hint in hits))
         if score[0] and score > best_score:
             best, best_score = kind, score
+    if shaped is not None:
+        chosen = _type_by_id(str(shaped["id"]))
+        if chosen:
+            return {**chosen, "confidence": float(shaped.get("confidence") or 0.8)}
     if best is None:
         fallback = _type_by_id("CORPORATE_DOCS") or _document_types()[0]
         return {**fallback, "confidence": 0.2}
@@ -365,7 +393,130 @@ def _hint_hit(haystack: str, hint: str) -> bool:
 
 
 def _text_of(parts: list[dict[str, Any]]) -> str:
-    return " ".join(str(part.get("text") or "") for part in parts if part.get("level") in {"block", "cell"})
+    texts = [str(part.get("text") or "") for part in parts if part.get("level") in {"block", "cell"}]
+    texts.extend(_sheet_names(parts))
+    return " ".join(texts)
+
+
+def _norm_name(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
+
+
+def _sheet_names(parts: list[dict[str, Any]]) -> list[str]:
+    names: list[str] = []
+    for part in parts:
+        locator = part.get("locator") or {}
+        sheet = str(locator.get("sheet") or "").strip()
+        if sheet and sheet not in names:
+            names.append(sheet)
+        if part.get("level") == "sheet" and str(part.get("text") or "").strip():
+            title = str(part.get("text") or "").strip()
+            if title not in names:
+                names.append(title)
+    return names
+
+
+def _kind_from_shape(path: Path, sheets: list[str], text: str) -> dict[str, Any] | None:
+    """Prefer a document type when the file name or sheet shape is decisive."""
+    name = _norm_name(path.stem)
+    sheet_blob = " ".join(_norm_name(item) for item in sheets)
+    names = f"{name} {sheet_blob}"
+    blob = f"{names} {_norm_name(text[:4000])}"
+    if re.search(r"\b(tam|sam|som|market sizing|addressable market)\b", names):
+        return {"id": "MKT_SIZING_MODEL", "rank": 3, "confidence": 0.86}
+    if "investor workbook" in name or "investor workbook" in blob:
+        return {"id": "FIN_INVESTOR_WORKBOOK", "rank": 3, "confidence": 0.88}
+    if re.search(r"\bmonthly\b", name) and re.search(r"\b(p l|pnl|balance sheet|cash flow|financials)\b", f"{name} {sheet_blob}"):
+        return {"id": "FIN_MGMT_ACCOUNTS", "rank": 3, "confidence": 0.86}
+    if re.search(r"\b(forecast|projection|financial model)\b", name):
+        return {"id": "FIN_MGMT_MODEL", "rank": 2, "confidence": 0.8}
+    if re.search(r"\b(customer list|revenue by customer|concentration)\b", names):
+        return {"id": "KPI_CUSTOMER_LIST", "rank": 2, "confidence": 0.74}
+    if re.search(r"\b(headcount|employee census|payroll)\b", names):
+        return {"id": "HR_PAYROLL_EXTRACT", "rank": 2, "confidence": 0.74}
+    if re.search(r"\b(budget)\b", name):
+        return {"id": "FIN_BUDGET", "rank": 2, "confidence": 0.8}
+    return None
+
+
+def _ontology_current(rows: list[dict[str, Any]]) -> bool:
+    from agetic_cdd_api.services_ontology import load_ontology
+
+    version = load_ontology().version
+    return bool(rows) and all(str(row.get("ontology_version") or "") == version for row in rows)
+
+
+def _reclassify_spreadsheet_rows(deal: Any, rows: list[dict[str, Any]], hashed: list[tuple[Path, str]]) -> list[dict[str, Any]]:
+    """Refresh spreadsheet types after the classifier changes, without wiping lineage."""
+    by_name = {path.name: path for path, _digest in hashed}
+    refreshed: list[dict[str, Any]] = []
+    for row in rows:
+        path = by_name.get(str(row.get("file_name") or ""))
+        updated = dict(row)
+        if path is not None and path.suffix.lower() in {".xlsx", ".xlsm", ".xls", ".csv"}:
+            graph, _error = _graph(path)
+            parts = list(graph.get("parts") or [])
+            kind = _kind(path, parts, _text_of(parts))
+            updated["doc_type"] = kind["id"]
+            updated["doc_type_confidence"] = kind["confidence"]
+            updated["basis_default"] = kind["basis"] if kind["basis"] in _BASIS else None
+            updated["evidence_tier"] = kind["evidence_tier"]
+        refreshed.append(stamp(updated))
+    return refreshed
+
+
+def _reclassify_rows(deal: Any, rows: list[dict[str, Any]], hashed: list[tuple[Path, str]]) -> list[dict[str, Any]]:
+    """Refresh document type and ontology version without deleting stored lineage."""
+    by_name = {path.name: path for path, _digest in hashed}
+    refreshed: list[dict[str, Any]] = []
+    for row in rows:
+        path = by_name.get(str(row.get("file_name") or ""))
+        updated = dict(row)
+        if path is not None and path.suffix.lower() in {".xlsx", ".xlsm", ".xls", ".csv", ".pptx", ".docx", ".txt"}:
+            graph, _error = _graph(path)
+            parts = list(graph.get("parts") or [])
+            kind = _kind(path, parts, _text_of(parts))
+            updated["doc_type"] = kind["id"]
+            updated["doc_type_confidence"] = kind["confidence"]
+            updated["basis_default"] = kind["basis"] if kind["basis"] in _BASIS else None
+            updated["evidence_tier"] = kind["evidence_tier"]
+        elif path is not None:
+            kind = _kind(path, [], "")
+            if kind["confidence"] >= 0.7:
+                updated["doc_type"] = kind["id"]
+                updated["doc_type_confidence"] = kind["confidence"]
+                updated["basis_default"] = kind["basis"] if kind["basis"] in _BASIS else None
+                updated["evidence_tier"] = kind["evidence_tier"]
+        refreshed.append(stamp(updated))
+    return refreshed
+
+
+def _persist_reclassification(deal_id: str, rows: list[dict[str, Any]]) -> None:
+    from agetic_cdd_api.settings import settings
+
+    url = settings.databook_database_url.strip()
+    if not url or not _deal_exists(url, deal_id):
+        return
+    from agetic_cdd_api.services_databook_migrate import psql
+
+    statements = []
+    for row in rows:
+        basis = row.get("basis_default")
+        basis_sql = "NULL" if not basis else _text(basis)
+        statements.append(
+            "UPDATE document SET "
+            f"doc_type = {_text(row['doc_type'])}, "
+            f"doc_type_confidence = {float(row.get('doc_type_confidence') or 0)}, "
+            f"evidence_tier = {_text(row.get('evidence_tier') or 'C')}, "
+            f"basis_default = {basis_sql}, "
+            f"ontology_version = {_text(row.get('ontology_version') or '')} "
+            f"WHERE doc_id = {_text(row['doc_id'])};"
+        )
+    if not statements:
+        return
+    result = psql(url, " ".join(statements))
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "document reclassification failed")
 
 
 def _ranks(files: list[Path]) -> dict[str, tuple[str, int]]:
@@ -467,16 +618,50 @@ def _persist(deal_id: str, rows: list[dict[str, Any]]) -> None:
     from agetic_cdd_api.services_databook_migrate import psql
 
     quoted = _text(deal_id)
+    keep = ", ".join(_text(row["doc_id"]) for row in rows) or "NULL"
     script = (
-        f"UPDATE fact SET doc_id = NULL WHERE deal_id = {quoted} AND doc_id IS NOT NULL; "
         f"DELETE FROM mapping_decision WHERE deal_id = {quoted}; "
-        f"DELETE FROM source_location WHERE doc_id IN (SELECT doc_id FROM document WHERE deal_id = {quoted}); "
-        f"DELETE FROM document WHERE deal_id = {quoted}; "
+        f"DELETE FROM source_location WHERE doc_id IN ("
+        f"SELECT doc_id FROM document WHERE deal_id = {quoted} AND doc_id NOT IN ({keep})); "
+        f"UPDATE fact SET doc_id = NULL WHERE deal_id = {quoted} AND doc_id IN ("
+        f"SELECT doc_id FROM document WHERE deal_id = {quoted} AND doc_id NOT IN ({keep})); "
+        f"DELETE FROM document WHERE deal_id = {quoted} AND doc_id NOT IN ({keep}); "
         + " ".join(_insert_sql(row) for row in rows)
+        + f" UPDATE fact SET doc_id = document.doc_id FROM document "
+        f"WHERE fact.deal_id = {quoted} AND document.deal_id = {quoted} "
+        f"AND fact.mapping->>'file_name' = document.file_name "
+        f"AND (fact.doc_id IS NULL OR fact.doc_id <> document.doc_id); "
+        f"UPDATE document SET facts_count = ("
+        f"SELECT COUNT(*) FROM fact WHERE fact.deal_id = {quoted} AND fact.doc_id = document.doc_id"
+        f") WHERE document.deal_id = {quoted};"
     )
     result = psql(url, script)
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "document register failed")
+
+
+def restamp_document_facts(deal_id: str) -> None:
+    """Rebind fact provenance and restamp each document's stored fact count."""
+    from agetic_cdd_api.settings import settings
+
+    url = settings.databook_database_url.strip()
+    if not url or not deal_id or not _deal_exists(url, deal_id):
+        return
+    from agetic_cdd_api.services_databook_migrate import psql
+
+    quoted = _text(deal_id)
+    result = psql(
+        url,
+        f"UPDATE fact SET doc_id = document.doc_id FROM document "
+        f"WHERE fact.deal_id = {quoted} AND document.deal_id = {quoted} "
+        f"AND fact.mapping->>'file_name' = document.file_name "
+        f"AND (fact.doc_id IS NULL OR fact.doc_id <> document.doc_id); "
+        f"UPDATE document SET facts_count = ("
+        f"SELECT COUNT(*) FROM fact WHERE fact.deal_id = {quoted} AND fact.doc_id = document.doc_id"
+        f") WHERE document.deal_id = {quoted};",
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "document fact restamp failed")
 
 
 def _deal_exists(url: str, deal_id: str) -> bool:
@@ -499,7 +684,23 @@ def _insert_sql(row: dict[str, Any]) -> str:
         f"{_text(row['file_name'])}, {_text(row['path'])}, {_text(row['format'])}, {_text(row['doc_type'])}, "
         f"{float(row['doc_type_confidence'])}, {_text(row['version_group'])}, {int(row['version_rank'])}, "
         f"{'true' if row['is_primary'] else 'false'}, true, {basis}, {_text(row['evidence_tier'])}, "
-        f"{_text(row['status'])}, {reason}, 0, {_text(row['sha256'])});"
+        f"{_text(row['status'])}, {reason}, {int(row.get('facts_count') or 0)}, {_text(row['sha256'])}"
+        ") ON CONFLICT (doc_id) DO UPDATE SET "
+        "ontology_version = EXCLUDED.ontology_version, "
+        "file_name = EXCLUDED.file_name, "
+        "path = EXCLUDED.path, "
+        "format = EXCLUDED.format, "
+        "doc_type = EXCLUDED.doc_type, "
+        "doc_type_confidence = EXCLUDED.doc_type_confidence, "
+        "version_group = EXCLUDED.version_group, "
+        "version_rank = EXCLUDED.version_rank, "
+        "is_primary = EXCLUDED.is_primary, "
+        "in_data_room = EXCLUDED.in_data_room, "
+        "basis_default = EXCLUDED.basis_default, "
+        "evidence_tier = EXCLUDED.evidence_tier, "
+        "status = EXCLUDED.status, "
+        "status_reason = EXCLUDED.status_reason, "
+        "sha256 = EXCLUDED.sha256;"
     )
 
 

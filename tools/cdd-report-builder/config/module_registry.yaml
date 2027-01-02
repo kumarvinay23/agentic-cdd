@@ -1191,7 +1191,7 @@ modules:
     - val.multiple
 module_count: 38
 document_grammar:
-  status: '[O] observed across the Compost Crew (v3/v4/v7) and Ola (v1/v2) corpora'
+  status: '[O] observed across the worked diligence corpora'
   page_form: jsPDF-rendered image-only PDF, US Letter, 2-4 pages, ~192 dpi -> OCR-first ingestion
   structure:
   - element: module_title

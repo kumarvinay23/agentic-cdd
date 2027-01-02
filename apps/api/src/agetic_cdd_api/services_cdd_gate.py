@@ -130,7 +130,26 @@ def sanitise_deck_slides(slides: dict[str, Any]) -> list[dict[str, Any]]:
         for slot, text in _walk_text_leaves(slide, sid):
             for msg in check_slot_content(slot, text, expected=expected):
                 issues.append({"slide_id": sid, "slot": slot, "code": "O10", "message": msg})
+        issues.extend(_rewrite_issues(sid, slide))
     return issues
+
+
+def _rewrite_issues(sid: str, slide: dict[str, Any]) -> list[dict[str, Any]]:
+    """A composed sentence that was rewritten after compose is a release issue."""
+    from agetic_cdd_api.services_composer import _LAST_COMPOSITION, page_rewrite_faults
+    from agetic_cdd_api.services_review import view_from_cdd_page
+
+    page_id = str(sid).partition("#")[0]
+
+    compositions = [item for (_deal, deck), item in _LAST_COMPOSITION.items() if deck == "CDD"]
+    composition = compositions[-1] if compositions else None
+    if composition is None or page_id not in composition.pages:
+        return []
+    view = view_from_cdd_page(page_id, slide, composition)
+    return [
+        {"slide_id": sid, "code": "RL-1", "message": detail}
+        for detail in page_rewrite_faults(view, composition.pages[page_id])
+    ]
 
 
 def assert_deck_release_ok(slides: dict[str, Any]) -> None:

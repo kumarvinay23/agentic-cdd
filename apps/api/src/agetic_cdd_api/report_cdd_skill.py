@@ -190,6 +190,17 @@ def cap_cost_table_rows(costs: list[dict[str, Any]], *, limit: int = 9) -> list[
     return ranked[:limit]
 
 
+def _sizing_table(rows: list[dict[str, Any]]) -> tuple[list[str], list[list[str]]]:
+    """Sizing steps as structured columns when the workbook stored those fields."""
+    fields = [("count", "Count"), ("price", "Price"), ("participation", "Participation"), ("result", "Result")]
+    present = [(key, label) for key, label in fields if any(str(row.get(key) or "").strip() for row in rows)]
+    if not present:
+        return ["Line", "Basis"], [[row["name"], row["basis"]] for row in rows]
+    columns = ["Line", *[label for _key, label in present]]
+    body = [[row["name"], *[str(row.get(key) or "—") for key, _label in present]] for row in rows]
+    return columns, body
+
+
 def _table(
     columns: list[str],
     rows: list[list[str]],
@@ -749,7 +760,7 @@ def _put_room_slides(slides: dict[str, Any], put, math: DeckMath, company: str) 
                     ),
                     "right": _bullets([
                         "The month label is the age of the book on that row.",
-                        "A missing month is not interpolated.",
+                        "A missing month is not interpolated. [M-02]",
                     ]),
                 },
             })
@@ -866,6 +877,45 @@ def _put_room_slides(slides: dict[str, Any], put, math: DeckMath, company: str) 
         })
 
 
+def _market_price_lines(ctx: BuildContext) -> list[str]:
+    """Model monthly price and billed realised price from selected databook facts."""
+    slug = str(getattr(ctx, "deal_slug", None) or "")
+    if not slug:
+        return []
+    try:
+        from agetic_cdd_api.services_comparisons import comparison_facts
+        from agetic_cdd_api.services_published_pages import _deal_id
+    except Exception:
+        return []
+    deal_id = _deal_id(slug)
+    if not deal_id:
+        return []
+    try:
+        rows = comparison_facts(deal_id)
+    except Exception:
+        return []
+    model = None
+    billed = None
+    for row in rows:
+        if str(row.get("status") or "") not in {"SELECTED", "DERIVED"} or row.get("value") is None:
+            continue
+        concept = str(row.get("concept_id") or "")
+        dims = dict(row.get("dimensions") or {})
+        if concept == "mkt.price_driver" and str(dims.get("driver") or "") in {"", "HOME"}:
+            value = float(row["value"])
+            monthly = value / 12.0 if abs(value) > 50 else value
+            if model is None or str(dims.get("market_scope") or "") == "CURRENT":
+                model = monthly
+        if concept == "kpi.price_per_unit" and str(dims.get("price_type") or "") == "REALISED" and not dims.get("line"):
+            billed = float(row["value"])
+    lines = []
+    if model is not None:
+        lines.append(f"Model price USD {model:.2f} per month")
+    if billed is not None:
+        lines.append(f"Billed price USD {billed:.2f} per month")
+    return lines
+
+
 def build_skill_content(
     ctx: BuildContext, book: EvidenceBook | None = None
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
@@ -903,7 +953,7 @@ def build_skill_content(
             "data_notice": _text(
                 "Evidence is limited to the diligence modules loaded for this deal. "
                 "A module with no fact base is an open request, not a negative finding. "
-                "Plan years carry a P suffix and are not results."
+                "Plan years carry a P suffix and are not results. [M-01]"
             ),
         },
     })
@@ -1032,17 +1082,6 @@ def build_skill_content(
         else:
             headline = f"{_fmt_number(latest[1], scale='million')} revenue in {latest[0]}"
         _bind(book, "revenue_actual", "revenue_partial", "narrative_hpf")
-        # Snapshot chart/KPIs stay on full-year actuals; partials only when no actuals.
-        chart_points = actuals[-6:] if actuals else points[-6:]
-        kpis = [
-            {
-                "value": _fmt_number(value, scale="million"),
-                "label": f"Revenue {label}",
-                "refs": [fid] if fid and fid != _REF else _refs_now(),
-                "kind": "fact",
-            }
-            for label, value, fid in chart_points[-4:]
-        ]
         live_partials = [
             row for row in partials
             if (year := _year_sort_key(row[0]))
@@ -1051,7 +1090,24 @@ def build_skill_content(
                 or re.search(r"(?i)\bytd|ttm|l12m|year to date", str(row[0]))
             )
         ]
-        if actuals and live_partials and len(kpis) < 5:
+        # Full-year actuals stay on the chart; the latest year-to-date point is named so YTD growth can sit on the page.
+        chart_points = list(actuals[-6:] if actuals else points[-6:])
+        ytd_partials = [
+            row for row in live_partials
+            if re.search(r"(?i)\bytd\b|year[\s-]?to[\s-]?date", str(row[0]))
+        ]
+        if actuals and ytd_partials:
+            chart_points.append(ytd_partials[-1])
+        kpis = [
+            {
+                "value": _fmt_number(value, scale="million"),
+                "label": f"Revenue {label}",
+                "refs": [fid] if fid and fid != _REF else _refs_now(),
+                "kind": "fact",
+            }
+            for label, value, fid in (actuals[-4:] if actuals else chart_points[-4:])
+        ]
+        if actuals and live_partials:
             label, value, fid = live_partials[-1]
             # Keep quarter/partial KPIs, but mark them so they are not read as full-year.
             partial_label = str(label)
@@ -1409,9 +1465,13 @@ def build_skill_content(
         joined = ", ".join(f"{label} {value}" for label, value in metrics)
         source = _market_source(_spec(_resolve(ctx, "market_volume_and_growth")).get("primary_sources"))
         _bind(book, "sizing")
+        price_lines = _market_price_lines(ctx)
         put("S021_h1_market_size", {
             "title": _title(f"On the {source} the market for {company} is {joined}"),
-            "subtitle": _title("TAM, SAM and SOM from the market-volume module."),
+            "subtitle": _title(
+                "TAM, SAM and SOM from the market-volume module."
+                + (" Price drivers sit beside the served market." if price_lines else "")
+            ),
             "elements": {
                 "chart": _chart(
                     cats,
@@ -1421,6 +1481,7 @@ def build_skill_content(
                 ),
                 "right": _bullets(
                     [f"{label} {value}" for label, value in metrics]
+                    + price_lines
                     + (
                         []
                         if _cagr_present(ctx)
@@ -1478,26 +1539,21 @@ def build_skill_content(
                     "The chart is a waterfall from the latest actual to the plan. The step is the difference. It is not a result."
                 ),
             "elements": {
-                "left": _table(
-                    ["Step", "$M"],
+                "table": _table(
+                    ["Revenue step", "$M"],
                     [
-                        [f"Actual {bridge['actual_label']}", f"{bridge['actual']:.2f}"],
-                        [f"Plan {bridge['plan_label']}", f"{bridge['plan']:.2f}"],
-                        ["Bridge", f"{bridge['delta']:+.2f}"],
+                        [f"Actual {bridge['actual_label']} revenue", f"{bridge['actual']:.2f}"],
+                        *(
+                            [[f"Plan FY{int(str(bridge['actual_label'])[-4:]) + 1} revenue", "—"]]
+                            if str(bridge.get("actual_label") or "")[-4:].isdigit()
+                            else []
+                        ),
+                        [f"Plan {bridge['plan_label']} revenue", f"{bridge['plan']:.2f}"],
+                        ["Revenue bridge", f"{bridge['delta']:+.2f}"],
                         ["Multiple", f"{bridge['multiple']:.2f}x"],
                     ],
                 ),
-                "right": {
-                    **_chart(
-                        [str(bridge["actual_label"]), "Bridge", str(bridge["plan_label"])],
-                        [bridge["actual"], bridge["delta"], bridge["plan"]],
-                        "Revenue",
-                        chart_type="waterfall",
-                        point_refs=[bridge["actual_id"], "CALC-BRIDGE-DELTA", bridge["plan_id"]],
-                    ),
-                    "totals": [0, 2],
-                },
-                "takeaway": _text(f"Multiple {bridge['multiple']:.2f}x is plan divided by the latest actual."),
+                "right": _bullets([f"Multiple {bridge['multiple']:.2f}x is plan divided by the latest actual."]),
             },
         })
     if math.bridge and (math.momentum or math.trading):
@@ -1811,7 +1867,7 @@ def build_skill_content(
             curve_title = f"Retention by year on {curve['population']}"
         put("S079_l3_expand_accounts", {
             "title": _title(curve_title),
-            "subtitle": _title("Each point is the rate stored for that year. A missing year is not interpolated."),
+            "subtitle": _title("Each point is the rate stored for that year. A missing year is not interpolated. [M-02]"),
             "elements": {
                 "chart": _chart(
                     curve["categories"],
@@ -2387,7 +2443,7 @@ def build_skill_content(
             "title": _title(f"How the {company} sizing was built, from the current-territory workbook"),
             "subtitle": _title("Each line is the market model's stated count, price and participation."),
             "elements": {
-                "flow": _table(["Line", "As stated"], [[row["name"], row["basis"]] for row in math.method_core]),
+                "flow": _table(*_sizing_table(math.method_core)),
                 "right": _bullets(["These steps are read from the market workbook. A securities ledger is not a customer count."]),
             },
         })
@@ -2411,7 +2467,8 @@ def build_skill_content(
                 "title": _title(f"How the {company} sizing was built, from the bottom-up record"),
                 "subtitle": _title("Every SOM figure moves with these assumptions."),
                 "elements": {
-                    "flow": _table(["Step", "On record"], rows),
+                    "flow": _table(["Step", "Count", "Price", "Participation", "Result"],
+                                   [[row[0], "—", "—", "—", row[1]] for row in rows]),
                     "right": _bullets([
                         "A stated haircut is applied only when the record also gives a money base."
                         if math.haircuts
@@ -2427,7 +2484,7 @@ def build_skill_content(
             "title": _title(f"Adjacent lines for {company} are sized in the same workbook"),
             "subtitle": _title("Product lines sit beside the core collection build. Each keeps the basis the workbook stated."),
             "elements": {
-                "flow": _table(["Line", "As stated"], [[row["name"], row["basis"]] for row in math.method_adjacent]),
+                "flow": _table(*_sizing_table(math.method_adjacent)),
                 "right": _bullets(["A capture ratio is shown only when the workbook also states that line's sales."]),
             },
         })
@@ -2613,16 +2670,60 @@ def build_skill_content(
         size=8,
     )
     filled.add("S101_exceptions")
-    # RL-3 — analysis pages take their title and observations from insight records.
-    try:
-        from agetic_cdd_api.services_composer import compose_cdd_pages
+    skill = skill_dir()
+    sm = yaml.safe_load((skill / "config" / "slide_map.yaml").read_text())
+    divider_ids = {slide["id"] for slide in sm["slides"] if slide.get("archetype") == "divider"}
+    keep = filled | {"S004_contents", "S101_exceptions"} | divider_ids
+    sections = {str(slide["id"]): str(slide.get("section") or "") for slide in sm["slides"]}
+    deal_key = str(getattr(ctx, "deal_slug", None) or "")
 
-        compose_cdd_pages(slides, deal_key=ctx.deal_slug, book=book)
-    except Exception as exc:  # noqa: BLE001 - the deck keeps its drafted text
-        logger.warning("CDD pages for %s were not composed from insights: %s", ctx.deal_slug, exc)
-    from agetic_cdd_api.services_method_rules import cdd_glossary_rows, place_cdd_pages
+    def _fallback(pages: dict[str, Any]) -> None:
+        """A schedule whose preferred slide was not built takes the first candidate that can be."""
+        from agetic_cdd_api.services_schedule_fallback import fallback_page
 
-    fired = place_cdd_pages(slides, exempt_pages=_method_pages(skill_dir()))
+        for sid in _slide_ids(skill):
+            if sid in keep:
+                continue
+            payload = fallback_page(deal_key, sid, section=sections.get(sid))
+            if payload:
+                pages[sid] = payload
+                filled.add(sid)
+                keep.add(sid)
+
+    def _requests() -> Any:
+        from agetic_cdd_api.services_fdd_register import load_deal_register
+
+        _findings, loaded = load_deal_register(deal_key)
+        return list(loaded.items) if loaded is not None else []
+
+    def _number(pages: dict[str, Any]) -> None:
+        order = [sid for sid in _slide_ids(skill) if sid in pages or sid in keep]
+        extras = [sid for sid in pages if sid not in order]
+        for index, sid in enumerate([*order, *extras], start=1):
+            payload = pages.get(sid)
+            for page in payload if isinstance(payload, list) else [payload]:
+                if isinstance(page, dict):
+                    page["page_no"] = index
+
+    from agetic_cdd_api.services_deck_pipeline import run_cdd_pipeline
+
+    built = run_cdd_pipeline(
+        slides,
+        deal_key=deal_key,
+        book=book,
+        fallback=_fallback,
+        requests_loader=_requests,
+        number=_number,
+    )
+    from agetic_cdd_api.services_method_rules import cdd_glossary_rows
+
+    fired = [
+        rule
+        for payload in slides.values()
+        for page in (payload if isinstance(payload, list) else [payload])
+        if isinstance(page, dict)
+        for rule in page.get("rules_fired") or []
+    ]
     glossary = _with_rule_terms(_glossary_terms(ctx, slides), cdd_glossary_rows(fired))
     if glossary:
         pages = []
@@ -2652,65 +2753,27 @@ def build_skill_content(
             })
         slides["S007_glossary"] = pages[0] if len(pages) == 1 else pages
         filled.add("S007_glossary")
+        keep.add("S007_glossary")
+        _number(slides)
 
-    _review_pages(slides, book)
-    skill = skill_dir()
-    sm = yaml.safe_load((skill / "config" / "slide_map.yaml").read_text())
-    divider_ids = {slide["id"] for slide in sm["slides"] if slide.get("archetype") == "divider"}
-    keep = filled | {"S004_contents", "S101_exceptions"} | divider_ids
-    # RL-5 — a blocked page renders from the databook when its schedule is already stored.
-    sections = {str(slide["id"]): str(slide.get("section") or "") for slide in sm["slides"]}
-    deal_key = str(getattr(ctx, "deal_slug", None) or "")
-    try:
-        from agetic_cdd_api.services_schedule_fallback import fallback_page
+    from agetic_cdd_api.services_deck_pages import ANALYSIS, cdd_slide_class
 
-        for sid in _slide_ids(skill):
-            if sid in keep:
-                continue
-            payload = fallback_page(deal_key, sid, section=sections.get(sid))
-            if payload:
-                slides[sid] = payload
-                filled.add(sid)
-                keep.add(sid)
-        # Fallback runs after compose, so write the analysis title onto those pages.
-        from agetic_cdd_api.services_composer import apply_to_cdd_pages, last_composition
+    _review_pages({sid: payload for sid, payload in slides.items() if cdd_slide_class(sid) != ANALYSIS}, book)
+    from agetic_cdd_api.services_cdd_applicability import classify_deal_pages
 
-        composition = last_composition(deal_key, "CDD")
-        fallback_slides = {
-            sid: slides[sid]
-            for sid in filled
-            if isinstance(slides.get(sid), dict) and slides[sid].get("fallback")
+    page_ids = list(_slide_ids(skill))
+    applicability = classify_deal_pages(deal_key, page_ids)
+    not_applicable = [
+        {
+            "id": sid,
+            "page_id": sid,
+            "status": "NOT_APPLICABLE",
+            "reason": "This page does not apply to the deal's business model.",
+            "title": sid,
         }
-        if composition is not None and fallback_slides:
-            apply_to_cdd_pages(fallback_slides, composition, book)
-        from agetic_cdd_api.services_composer import composer_policy
-        from agetic_cdd_api.services_exhibit_bind import bind_cdd_title
-
-        composer_pages = set(((composer_policy().get("pages") or {}).get("CDD") or {}))
-        for sid, payload in list(slides.items()):
-            if sid not in composer_pages:
-                continue
-            target = payload[0] if isinstance(payload, list) and payload else payload
-            if isinstance(target, dict):
-                alternates = []
-                if composition is not None and sid in composition.pages:
-                    page = composition.pages[sid]
-                    alternates = [item.text for item in ([page.title] if page.title else []) + page.alternate_titles]
-                bind_cdd_title(target, alternates, page_id=sid)
-                from agetic_cdd_api.services_exhibit_bind import align_cdd_reasoning
-
-                align_cdd_reasoning(target, page_id=sid)
-    except Exception as exc:  # noqa: BLE001 - a failed fallback leaves the withhold list unchanged
-        logger.warning("databook fallback was not applied: %s", exc)
-    # RL-8 — asks and review run after fallback overlay so every composer page is scored.
-    try:
-        from agetic_cdd_api.services_fdd_register import attach_cdd_asks
-        from agetic_cdd_api.services_review import review_cdd_pages
-
-        requests = attach_cdd_asks(slides, deal_slug=str(ctx.deal_slug or ""))
-        review_cdd_pages(slides, deal_key=str(ctx.deal_slug or ""), requests=requests)
-    except Exception as exc:  # noqa: BLE001 - a failed review leaves the composed page
-        logger.warning("CDD pages for %s were not reviewed: %s", ctx.deal_slug, exc)
+        for sid in page_ids
+        if sid not in keep and applicability.get(sid) == "NOT_APPLICABLE"
+    ]
     withhold = [
         {
             "id": sid,
@@ -2718,10 +2781,11 @@ def build_skill_content(
             "exception": "E1-NOT-PROVIDED",
             "reason": "No exhibit in the loaded modules for this page.",
             "missing_evidence": ["exhibit"],
+            "status": "MISSING_EVIDENCE",
             "title": sid,
         }
-        for sid in _slide_ids(skill)
-        if sid not in keep
+        for sid in page_ids
+        if sid not in keep and applicability.get(sid) != "NOT_APPLICABLE"
     ]
     # O11 — one data_gap + info_request per withheld page; row-per-page appendix.
     from agetic_cdd_api.services_cdd_gate import (
@@ -2736,29 +2800,84 @@ def build_skill_content(
     inventory = build_withheld_inventory(withhold)
     appendix_rows = exceptions_appendix_rows(inventory)
     # RL-6 — withheld-page requests take register IDs, and the deck resolves those links.
-    try:
-        from agetic_cdd_api.services_fdd_register import cdd_requests_for_inventory, resolve_cdd_links
+    from agetic_cdd_api.services_deck_pipeline import last_pipeline
+    from agetic_cdd_api.services_fdd_register import (
+        cdd_requests_for_inventory,
+        inventory_display_id,
+        load_deal_register,
+        persist_deal_register,
+        resolve_cdd_links,
+    )
+    from agetic_cdd_api.fdd_schemas import RequestListDoc
 
-        cdd_requests = cdd_requests_for_inventory(ctx.deal_slug, inventory)
-        by_page = {
-            item.request_id: item.display_id
-            for item in cdd_requests
-            if item.display_id
-        }
-        for row in appendix_rows:
-            minted = by_page.get(str(row.get("info_request") or ""))
-            if minted:
-                row["info_request"] = minted
-        resolve_cdd_links(slides, cdd_requests)
-    except Exception as exc:  # noqa: BLE001 - the deck keeps its drafted request ids
-        logger.warning("CDD request links were not resolved: %s", exc)
+    pipeline = last_pipeline(deal_key, "CDD")
+    findings = None
+    register_requests = None
+    try:
+        ask_items = list(built.get("requests") or [])
+        cdd_requests = cdd_requests_for_inventory(ctx.deal_slug, inventory, prior=ask_items)
+        for row, source in zip(appendix_rows, inventory):
+            match = next((item for item in cdd_requests if inventory_display_id(item, source)), None)
+            if match is not None and match.display_id:
+                row["info_request"] = match.display_id
+        slides["S101_exceptions"] = _paged(
+            "What this report could not establish",
+            "Each row is a gap in the record. A withheld template page is not, by itself, a finding.",
+            ["Severity", "Rule", "Gap", "Slide", "Treatment"],
+            [[
+                gap["severity"],
+                gap.get("rule") or "—",
+                gap["issue"],
+                _exception_slide_label(gap, filled),
+                gap["treatment"],
+            ] for gap in gaps] or [["—", "—", "No open gaps", "—", "—"]],
+            "Each withheld page cites the register request that would close it.",
+            size=8,
+        )
+        cited = ", ".join(str(row.get("info_request") or "") for row in appendix_rows if row.get("info_request"))
+        if cited:
+            payload = slides["S101_exceptions"]
+            pages_ = payload if isinstance(payload, list) else [payload]
+            if pages_ and isinstance(pages_[-1], dict):
+                pages_[-1]["notes"] = (
+                    str(pages_[-1].get("notes") or "") + "\nRegister requests: " + cited + "."
+                ).strip()
+        findings, register_requests = persist_deal_register(
+            str(ctx.deal_slug or ""),
+            requests=RequestListDoc(
+                run_id="",
+                deal_slug=str(ctx.deal_slug or ""),
+                updated_at="",
+                items=cdd_requests,
+            ),
+        )
+        _number(slides)
+        resolve_cdd_links(
+            slides,
+            list(getattr(register_requests, "items", None) or cdd_requests),
+            resolve_slides=False,
+        )
+    except Exception as exc:
+        if pipeline is None:
+            raise
+        pipeline.step("resolve_links", lambda: (_ for _ in ()).throw(exc))
+        findings, register_requests = load_deal_register(str(ctx.deal_slug or ""))
     o10_issues = sanitise_deck_slides(slides)
     if o10_issues:
         assert_deck_release_ok(slides)
-    # GATE-2 — release runs after fallback overlay and after the second review pass.
+    # GATE-2 — release runs after the shared pipeline, including its recorded faults.
     from agetic_cdd_api.services_release import assert_reasoning_release
 
-    assert_reasoning_release(str(ctx.deal_slug or ""), report_type="CDD", slides=slides)
+    if findings is None and register_requests is None:
+        findings, register_requests = load_deal_register(str(ctx.deal_slug or ""))
+    assert_reasoning_release(
+        str(ctx.deal_slug or ""),
+        report_type="CDD",
+        slides=slides,
+        findings=findings,
+        requests=register_requests,
+        pipeline_faults=pipeline.release_faults() if pipeline is not None else [],
+    )
 
     content = {
         "project": {
@@ -2772,6 +2891,7 @@ def build_skill_content(
         "slides": slides,
         "layout": layout_policy(),
         "withhold": withhold,
+        "not_applicable": not_applicable,
         "withheld_inventory": inventory,
         "exceptions_appendix": appendix_rows,
         "calculations": math.payload(),
@@ -2854,3 +2974,6 @@ def render_cdd_with_skill(ctx: BuildContext, out_path: Path) -> None:
         check=True,
         cwd=str(skill),
     )
+    from agetic_cdd_api.services_release import inspect_release_deck
+
+    inspect_release_deck(out_path, deal_key=str(ctx.deal_slug or ""), report_type="CDD", content=content)

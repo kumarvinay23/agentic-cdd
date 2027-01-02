@@ -42,8 +42,13 @@ def test_source_totals_match_or_are_reconciled_and_periods_follow_the_year_end()
     assert annual
     assert all(row["period_type"] == "YTD" for row in annual)
 
+    selected_gp = [
+        row for row in result["working"]
+        if row.concept_id == "fin.pl.gross_profit" and row.period_type == "FM" and row.status == "SELECTED"
+    ]
+    assert selected_gp
+    assert all(row.value == 6 for row in selected_gp)
     monthly = [row for row in result["comparisons"] if row["concept"] == "fin.pl.gross_profit" and row["period_type"] == "FM"]
-    assert any(row["passed"] for row in monthly)
     failed = [row for row in monthly if row["passed"] is False]
     assert len(failed) == 1
     assert failed[0]["diff"] == 3

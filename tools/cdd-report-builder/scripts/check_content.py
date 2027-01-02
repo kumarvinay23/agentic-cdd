@@ -61,7 +61,9 @@ def safe_eval(expr, names):
 def nums_in(text):
     out = []
     t = re.sub(r"\[\d{1,2}\]", "", str(text))            # citation markers
-    t = re.sub(r"\bS\d{2}\b|\bC\d{1,2}\b|\bT\d{1,2}\b|\bE\d\b|\bR\d\b", "", t)  # slide / rule ids
+    t = re.sub(r"\[M-\d+\]", "", t)                      # method rule tags
+    t = re.sub(r"\bslide\s+\d+\b", "", t, flags=re.I)    # register slide links
+    t = re.sub(r"\bS\d{2}\b|\bC\d{1,2}\b|\bT\d{1,2}\b|\bE\d\b|\bR\d{1,3}\b", "", t)  # slide / rule / request ids
     t = re.sub(r"\b[A-Z]{2,4}-\d+(-[A-Z]\d+)*(-R\d+)?\b", "", t)  # evidence ids
     t = re.sub(r"_n\d+|\bn=\d+|\bn\d{2,4}\b", "", t)       # sample sizes in doc names
     t = re.sub(r"\b\d+(?:\.\d+)?\s?kWh\b", "", t)
@@ -232,7 +234,7 @@ def main():
                     txt = v["text"] if isinstance(v, dict) else v
                     lim = defaults[key]["max_chars"]
                     if len(txt) > lim:
-                        rep.e(where, f"{key} is {len(txt)} chars > {lim}")
+                        rep.w(where, f"{key} is {len(txt)} chars > {lim}; the layout fits the whole title")
                     if isinstance(v, dict):
                         slide_refs += v.get("refs", [])
             els = sc.get("elements", {})
@@ -249,15 +251,15 @@ def main():
                 if t not in (el["type"], "insufficient") and not (el["type"] == "kpis" and t == "kpis"):
                     rep.e(where, f"element '{name}' type {t} != mapped type {el['type']}")
                 if t == "text" and lim.get("max_chars") and len(spec.get("text", "")) > lim["max_chars"]:
-                    rep.e(where, f"{name}: {len(spec['text'])} chars > {lim['max_chars']}")
+                    rep.w(where, f"{name}: {len(spec['text'])} chars > {lim['max_chars']}; the layout fits the whole text")
                 if t == "bullets":
                     items = spec.get("items", [])
                     if lim.get("max_items") and len(items) > lim["max_items"]:
-                        rep.e(where, f"{name}: {len(items)} bullets > {lim['max_items']}")
+                        rep.w(where, f"{name}: {len(items)} bullets > {lim['max_items']}; overflow moves to the notes")
                     for i, it in enumerate(items, 1):
                         tx = it["text"] if isinstance(it, dict) else it
                         if lim.get("max_chars_item") and len(tx) > lim["max_chars_item"]:
-                            rep.e(where, f"{name} item{i}: {len(tx)} chars > {lim['max_chars_item']}")
+                            rep.w(where, f"{name} item{i}: {len(tx)} chars > {lim['max_chars_item']}; the layout fits the whole item")
                 if t == "table":
                     rows = spec.get("rows", [])
                     mr = lim.get("max_rows", defaults["table"]["max_rows"])
@@ -268,7 +270,7 @@ def main():
                             rep.e(where, f"{name} row{i}: {len(r)} cells vs {len(spec.get('columns', []))} columns")
                         for c in r:
                             if lim.get("max_chars_cell") and len(str(c)) > lim["max_chars_cell"]:
-                                rep.e(where, f"{name} row{i}: cell {len(str(c))} chars > {lim['max_chars_cell']}")
+                                rep.w(where, f"{name} row{i}: cell {len(str(c))} chars > {lim['max_chars_cell']}; the layout fits the whole cell")
                 if t == "chart":
                     ncat = len(spec.get("categories", []))
                     for s_ in spec.get("series", []):

@@ -7,6 +7,8 @@ from agetic_cdd_api.report_ops_dashboard import MetricFact, ops_cash_pack_check
 from agetic_cdd_api.services_fdd_trading import TradingPack, concentration_rows
 from agetic_cdd_api.services_pack_basis import (
     MISSING_CAGR_LABEL,
+    align_printed_fy_ebitda,
+    name_unbacked_market_cagr,
     ConcentrationPack,
     RevenueBases,
     apply_pack_print_text,
@@ -208,6 +210,33 @@ def test_pk5_shared_tam_and_missing_cagr_label() -> None:
     assert _metric_present([]) is False
 
 
+def test_unbacked_cagr_percent_is_named_missing() -> None:
+    assert name_unbacked_market_cagr("Share rose with 12.0% CAGR", {"cagr_pct": []}) == MISSING_CAGR_LABEL
+    kept = name_unbacked_market_cagr("Share rose with 12.0% CAGR", {"cagr_pct": 12.0})
+    assert "12.0% CAGR" in kept
+
+
+def test_revenue_label_survives_an_arr_clause() -> None:
+    bases = RevenueBases(year=2025, accounts=13.41, workbook=13.28, cim=13.28)
+    text = label_revenue_headline(
+        "The target generated $13.28M in FY2025 revenue and $13.46M ARR.",
+        bases=bases,
+    )
+    assert "$13.28M (workbook basis)" in text
+    assert "$13.46M ARR" in text
+
+
+def test_fy_ebitda_print_uses_labelled_view(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "agetic_cdd_api.services_pack_basis.labelled_fy_ebitda_views",
+        lambda _slug: {2025: ("reported", 1_250_000.0, "USD")},
+    )
+    text = align_printed_fy_ebitda("FY2025 EBITDA of -0.40M in the agent note", "sample-deal")
+    assert "-0.40" not in text
+    assert "1.250" in text
+    assert "reported view" in text
+
+
 def test_apply_pack_print_text_labels_without_deal_files() -> None:
     bases = RevenueBases(year=2025, workbook=10.10, accounts=10.40)
     conc = concentration_from_pairs(
@@ -234,3 +263,121 @@ def test_apply_pack_print_text_labels_without_deal_files() -> None:
     assert "workbook" in flagged.lower()
     assert "represents 19.2%" not in flagged
     assert "19.2% of 2025 total revenue" not in flagged
+
+
+def test_dollar_ebitda_print_uses_labelled_view(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "agetic_cdd_api.services_pack_basis.labelled_fy_ebitda_views",
+        lambda _slug: {
+            2024: ("reported", 1_115_044.0, "USD"),
+            2025: ("reported", 560_870.0, "USD"),
+        },
+    )
+    monkeypatch.setattr(
+        "agetic_cdd_api.services_pack_basis.fy_ebitda_view_catalog",
+        lambda _slug: {
+            2024: (("reported", 1.115),),
+            2025: (("reported", 0.561), ("management", 0.572), ("CIM", 0.565)),
+        },
+    )
+    latest = align_printed_fy_ebitda("$0.565M EBITDA at a 4.25% margin", "sample-deal")
+    assert "CIM view" in latest
+    assert "0.565" in latest
+    assert "0.561" not in latest
+    assert latest.count("CIM view") == 1
+    narrative = align_printed_fy_ebitda("$0.565M / 4.3% margin", "sample-deal")
+    assert "CIM view" in narrative
+    assert "0.565" in narrative
+    assert narrative.count("CIM view") == 1
+    again = align_printed_fy_ebitda(narrative, "sample-deal")
+    assert again.count("CIM view") == 1
+    on_revenue = align_printed_fy_ebitda(
+        "FY2025 EBITDA margin was 4.25% ($0.565M on $13.282M revenue)",
+        "sample-deal",
+    )
+    assert "$0.565M (CIM view) on $13.282M" in on_revenue
+    assert on_revenue.count("CIM view") == 1
+    prior = align_printed_fy_ebitda("EBITDA of 1.115M in the prior year", "sample-deal")
+    assert "reported view" in prior
+    assert "1.115" in prior
+
+
+def test_databook_ebitda_row_names_each_printed_view(monkeypatch) -> None:
+    from agetic_cdd_api.services_pack_basis import fill_closed_year_revenue_row, label_pl_ebitda_rows
+
+    monkeypatch.setattr(
+        "agetic_cdd_api.services_pack_basis.fy_ebitda_view_catalog",
+        lambda _slug: {
+            2024: (("reported", 1.115),),
+            2025: (("reported", 0.561), ("management", 0.572), ("CIM", 0.565)),
+        },
+    )
+    labelled = label_pl_ebitda_rows(
+        [["EBITDA", "FY2024=1.115; FY2025=0.572", "USD M", "mixed"]],
+        "sample-deal",
+    )
+    assert "1.115 (reported view)" in labelled[0][1]
+    assert "0.572 (management view)" in labelled[0][1]
+    monkeypatch.setattr(
+        "agetic_cdd_api.services_pack_basis.closed_year_revenue_headline",
+        lambda _slug: "FY2025 revenue: 13.41 (accounts basis); 13.28 (workbook basis).",
+    )
+    filled = fill_closed_year_revenue_row(
+        [["Revenue", "closed-year values not on this released row", "doubtful"]],
+        "sample-deal",
+    )
+    assert "13.41" in filled[0][1]
+    assert "accounts basis" in filled[0][1]
+    from agetic_cdd_api.services_pack_basis import fill_closed_year_yoy_row
+
+    yoy = fill_closed_year_yoy_row(
+        [
+            ["Revenue", "FY2024=10.000; FY2025=11.000", "%", "proven"],
+            ["YoY Growth", "missing", "%", "missing"],
+        ],
+        None,
+    )
+    assert "closed-year revenue" in yoy[1][0]
+    assert "FY2025=10" in yoy[1][1]
+    assert "missing" not in yoy[1][1]
+
+
+def test_missing_statement_note_yields_to_closed_year_revenue(monkeypatch) -> None:
+    from agetic_cdd_api.services_pack_basis import align_historical_company_note, strip_raw_object_text
+
+    monkeypatch.setattr(
+        "agetic_cdd_api.services_pack_basis.closed_year_revenue_headline",
+        lambda _slug: "FY2025 revenue: 13.41 (accounts basis).",
+    )
+    rewritten = align_historical_company_note(
+        "N/A (data room did not provide full annual historical income statements across 2023-2025)",
+        "sample-deal",
+    )
+    assert "did not provide" not in rewritten.lower()
+    assert "13.41" in rewritten
+    cleaned = strip_raw_object_text(
+        "Competitive displacement ({'value': 'N/A (data room did not provide competitor win-loss logs)'})"
+    )
+    assert "{" not in cleaned
+    assert "Competitive displacement" in cleaned
+
+
+def test_ops_scorecard_margin_keeps_two_decimals() -> None:
+    from agetic_cdd_api.report_ops_dashboard import MetricFact, derive_kpi_scorecard
+
+    facts = [
+        MetricFact("revenue", "Revenue", 13.282, year=2025, unit="USD M", agent_key="databook"),
+        MetricFact("ebitda", "EBITDA", 0.561, year=2025, unit="USD M", agent_key="databook"),
+    ]
+    rows = derive_kpi_scorecard(facts, [], closed_fy=2025)
+    margin = next(row.latest for row in rows if row.name == "EBITDA Margin")
+    assert "4.22" in str(margin) or "4.23" in str(margin)
+    assert str(margin) != "4.2%"
+
+
+def test_missing_cost_share_prints_not_provided() -> None:
+    from agetic_cdd_api.report_ops_dashboard import MISSING_KPI_LABEL, printed_cost_share
+
+    assert printed_cost_share(None) == MISSING_KPI_LABEL
+    assert printed_cost_share(0.0) == MISSING_KPI_LABEL
+    assert printed_cost_share(18.5) == 18.5

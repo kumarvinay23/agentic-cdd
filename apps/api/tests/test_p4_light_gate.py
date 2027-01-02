@@ -217,6 +217,10 @@ def test_cdd_release_runs_after_fallback_and_the_second_review_pass():
     source = Path(__file__).resolve().parents[1] / "src" / "agetic_cdd_api" / "report_cdd_skill.py"
     text = source.read_text(encoding="utf-8")
     fallback_at = text.index("from agetic_cdd_api.services_schedule_fallback import fallback_page")
-    review_at = text.index('review_cdd_pages(slides, deal_key=str(ctx.deal_slug or ""), requests=requests)')
-    release_at = text.index('assert_reasoning_release(str(ctx.deal_slug or ""), report_type="CDD", slides=slides)')
-    assert fallback_at < review_at < release_at
+    pipeline_at = text.index("run_cdd_pipeline(")
+    release_at = text.index('report_type="CDD"')
+    assert fallback_at < pipeline_at < release_at
+    from pathlib import Path as _Path
+
+    pipeline = (_Path(__file__).resolve().parents[1] / "src" / "agetic_cdd_api" / "services_deck_pipeline.py").read_text(encoding="utf-8")
+    assert pipeline.index('run.step("apply_fallback"') < pipeline.index('run.step("compose"') < pipeline.index('run.step("review"')

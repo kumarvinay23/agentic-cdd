@@ -5,7 +5,7 @@ from __future__ import annotations
 import test_comparisons_rl2 as rl2
 from agetic_cdd_api.fdd_schemas import Finding, FindingSeverity, RequestListDoc, RequestListItem, SlideSpec, SlideTable
 from agetic_cdd_api.services_composer import apply_to_cdd_pages, compose_deal, composer_policy
-from agetic_cdd_api.services_exhibit_bind import bind_cdd_title, bind_fdd_slide, display_member, title_fits_exhibit
+from agetic_cdd_api.services_exhibit_bind import cdd_scope, display_member, fdd_scope, insight_fits
 from agetic_cdd_api.services_fdd_chapters import plan_qoe
 from agetic_cdd_api.services_fdd_register import attach_cdd_asks, attach_fdd_asks
 from agetic_cdd_api.services_review import review_cdd_pages
@@ -42,11 +42,12 @@ def test_unmapped_highlights_page_does_not_take_the_cdd02_fallback():
     ]
     total_page = fallback_page("deal", "S023_h1_growth_drivers", section="highlights", facts=split_facts)
     assert total_page is not None
-    revenue_row = next(row for row in total_page["elements"]["table"]["rows"] if row[0] == "fin.pl.revenue")
-    assert "13,411,505" in revenue_row[1]
+    revenue_row = next(row for row in total_page["elements"]["left"]["rows"] if "13,411,505" in row[1] or "13411505" in row[1].replace(",", ""))
+    assert revenue_row[0]
+    assert "fin.pl.revenue" not in revenue_row[0]
     assert "growth drivers" in mapped["title"]["text"].lower()
     assert "Revenue build by segment" not in mapped["title"]["text"]
-    assert mapped["elements"]["left"]["type"] == "bullets"
+    assert mapped["elements"]["right"]["type"] == "bullets"
 
 
 def test_ask_matching_ignores_a_detail_only_overlap():
@@ -91,93 +92,99 @@ def test_downturn_page_does_not_receive_a_cap_table_request():
     assert "cap table" not in blob.lower()
 
 
-def test_retention_exhibit_cannot_keep_a_revenue_cagr_title():
-    payload = {
-        "title": {"text": "Revenue compounding at 33.2% a year — from 7.6 to 13.4"},
-        "elements": {
-            "chart": {"type": "chart", "categories": ["GRR", "NRR"], "values": [91.0, 104.0], "title": "Retention %"},
-            "left": {"type": "bullets", "items": [{"text": "NRR and GRR on one population."}]},
-        },
-    }
-    assert not title_fits_exhibit(payload["title"]["text"], "GRR NRR Retention %", [91.0, 104.0])
-    bind_cdd_title(payload)
-    title = payload["title"]["text"]
-    assert "cagr" not in title.lower()
-    assert "revenue compounding" not in title.lower()
-    assert " — " in title
-    live = {
-        "title": {"text": "Commercial Sales added USD 649.7k to revenue — 42.1% of the movement"},
-        "elements": {
-            "chart": {"type": "chart", "categories": ["GRR", "NRR"], "values": [91.0, 104.0], "title": "Subscriber retention and revenue retention"},
-        },
-    }
-    assert not title_fits_exhibit(live["title"]["text"], "Subscriber retention and revenue retention", [91.0, 104.0])
-    bind_cdd_title(live, page_id="S054_retention_curve")
-    assert "649.7" not in live["title"]["text"]
-    assert " — " in live["title"]["text"]
-    logos = {
-        "title": {"text": "Revenue up 13.0% on FY24 — concentration in Commercial Sales"},
-        "elements": {
-            "chart": {"type": "chart", "series": [{"name": "New logos", "values": [142.0, 171.0]}, {"name": "Churned logos", "values": [35.0, 48.0]}]},
-        },
-    }
-    bind_cdd_title(logos, page_id="S073_l1_new_customers")
-    assert "retention" not in logos["title"]["text"].lower()
-    assert "13.0%" not in logos["title"]["text"]
-    assert "171" in logos["title"]["text"]
-    assert " — " in logos["title"]["text"]
-    nrr = {
-        "title": {"text": "Revenue compounding at 33.2% a year — from 7.6 to 13.4"},
-        "elements": {"chart": {"type": "chart", "unit_label": "%", "series": [{"name": "NRR", "values": [196.0, 106.6]}]}},
-    }
-    bind_cdd_title(nrr, page_id="S079_l3_expand_accounts")
-    assert "196%" not in nrr["title"]["text"]
-    assert "196" in nrr["title"]["text"]
-    assert " — " in nrr["title"]["text"]
-    counted = {
-        "title": {"text": "The company is reported in 2 segments"},
-        "elements": {"table": {"type": "table", "rows": [["Commercial", "42%"], ["Municipal", "58%"]]}},
-    }
-    bind_cdd_title(counted, page_id="S010_segments")
-    assert counted["title"]["text"] == "The company is reported in 2 segments"
-    assert "taken from the exhibit" not in logos["title"]["text"].lower()
-    assert "on this page is" not in nrr["title"]["text"].lower()
-    universe = {
-        "title": {"text": "Revenue up 13.0% on FY24 — concentration in Commercial Sales"},
-        "elements": {
-            "table": {
-                "type": "table",
-                "rows": [["Named peer one", "Named in the CIM"], ["Substitute in-housing", "substitute"]],
-            },
-        },
-    }
-    assert not title_fits_exhibit(
-        universe["title"]["text"],
-        "Named peer one Named in the CIM Substitute in-housing substitute",
-        [],
-    )
-    bind_cdd_title(universe, page_id="S060_competitor_archetypes")
-    assert "13.0%" not in universe["title"]["text"]
-    assert "revenue" not in universe["title"]["text"].lower()
-    assert "Named peer one" in universe["title"]["text"]
-    assert " — " in universe["title"]["text"]
-    from agetic_cdd_api.services_exhibit_bind import _figures
-    from agetic_cdd_api.services_release import _title_ok
+def _insight(recipe, concept, period_end, period_type="FY"):
+    from types import SimpleNamespace
 
-    assert 90526.0 not in _figures("DOC: CC_Teaser_JPC_FINAL_090526.pdf")
-    nameless = {
-        "title": {"text": "Revenue up 13.0% on FY24 — concentration in Commercial Sales"},
-        "elements": {"chart": {"type": "chart", "values": [3.0], "title": "Exhibit"}},
+    return SimpleNamespace(recipe_id=recipe, input_fact_ids=["f1", "f2"]), {
+        "f1": {"concept_id": concept, "period_end": period_end, "period_type": period_type, "fiscal_year": int(period_end[:4])},
+        "f2": {"concept_id": concept, "period_end": period_end, "period_type": period_type, "fiscal_year": int(period_end[:4])},
     }
-    bind_cdd_title(nameless, page_id="S099_other")
-    assert _title_ok(nameless["title"]["text"])
-    assert "taken from the exhibit" not in nameless["title"]["text"].lower()
-    subject_only = {
-        "title": {"text": "Revenue up 13.0% on FY24 — concentration in Commercial Sales"},
-        "elements": {"table": {"type": "table", "columns": ["Note"], "rows": [["No named members"]]}},
-    }
-    bind_cdd_title(subject_only, page_id="S083_l7_ma")
-    assert _title_ok(subject_only["title"]["text"])
+
+
+def test_only_insights_about_the_exhibit_subject_and_period_are_eligible():
+    retention = cdd_scope({
+        "elements": {"chart": {"type": "chart", "categories": ["GRR", "NRR"], "title": "Retention %"}},
+    })
+    revenue, facts = _insight("CMP-CHANGE", "fin.pl.revenue", "2025-12-31")
+    kept, kept_facts = _insight("CMP-CHANGE", "kpi.nrr_pct", "2025-12-31")
+    assert "retention" in retention.subjects
+    assert not insight_fits(revenue, facts, retention)
+    assert insight_fits(kept, kept_facts, retention)
+    fy = cdd_scope({"elements": {"chart": {"type": "chart", "categories": ["FY2024", "FY2025"], "series": [{"name": "Revenue"}]}}})
+    ytd, ytd_facts = _insight("CMP-CHANGE", "fin.pl.revenue", "2026-07-31", "YTD")
+    assert not insight_fits(ytd, ytd_facts, fy)
+    logos = cdd_scope({"elements": {"chart": {"type": "chart", "series": [{"name": "New logos"}, {"name": "Churned logos"}]}}})
+    assert "customers" in logos.subjects or "retention" in logos.subjects
+    assert not insight_fits(revenue, facts, logos)
+    market = cdd_scope({"heads": {"chart_head": "TAM by segment, walked down to SAM"}}, "S037_tam_walkdown")
+    assert "market" in cdd_scope({}, "S037_tam_walkdown").subjects
+    price, price_facts = _insight("CMP-UNIT-RATE", "mkt.price_driver", "2026-07-31", "POINT")
+    tam, tam_facts = _insight("CMP-SHARE", "mkt.tam", "2026-07-31", "POINT")
+    assert "market" in market.subjects
+    assert not insight_fits(price, price_facts, market)
+    assert insight_fits(tam, tam_facts, market)
+    sized = cdd_scope({
+        "subtitle": "TAM, SAM and SOM from the market-volume module. Price drivers sit beside the served market.",
+        "elements": {
+            "right": {
+                "type": "bullets",
+                "items": [
+                    {"text": "Model price USD 25.00 per month"},
+                    {"text": "Billed price USD 29.19 per month"},
+                ],
+            }
+        },
+    }, "S021_h1_market_size")
+    assert "pricing" in sized.subjects
+    assert insight_fits(price, price_facts, sized)
+    tam_facts_live = [
+        {"concept_id": "mkt.tam", "value": 1_234_567_890.0, "fact_id": "tam", "period_end": "2026-07-31", "unit_type": "CURRENCY", "currency": "USD"},
+        {"concept_id": "mkt.sam", "value": 370_370_367.0, "fact_id": "sam", "period_end": "2026-07-31", "unit_type": "CURRENCY", "currency": "USD"},
+        {"concept_id": "mkt.som", "value": 111_111_110.1, "fact_id": "som", "period_end": "2026-07-31", "unit_type": "CURRENCY", "currency": "USD"},
+        {"concept_id": "mkt.volume_driver", "value": 2000, "fact_id": "vol", "period_end": "2026-07-31", "unit_type": "COUNT"},
+        {"concept_id": "mkt.price_driver", "value": 24.0, "fact_id": "price", "period_end": "2026-07-31", "unit_type": "CURRENCY", "currency": "USD"},
+        {"concept_id": "mkt.participation_pct", "value": 0.3, "fact_id": "part", "period_end": "2026-07-31", "unit_type": "PERCENT"},
+        {"concept_id": "mkt.market_share_pct", "value": 0.3, "fact_id": "share", "period_end": "2026-07-31", "unit_type": "PERCENT"},
+    ]
+    walkdown = fallback_page("deal", "S037_tam_walkdown", facts=tam_facts_live)
+    assert walkdown is not None
+    chart = walkdown["elements"]["chart"]
+    assert 1_234_567_890.0 in chart["series"][0]["values"]
+    assert "Market price driver" not in chart["categories"]
+    assert "Total addressable market" in " ".join(chart["categories"])
+    from agetic_cdd_api.services_exhibit_bind import exhibit_has
+
+    assert exhibit_has(1_234_567_890.0, chart["series"][0]["values"])
+    scope = cdd_scope(walkdown, "S037_tam_walkdown")
+    assert "pricing" not in scope.subjects
+    cause, cause_facts = _insight("CMP-CHANGE", "mkt.tam", "2026-07-31", "POINT")
+    cause_facts["f1"]["value"] = 1_234_567_890.0
+    cause_facts["f2"] = {"concept_id": "mkt.tam", "value": 1_800_000_000.0, "period_end": "2026-07-31", "period_type": "POINT"}
+    assert insight_fits(cause, cause_facts, scope)
+    cost_facts = [
+        {"concept_id": "fin.pl.cost_of_sales", "value": 9_000_000.0, "fact_id": "cos", "period_end": "2025-12-31", "unit_type": "CURRENCY", "currency": "USD"},
+        {"concept_id": "fin.pl.opex", "value": 3_000_000.0, "fact_id": "opex", "period_end": "2025-12-31", "unit_type": "CURRENCY", "currency": "USD"},
+        {"concept_id": "fin.pl.cos.labour", "value": 4_400_000.0, "fact_id": "labour", "period_end": "2025-12-31", "unit_type": "CURRENCY", "currency": "USD"},
+    ]
+    roadmap = fallback_page("deal", "S017_roadmap", facts=cost_facts)
+    assert roadmap is not None
+    from agetic_cdd_api.services_composer import _numbers
+
+    assert exhibit_has(4_400_000.0, _numbers(roadmap["elements"]["flow"]))
+
+
+def test_insight_must_print_a_figure_the_exhibit_shows():
+    from types import SimpleNamespace
+
+    from agetic_cdd_api.services_exhibit_bind import ExhibitScope, insight_fits
+
+    scope = ExhibitScope(subjects={"earnings"}, numbers=[561.0, 11.0])
+    insight = SimpleNamespace(recipe_id="CMP-CHANGE", input_fact_ids=["ni"], results=[])
+    facts = {"ni": {"concept_id": "fin.pl.net_income", "value": -696366.75, "period_end": "2025-12-31", "period_type": "FY"}}
+    assert not insight_fits(insight, facts, scope)
+    kept = SimpleNamespace(recipe_id="CMP-CHANGE", input_fact_ids=["ebitda"], results=[])
+    facts["ebitda"] = {"concept_id": "fin.pl.ebitda", "value": -560900.0, "period_end": "2025-12-31", "period_type": "FY"}
+    assert insight_fits(kept, facts, scope)
 
 
 def test_page_with_driver_facts_prints_a_why_line_and_can_pass_cause():
@@ -197,12 +204,12 @@ def test_page_with_driver_facts_prints_a_why_line_and_can_pass_cause():
             "title": {"text": "Old"},
             "elements": {
                 "chart": {"type": "chart", "series": [{"values": [1000, 1150, 1300]}]},
-                "left": {"type": "bullets", "items": []},
+                "right": {"type": "bullets", "items": []},
             },
         }
     }
     apply_to_cdd_pages(slides, composition)
-    items = slides["S023_h1_growth_drivers"]["elements"]["left"]["items"]
+    items = slides["S023_h1_growth_drivers"]["elements"]["right"]["items"]
     assert any((item.get("label") == "Why") or ("driven by" in str(item.get("text") or "").lower()) for item in items)
 
 
@@ -239,17 +246,24 @@ def test_universe_fixture_keeps_named_peers_and_the_substitute():
 
 
 def test_review_log_contains_every_cdd_composer_page():
-    pages = list(((composer_policy().get("pages") or {}).get("CDD") or {}))
-    assert len(pages) == 13
+    from agetic_cdd_api.services_deck_pages import primary_pages
+
+    pages = primary_pages("CDD")
+    assert pages
+    deal = rl2._rich_deal("deal-p1-review")
+    composition = compose_deal(
+        deal.deal_id, deal.rows, pages=pages, sector_packs=["recurring_collection"], materiality_threshold=20.0,
+    )
     slides = {
         page_id: {
             "title": {"text": "Page"},
-            "elements": {"left": {"type": "bullets", "items": [{"text": "A finding of 1,300."}]}},
+            "elements": {"right": {"type": "bullets", "items": [{"text": "A finding of 1,300."}]}},
         }
-        for page_id in pages[:2]
+        for page_id in pages
     }
-    run = review_cdd_pages(slides, deal_key="deal-p1-review", requests=[], log=False)
-    assert {item.page_id for item in run.pages} == set(pages)
+    apply_to_cdd_pages(slides, composition)
+    run = review_cdd_pages(slides, deal_key=composition.deal_id, composition=composition, requests=[], log=False)
+    assert {item.page_id for item in run.pages} == set(composition.pages)
 
 
 def test_ytd_trading_slide_receives_the_trading_request_not_the_cap_table():
@@ -298,13 +312,12 @@ def test_cim_page_observations_use_the_fy_exhibit_amounts():
             "Provide support for CIM EBITDA 565 against diligence 561 ({{req:R15}}; {{slide:ch_deal_requests}}).",
         ],
     )
-    bound = bind_fdd_slide(slide)
-    blob = bound.headline + " " + " ".join(bound.observations)
-    assert "439.2" not in blob
-    assert "561" in blob and "565" in blob
-    assert "572" in blob
-    ask = next(line for line in bound.observations if "Provide support" in line)
-    assert (bound.observation_meta or {}).get(ask, {}).get("label") == "Ask"
+    scope = fdd_scope(slide)
+    ytd, facts = _insight("CMP-SOURCE", "fin.pl.ebitda", "2026-07-31", "YTD")
+    fy, fy_facts = _insight("CMP-SOURCE", "fin.pl.ebitda", "2025-12-31")
+    assert "year" in {period.kind for period in scope.periods}
+    assert not insight_fits(ytd, facts, scope)
+    assert insight_fits(fy, fy_facts, scope)
 
 
 def test_every_figure_in_the_sensitivity_title_appears_on_the_exhibit():
@@ -324,11 +337,11 @@ def test_every_figure_in_the_sensitivity_title_appears_on_the_exhibit():
         ),
         observations=["So what: A 10.0% fall would remove 56.1, leaving 504.8."],
     )
-    bound = bind_fdd_slide(slide)
-    for figure in ("418", "855", "561"):
-        assert figure in bound.headline
-    assert "504.8" not in bound.headline
-    assert "56.1" not in " ".join(bound.observations)
+    scope = fdd_scope(slide)
+    shock, facts = _insight("CMP-SENS", "fin.pl.ebitda", "2025-12-31")
+    revenue, revenue_facts = _insight("CMP-CHANGE", "fin.pl.revenue", "2025-12-31")
+    assert insight_fits(shock, facts, scope)
+    assert not insight_fits(revenue, revenue_facts, scope)
 
 
 def test_net_debt_title_has_no_pipe_separators_or_unformatted_balances():
@@ -343,18 +356,6 @@ def test_net_debt_title_has_no_pipe_separators_or_unformatted_balances():
     assert "189459.28" not in cleaned
     assert "112-Verdant" in cleaned
     assert "88.9%" in cleaned
-    slide = SlideSpec(
-        slide_id="ch_bs_net_debt",
-        layout="section_table_obs",
-        chapter="bs",
-        headline=f"11.1% of facility balance sits in {raw}",
-        table=SlideTable(title="Net debt", headers=["Item", "Amount"], rows=[["Facility", "189.5"]]),
-        observations=[],
-    )
-    bound = bind_fdd_slide(slide)
-    assert "|" not in bound.headline
-    assert "189459.28" not in bound.headline
-    assert "112-Verdant" in bound.headline
 
 
 def test_a_rise_percent_is_not_named_inside_a_larger_percent():

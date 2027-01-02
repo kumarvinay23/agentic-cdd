@@ -159,9 +159,10 @@ def insight_id_for(
     recipe_id: str,
     input_fact_ids: Iterable[str],
     params: Optional[Mapping[str, float]] = None,
+    comparison_id: Optional[str] = None,
 ) -> str:
-    """Same deal, schedule, kind, recipe, inputs and params give the same id on every build."""
-    parts = [deal_id, schedule_id, kind, recipe_id, *input_fact_ids]
+    """Same deal, schedule, comparison, kind, recipe, inputs and params give the same id on every build."""
+    parts = [deal_id, schedule_id, str(comparison_id or ""), kind, recipe_id, *input_fact_ids]
     parts += [f"{name}={float(params[name])!r}" for name in sorted(params or {})]
     return "ins-" + hashlib.sha1("|".join(parts).encode()).hexdigest()[:12]
 
@@ -207,7 +208,7 @@ def build_insight(
     cap = _weakest_tier(rows)
     threshold = materiality_threshold if materiality_threshold is not None else deal_materiality(deal_id, facts)
     return Insight(
-        insight_id=insight_id or insight_id_for(deal_id, schedule_id, kind, recipe_id, ids, values),
+        insight_id=insight_id or insight_id_for(deal_id, schedule_id, kind, recipe_id, ids, values, comparison_id),
         deal_id=deal_id,
         schedule_id=schedule_id,
         kind=kind,
@@ -321,40 +322,121 @@ def deal_materiality(deal_id: str, facts: Facts = None) -> Optional[float]:
     return _fallback_materiality(extra, usable)
 
 
-def _fallback_materiality(rows: list[FactRow], usable: set[str]) -> Optional[float]:
-    """A share of the latest EBITDA when the deal has no stated threshold."""
+def store_materiality(deal_id: str, *, adj_ebitda: Optional[float] = None, revenue: Optional[float] = None) -> Optional[float]:
+    """Store one materiality fact from the FDD formula on the latest full year or LTM."""
+    from agetic_cdd_api.services_comparisons import comparison_facts
+    from agetic_cdd_api.services_fact_repository import save_fact
+    from agetic_cdd_api.services_fdd_qoe import compute_materiality_m
+
     policy = _policy().get("materiality") or {}
-    pct = policy.get("fallback_pct_of_ebitda")
-    concept = str(policy.get("fallback_concept_id") or "")
-    if pct is None or not concept:
+    concept = str(policy.get("concept_id") or "")
+    rows = comparison_facts(deal_id)
+    usable = set(_usable_statuses()) - {"COMPARATIVE"}
+    periods = [str(item) for item in policy.get("period_preference") or ["FY", "LTM"]]
+    ebitda_row = _latest_amount(rows, str(policy.get("fallback_concept_id") or ""), usable, periods)
+    revenue_row = _latest_amount(rows, str(policy.get("revenue_concept_id") or ""), usable, periods)
+    ebitda = adj_ebitda if adj_ebitda is not None else (None if ebitda_row is None else float(ebitda_row["value"]))
+    rev = revenue if revenue is not None else (None if revenue_row is None else float(revenue_row["value"]))
+    if not concept or rev is None or rev == 0:
         return None
+    pct = float(policy.get("pct_of_ebitda") or policy.get("fallback_pct_of_ebitda"))
+    base = 0.0 if ebitda is None or ebitda <= 0 else float(ebitda)
+    amount = compute_materiality_m(adj_ebitda=base, revenue=float(rev), materiality_pct=pct)
+    source = ebitda_row or revenue_row
+    if source is None:
+        return amount
+    derived = [str(item["fact_id"]) for item in (ebitda_row, revenue_row) if item and item.get("fact_id")]
+    locations = list(dict.fromkeys(loc for item in (ebitda_row, revenue_row) if item for loc in (item.get("source_location_ids") or [])))
+    currency = str((source.get("currency") or "USD"))
+    period_end = str(source.get("period_end") or "")[:10] or None
+    _replace_concept_facts(deal_id, concept)
+    row = {
+        "deal_id": deal_id,
+        "concept_id": concept,
+        "value": amount,
+        "unit_type": "CURRENCY",
+        "currency": currency,
+        "period_type": "POINT",
+        "period_end": period_end,
+        "basis": "ACTUAL",
+        "dimensions": {},
+        "status": "DERIVED",
+        "evidence_tier": str(source.get("evidence_tier") or "B"),
+        "source_location_ids": locations,
+        "derived_from": derived or [str(source["fact_id"])],
+        "formula": "FDD materiality on the latest full year or LTM",
+        "mapping": {"source": "materiality"},
+    }
+    try:
+        save_fact(row)
+    except (ValueError, RuntimeError):
+        return amount
+    return amount
+
+
+def _latest_amount(rows, concept: str, usable: set[str], periods: list[str]):
     views = [str(item) for item in (load_ontology().b.get("comparison_policy") or {}).get("total_view_preference") or []]
-    plain = [
-        row for row in rows
-        if row.get("concept_id") == concept
-        and row.get("status") in usable
-        and row.get("value") is not None
-        and not (row.get("dimensions") or {})
-        and row.get("period_type") in {"FY", "LTM", "YTD"}
-    ]
-    candidates = plain
-    if not candidates:
-        for view in views:
-            hit = [
-                row for row in rows
-                if row.get("concept_id") == concept
-                and row.get("status") in usable
-                and row.get("value") is not None
-                and (row.get("dimensions") or {}) == {"view": view}
-                and row.get("period_type") in {"FY", "LTM", "YTD"}
-            ]
-            if hit:
-                candidates = hit
-                break
-    if not candidates:
+    views = list(dict.fromkeys([*views, "DILIGENCE", "REPORTED", "MANAGEMENT"]))
+    ranked = []
+    for row in rows:
+        if row.get("concept_id") != concept or row.get("status") not in usable or row.get("value") is None:
+            continue
+        if row.get("period_type") not in periods:
+            continue
+        if str(row.get("basis") or "ACTUAL") != "ACTUAL":
+            continue
+        dims = row.get("dimensions") or {}
+        if dims and dims != {"view": dims.get("view")}:
+            continue
+        ranked.append(row)
+    if not ranked:
         return None
-    latest = max(candidates, key=lambda row: (str(row.get("period_end") or ""), str(row.get("fact_id") or "")))
-    return abs(float(latest["value"])) * float(pct)
+    def rank(row):
+        dims = row.get("dimensions") or {}
+        view = str(dims.get("view") or "")
+        view_rank = views.index(view) if view in views else (0 if not dims else len(views) + 1)
+        period_rank = periods.index(row.get("period_type")) if row.get("period_type") in periods else 9
+        return (str(row.get("period_end") or ""), -period_rank, -view_rank)
+    return max(ranked, key=rank)
+
+
+def _replace_concept_facts(deal_id: str, concept: str, *, mapping_source: str | None = None) -> None:
+    from agetic_cdd_api.services_fact_repository import _MEMORY, _forget
+    from agetic_cdd_api.settings import settings
+
+    for fact_id, row in list(_MEMORY.items()):
+        if str(row.get("deal_id")) != deal_id or str(row.get("concept_id")) != concept:
+            continue
+        if mapping_source and str((row.get("mapping") or {}).get("source") or "") != mapping_source:
+            continue
+        _forget(fact_id)
+    url = settings.databook_database_url.strip()
+    if not url:
+        return
+    from agetic_cdd_api.services_databook_migrate import psql
+
+    extra = ""
+    if mapping_source:
+        extra = " AND mapping->>'source' = " + _sql(mapping_source)
+    psql(url, "DELETE FROM fact WHERE deal_id = " + _sql(deal_id) + " AND concept_id = " + _sql(concept) + extra + ";")
+
+
+def _fallback_materiality(rows: list[FactRow], usable: set[str]) -> Optional[float]:
+    """The FDD materiality formula when the deal has no stored threshold."""
+    from agetic_cdd_api.services_fdd_qoe import compute_materiality_m
+
+    policy = _policy().get("materiality") or {}
+    periods = [str(item) for item in policy.get("period_preference") or ["FY", "LTM"]]
+    ebitda_row = _latest_amount(rows, str(policy.get("fallback_concept_id") or ""), usable, periods)
+    revenue_row = _latest_amount(rows, str(policy.get("revenue_concept_id") or ""), usable, periods)
+    if revenue_row is None or not revenue_row.get("value"):
+        pct = policy.get("fallback_pct_of_ebitda")
+        if ebitda_row is None or pct is None:
+            return None
+        return abs(float(ebitda_row["value"])) * float(pct)
+    ebitda = 0.0 if ebitda_row is None or float(ebitda_row["value"]) <= 0 else float(ebitda_row["value"])
+    pct = float(policy.get("pct_of_ebitda") or policy.get("fallback_pct_of_ebitda"))
+    return compute_materiality_m(adj_ebitda=ebitda, revenue=float(revenue_row["value"]), materiality_pct=pct)
 
 
 def _input_rows(recipe: dict[str, Any], ids: list[str], get: Callable[[str], Optional[FactRow]]) -> list[FactRow]:
@@ -423,7 +505,7 @@ def _output_unit(unit: str, rows: list[FactRow], recipe_id: str) -> tuple[str, O
     if unit == "LAST":
         return str(rows[-1].get("unit_type") or ""), rows[-1].get("currency")
     if unit == "RATE":
-        if rows[0].get("unit_type") == "CURRENCY":
+        if rows[0].get("unit_type") in {"CURRENCY", "CURRENCY_PER_UNIT"}:
             return "CURRENCY_PER_UNIT", rows[0].get("currency")
         return "RATIO", None
     if unit in ("CURRENCY", "CURRENCY_PER_UNIT"):
@@ -612,7 +694,10 @@ def render_sentence(
             out.values.append((match.group(0), ratio, display))
             return display
         if name.startswith(PARAM_PREFIX) and name[len(PARAM_PREFIX):] in current.params:
-            value, unit_type, currency = current.params[name[len(PARAM_PREFIX):]], "PERCENT", None
+            param = name[len(PARAM_PREFIX):]
+            unit_type = _param_unit(param)
+            currency = next((row.get("currency") for row in (get(fact_id) for fact_id in current.input_fact_ids) if row and row.get("currency")), None) if unit_type == "CURRENCY" else None
+            value = current.params[param]
         elif (result := current.result(name)) is not None:
             value, unit_type, currency = result.value, result.unit_type, result.currency
         else:
@@ -693,6 +778,16 @@ def format_modified(
     if modifier == "fine":
         return format_value(value, unit_type, currency, extra=1)
     return fmt(value, unit_type, currency)
+
+
+def _param_unit(name: str) -> str:
+    if name in {"term_years"}:
+        return "YEARS"
+    if name in {"monthly_rent"}:
+        return "CURRENCY"
+    if name in {"exception_count", "notice_days", "dilution", "tied", "periods"}:
+        return "COUNT"
+    return "PERCENT"
 
 
 def format_value(value: Optional[float], unit_type: str, currency: Optional[str] = None, *, extra: int = 0) -> str:

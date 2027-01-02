@@ -30,6 +30,7 @@ from agetic_cdd_api.report_ops_dashboard import (
     OpsDashboardBuilder,
     build_year_metric_grid,
     collapse_source_facts,
+    derive_kpi_scorecard,
 )
 from agetic_cdd_api.report_storyline import default_storyline
 from agetic_cdd_api.report_strategy import (
@@ -661,6 +662,7 @@ def test_ops_prints_share_percents_and_quarantines_off_scale_peers() -> None:
 
     assert _canonical_family("Commercial Share") == "commercial_share"
     assert _canonical_family("Revenue (doubtful)") == "revenue"
+    assert _canonical_family("Rev Actual Usd") == "revenue"
     assert _grid_display(0.423, "commercial_share") == "42.3%"
     facts = [
         MetricFact("revenue", "Revenue", 11.74, year=2024, unit="USD M", agent_key="databook"),
@@ -688,6 +690,17 @@ def test_ops_prints_share_percents_and_quarantines_off_scale_peers() -> None:
     by_label = {label: series for label, series in rows}
     assert "YoY Growth" in by_label
     assert abs(by_label["YoY Growth"][2025] - 13.03) < 0.2
+    margin_facts = [
+        MetricFact("rev_actual_usd", "Rev Actual Usd", 11.74, year=2024, unit="USD M", agent_key="databook"),
+        MetricFact("rev_actual_usd", "Rev Actual Usd", 13.27, year=2025, unit="USD M", agent_key="databook"),
+        MetricFact("ebitda", "EBITDA", 1.115, year=2024, unit="USD M", agent_key="databook"),
+        MetricFact("ebitda", "EBITDA", 0.572, year=2025, unit="USD M", agent_key="databook"),
+    ]
+    _years, margin_rows = build_year_metric_grid(margin_facts, closed_fy=2025)
+    margin_by_label = {label: series for label, series in margin_rows}
+    assert "EBITDA Margin" in margin_by_label
+    assert abs(margin_by_label["EBITDA Margin"][2024] - (1.115 / 11.74 * 100)) < 0.2
+    assert abs(margin_by_label["EBITDA Margin"][2025] - (0.572 / 13.27 * 100)) < 0.2
     assert 143.39 not in by_label["YoY Growth"].values()
     collapsed = collapse_source_facts(facts)
     ebitda_peers = [
@@ -728,7 +741,7 @@ def test_p1_humanizes_status_tokens_kpis_and_bracket_tags() -> None:
 
 def test_p1_cdd_clean_recovers_remaining_ellipsis() -> None:
     from agetic_cdd_api.report_cdd_deck_v4 import _clean as cdd_clean
-    from agetic_cdd_api.services_exhibit_bind import bind_cdd_title
+    from agetic_cdd_api.services_exhibit_bind import cdd_scope
 
     full = (
         "Anchored by a five-year municipal contract driving revenue growth "
@@ -763,13 +776,7 @@ def test_p1_cdd_clean_recovers_remaining_ellipsis() -> None:
             }
         },
     }
-    bind_cdd_title(payload)
-    title = payload["title"]["text"]
-    assert "taken from the exhibit" not in title.lower()
-    assert "on this page is" not in title.lower()
-    assert "the figure on the exhibit" not in title.lower()
-    assert " — " in title
-    assert "104" in title or "91" in title
+    assert "retention" in cdd_scope(payload).subjects
 
 
 def test_recovery_completes_unit_and_through_cuts() -> None:
@@ -933,13 +940,58 @@ def test_market_rewrites_stale_swot_mix_from_loaded_shares() -> None:
     assert "product sales" not in rewritten.lower()
 
 
-def test_cdd_rewrites_mechanical_restatement_titles() -> None:
-    from agetic_cdd_api.services_exhibit_bind import bind_cdd_title, mechanical_exhibit_title
-    from agetic_cdd_api.services_release import _title_ok
+def test_market_names_missing_cagr_when_source_has_no_cagr() -> None:
+    from agetic_cdd_api.services_pack_basis import MISSING_CAGR_LABEL
 
-    assert mechanical_exhibit_title("Retention is 97.9 — the figure on the exhibit")
+    ctx = BuildContext(
+        deal_slug="remain-cagr",
+        report_type="market_deck",
+        profile=_profile("remain-cagr"),
+        storyline=default_storyline("market_deck"),
+        agent_outputs={"market_volume_and_growth": {"spec": {"cagr_pct": []}}},
+    )
+    bind_report_print_ctx(ctx)
+    cleaned = market_clean("Plan path cites 18.4% CAGR through 2030", ctx=ctx)
+    assert cleaned == MISSING_CAGR_LABEL
+
+
+def test_ops_scorecard_prints_one_revenue_growth_row() -> None:
+    facts = [
+        MetricFact("revenue", "Revenue", 10.0, year=2024, unit="USD M", agent_key="databook"),
+        MetricFact("revenue", "Revenue", 12.0, year=2025, unit="USD M", agent_key="databook"),
+        MetricFact("ebitda", "EBITDA", 1.115, year=2024, unit="USD M", agent_key="databook"),
+        MetricFact("ebitda", "EBITDA", 0.572, year=2025, unit="USD M", agent_key="databook"),
+    ]
+    rows = derive_kpi_scorecard(facts, [], closed_fy=2025)
+    growth_rows = [row for row in rows if "revenue growth" in row.name.lower()]
+    assert len(growth_rows) == 1
+    margin = next(row for row in rows if row.name == "EBITDA Margin")
+    assert "4.77%" in str(margin.latest)
+
+
+def test_strategy_rewrites_fy_ebitda_onto_labelled_view(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "agetic_cdd_api.services_pack_basis.labelled_fy_ebitda_views",
+        lambda _slug: {2025: ("reported", 561_000.0, "USD")},
+    )
+    ctx = BuildContext(
+        deal_slug="remain-ebitda",
+        report_type="strategy_report",
+        profile=_profile("remain-ebitda"),
+        storyline=default_storyline("strategy_report"),
+        agent_outputs={},
+    )
+    bind_report_print_ctx(ctx)
+    cleaned = _clean_prose("FY25 EBITDA -$0.722M against closing cash.", ctx=ctx)
+    assert "-0.722" not in cleaned
+    assert "0.561" in cleaned
+    assert "reported view" in cleaned
+
+
+def test_retention_exhibit_scope_names_retention() -> None:
+    from agetic_cdd_api.services_exhibit_bind import cdd_scope
+
     payload = {
-        "title": {"text": "Retention is 97.9 — the figure on the exhibit"},
         "elements": {
             "chart": {
                 "type": "chart",
@@ -950,10 +1002,4 @@ def test_cdd_rewrites_mechanical_restatement_titles() -> None:
             }
         },
     }
-    bind_cdd_title(payload, page_id="S048_downturn_resilience")
-    title = payload["title"]["text"]
-    assert "the figure on the exhibit" not in title.lower()
-    assert "Retention is 97.9" not in title
-    assert "97.9" in title
-    assert "89" in title
-    assert _title_ok(title)
+    assert "retention" in cdd_scope(payload).subjects

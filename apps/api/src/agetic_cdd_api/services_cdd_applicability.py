@@ -32,14 +32,49 @@ def page_applies(
     models = {str(m).strip().lower() for m in (applies_to or []) if m}
     bm = str(business_model or "").strip().lower()
     pid = str(page_id or "").strip().lower()
+    if not models:
+        models = _slide_applies_to(page_id)
     if models:
         if not bm:
             return True
-        return bm in models or any(m in bm for m in models)
+        return bm in models or any(m in bm or bm in m for m in models)
     # Default sector rules when applies_to is unset.
     if pid in SOFTWARE_ONLY_PAGES or any(tok in pid for tok in SOFTWARE_ONLY_PAGES):
         return _is_software_model(bm)
     return True
+
+
+def deal_business_model(deal_key: str) -> str:
+    """Confirmed or detected business model for a deal folder."""
+    from agetic_cdd_api.services_deals import deals_root
+    import json
+
+    path = deals_root() / str(deal_key or "") / "profile.json"
+    if not path.is_file():
+        return ""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    field = (payload.get("fields") or {}).get("business_model") or {}
+    if isinstance(field, dict):
+        return str(field.get("value") or "")
+    return str(field or "")
+
+
+def classify_deal_pages(deal_key: str, page_ids: Iterable[str]) -> dict[str, str]:
+    return classify_pages(page_ids, business_model=deal_business_model(deal_key), applies_map=_applies_map(page_ids))
+
+
+def _slide_applies_to(page_id: str) -> set[str]:
+    from agetic_cdd_api.services_deck_pages import cdd_slide_map
+
+    spec = cdd_slide_map().get(str(page_id)) or {}
+    return {str(item).strip().lower() for item in spec.get("applies_to") or [] if item}
+
+
+def _applies_map(page_ids: Iterable[str]) -> dict[str, list[str]]:
+    return {str(pid): sorted(_slide_applies_to(str(pid))) for pid in page_ids if _slide_applies_to(str(pid))}
 
 
 def _is_software_model(bm: str) -> bool:

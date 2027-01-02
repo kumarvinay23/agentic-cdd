@@ -81,6 +81,10 @@ def test_sentences_are_matched_to_rules() -> None:
     assert match_method_rule("It is not a recommendation to invest.") == "M-17"
     assert match_method_rule("Revenue grew because pricing rose.") is None
     assert match_method_rule("They sit inside 1,200 accounts, so they are not added again.") is None
+    assert match_method_rule("Each stored year is shown on its own. [M-02]") == "M-02"
+    kept, fired = strip_method_sentences("Each stored year is shown on its own. [M-02]")
+    assert kept == ""
+    assert fired == ["M-02"]
     kept, fired = strip_method_sentences("Each point is the rate stored for that year. A missing year is not interpolated.")
     assert kept == "Each point is the rate stored for that year."
     assert fired == ["M-02"]

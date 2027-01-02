@@ -131,13 +131,19 @@ def _inp(value: float, ref: str) -> dict[str, Any]:
 
 def derive(ctx: BuildContext, book: EvidenceBook) -> DeckMath:
     from agetic_cdd_api.report_cdd_factcheck import drop_mislabeled_contract_revenue
-    from agetic_cdd_api.services_cdd_databook import absorb_spine_into_book, load_cdd_databook_spine
+    from agetic_cdd_api.services_cdd_databook import (
+        absorb_plan_into_book,
+        absorb_spine_into_book,
+        load_cdd_databook_spine,
+        load_cdd_plan_series,
+    )
     from agetic_cdd_api.services_cdd_rules import refuse_check_row_selection
 
     drop_mislabeled_contract_revenue(book)
     # O1 — prefer databook spine before agent / VDR generic extract.
     spine = load_cdd_databook_spine(ctx.deal_slug)
     absorb_spine_into_book(book, spine)
+    absorb_plan_into_book(book, load_cdd_plan_series(ctx.deal_slug))
     math = DeckMath()
     _margins(ctx, book, math)
     # O2 — drop margin rows that came from CHECK labels.
@@ -190,7 +196,10 @@ def _from_published(ctx: BuildContext, math: DeckMath) -> None:
     """
     from agetic_cdd_api.services_published_pages import comparisons_from_pages, pages_for_deal
 
-    pages = pages_for_deal(ctx.deal_slug)
+    try:
+        pages = pages_for_deal(ctx.deal_slug)
+    except Exception:
+        return
     math.published_pages = pages
     if math.yoy:
         return
@@ -1799,14 +1808,31 @@ def _vdr_logos(book: EvidenceBook, math: DeckMath) -> None:
 
 
 def _safe_basis(basis: str, source: str, limit: int = 85) -> str:
+    del limit  # RL-7: never cut a sizing basis; the layout fits the whole string.
     text = " ".join(basis.split())
-    if len(text) > limit:
-        text = text[:limit].rsplit(" ", 1)[0]
     for number in re.findall(r"\d[\d,]*(?:\.\d+)?%?", text):
         plain = number.replace(",", "")
         if number not in source and plain not in source.replace(",", ""):
             return ""
     return text
+
+
+def _sizing_fields(cells: dict[str, Any]) -> dict[str, str]:
+    """Structured sizing columns taken from the workbook cells; nothing is inferred."""
+    aliases = {
+        "count": ("count", "units", "volume", "households", "customers", "quantity"),
+        "price": ("price", "rate", "fee", "tariff"),
+        "participation": ("participation", "penetration", "adoption", "share", "capture"),
+        "result": ("result", "som", "sam", "tam", "size", "value", "amount"),
+    }
+    found: dict[str, str] = {}
+    lowered = {str(key).strip().lower(): str(value).strip() for key, value in cells.items() if str(value).strip()}
+    for field, names in aliases.items():
+        for key, value in lowered.items():
+            if any(token == key or token in key for token in names):
+                found[field] = value
+                break
+    return found
 
 
 def _vdr_method(book: EvidenceBook, math: DeckMath) -> None:
@@ -1825,7 +1851,7 @@ def _vdr_method(book: EvidenceBook, math: DeckMath) -> None:
         if not name or not basis:
             continue
         side = "Commercial" if "commercial" in str(fact.get("row_label") or "").lower() else "Residential"
-        item = {"name": f"{side} {name}", "basis": basis, "id": str(fact["id"])}
+        item = {"name": f"{side} {name}", "basis": basis, "id": str(fact["id"]), **_sizing_fields(cells)}
         if _HAUL.search(name):
             core.append(item)
         else:

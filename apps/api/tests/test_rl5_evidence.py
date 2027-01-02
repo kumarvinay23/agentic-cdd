@@ -42,7 +42,9 @@ def test_lease_reader_writes_rent_term_and_notice(tmp_path: Path) -> None:
     pdf.close()
     terms = read_lease_terms(path, doc_id="doc-lease", currency="USD", period_end="2026-07-31")
     rent = next(fact for fact in terms["facts"] if fact.concept_id == "lease.rent_contractual")
+    term = next(fact for fact in terms["facts"] if fact.concept_id == "lease.term_years")
     assert rent.value == 18000.0
+    assert term.value == 2.0
     assert rent.source_location_ids
     fields = terms["record"]["fields"]
     assert fields["base_rent"] == 1500.0
@@ -165,7 +167,13 @@ def test_gap_is_not_reported_when_the_databook_or_room_has_the_concept() -> None
 
 
 def test_answer_key_concepts_are_not_false_gaps() -> None:
+    import os
+
+    import pytest
     import yaml
+
+    from agetic_cdd_api.services_gap_search import measure_false_gap_rate
+    from agetic_cdd_api.services_published_pages import _deal_id
 
     key = yaml.safe_load((Path(__file__).parent / "fixtures" / "rl5_gap_answer_key.yaml").read_text())
     for deal in key["deals"]:
@@ -174,6 +182,13 @@ def test_answer_key_concepts_are_not_false_gaps() -> None:
         assert false_gap_rate([], present) == 0.0
         assert false_gap_rate(["svy.nps"], present) == 0.0
         assert false_gap_rate(["fin.pl.revenue"], present) == 1.0
+    if not os.environ.get("AGETIC_CDD_DATABOOK_DATABASE_URL"):
+        pytest.skip("databook URL is not set")
+    deal = next(item for item in key["deals"] if item["slug"] == "test6")
+    room = yaml.safe_load((Path(__file__).parent / "fixtures" / "release" / "test6.yaml").read_text())
+    deal_id = str(room.get("deal_id") or "") or _deal_id("test6")
+    measured = measure_false_gap_rate(deal_id, set(deal["present"]))
+    assert measured["rate"] < 0.02
 
 
 def test_schedule_is_ready_when_required_concepts_are_stored() -> None:

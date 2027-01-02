@@ -46,13 +46,14 @@ def claim_implication_headline(
     max_len: int = 180,
 ) -> str:
     """Title policy — claim plus implication, not a bare number."""
+    del max_len  # RL-7: never cut a title; a shorter alternate is used when it does not fit.
     claim_s = " ".join(str(claim or "").split()).strip().rstrip(".")
     impl_s = " ".join(str(implication or "").split()).strip().rstrip(".")
     if claim_s and impl_s:
         text = f"{claim_s} — {impl_s}"
     else:
         text = claim_s or impl_s or "Diligence finding"
-    return text[:max_len]
+    return text
 
 
 def bind_text(

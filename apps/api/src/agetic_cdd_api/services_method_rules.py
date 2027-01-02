@@ -16,6 +16,7 @@ from typing import Any, Iterable, Optional
 from agetic_cdd_api.services_ontology import load_ontology
 
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])")
+_RULE_TAG = re.compile(r"\[(M-\d+)\]")
 
 
 @dataclass(frozen=True)
@@ -67,6 +68,9 @@ def match_method_rule(sentence: str) -> Optional[str]:
     text = " ".join(str(sentence or "").split())
     if not text:
         return None
+    tagged = _RULE_TAG.search(text)
+    if tagged and rule_display(tagged.group(1)) is not None:
+        return tagged.group(1)
     if method_policy().get("skip_sentences_with_figures") and re.search(r"\d", text):
         return None
     return next((rule_id for rule_id, pattern in _patterns() if pattern.search(text)), None)
@@ -224,6 +228,12 @@ def place_fdd_slides(slides: Iterable[Any], *, fired_by_slide: Optional[dict[str
             if rules and headline:
                 updates["headline"] = headline
                 fired.extend(rules)
+            subtitle = str(getattr(slide, "subtitle", "") or "")
+            if subtitle:
+                kept, rules = strip_method_sentences(subtitle)
+                if rules:
+                    updates["subtitle"] = kept
+                    fired.extend(rules)
             observations: list[str] = []
             changed = False
             for line in slide.observations or []:
@@ -235,6 +245,17 @@ def place_fdd_slides(slides: Iterable[Any], *, fired_by_slide: Optional[dict[str
                     observations.append(kept)
             if changed:
                 updates["observations"] = observations
+            footnotes: list[str] = []
+            notes_changed = False
+            for line in getattr(slide, "footnotes", None) or []:
+                kept, rules = strip_method_sentences(line)
+                if rules:
+                    notes_changed = True
+                    fired.extend(rules)
+                if kept:
+                    footnotes.append(kept)
+            if notes_changed:
+                updates["footnotes"] = footnotes
         placement = placement_for([*(getattr(slide, "rules_fired", None) or []), *fired])
         glossary_rows.extend(placement.glossary)
         staged.append((slide, updates, placement))

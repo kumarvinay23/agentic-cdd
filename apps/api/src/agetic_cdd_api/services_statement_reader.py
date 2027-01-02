@@ -9,6 +9,7 @@ stored as zero.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import re
 import uuid
 from collections import Counter, defaultdict
@@ -18,15 +19,66 @@ from typing import Any
 from agetic_cdd_api.services_fact_repository import Fact, get_fact, save_fact
 from agetic_cdd_api.services_ontology import Ontology, load_ontology, norm
 
+_BS_STATEMENT_TOTALS = {
+    "fin.bs.current_assets",
+    "fin.bs.non_current_assets",
+    "fin.bs.total_assets",
+    "fin.bs.current_liabilities",
+    "fin.bs.non_current_liabilities",
+    "fin.bs.total_liabilities",
+    "fin.bs.equity",
+    "fin.bs.total_liabilities_and_equity",
+}
+
+
+def _bs_statement_total(concept_id: str, label: str, concept_class: str | None) -> bool:
+    """True for a balance-sheet total that ends a section, not a component subtotal."""
+    if concept_id in _BS_STATEMENT_TOTALS:
+        return True
+    return concept_class == "subtotal" and norm(label).startswith("total ")
+
+
+def _percent_label(label) -> bool:
+    text = str(label or "")
+    lowered = text.lower()
+    return "%" in text or "margin" in lowered or lowered.strip().startswith("% of ")
+
+
+def _ebitda_view(label) -> str:
+    text = str(label or "").lower()
+    if "diligence" in text:
+        return "DILIGENCE"
+    if "pro forma" in text or "proforma" in text or "pro-forma" in text:
+        return "PRO_FORMA"
+    # A bridge step that mentions reported EBITDA is not the reported total.
+    if text.strip().startswith(("+", "-", "add", "less")):
+        return "MANAGEMENT"
+    if "reported" in text:
+        return "REPORTED"
+    return "MANAGEMENT"
+
+
+def _adjustment_view(label) -> str:
+    """Stamp the EBITDA view a printed adjustment belongs to."""
+    text = str(label or "").lower()
+    if "diligence" in text:
+        return "DILIGENCE"
+    if "pro forma" in text or "proforma" in text or "pro-forma" in text:
+        return "PRO_FORMA"
+    if "management" in text:
+        return "MANAGEMENT"
+    return "MANAGEMENT"
+
+
 def fiscal_year(d, fye_month: int) -> int:
     """Fiscal years are named by the calendar year in which they end."""
     return d.year if d.month <= fye_month else d.year + 1
 
 def parse_year_header(v):
-    """2025, 'FY25', 'FY2025', '2025A' -> 2025. Anything else -> None."""
+    """2025, 'FY25', 'FY2025', '2025A', '2026P' -> 2025/2026. Anything else -> None."""
     if isinstance(v, (int, float)) and not isinstance(v, bool) and 1990 <= v <= 2100 and float(v).is_integer(): return int(v)
     if isinstance(v, str):
-        m = re.fullmatch(r"\s*(?:fy\s*'?)?(\d{2}|\d{4})\s*(?:a|act|actual|ytd)?\s*", v.lower())
+        m = re.fullmatch(r"\s*(?:fy\s*'?)?(\d{2}|\d{4})\s*(?:fy)?\s*(?:a|act|actual|ytd|p|f|e|plan|forecast|budget|proj(?:ection)?)?\s*", v.lower())
         if m: y = int(m.group(1)); return y + 2000 if y < 100 else (y if 1990 <= y <= 2100 else None)
     return None
 
@@ -79,14 +131,92 @@ def first_ref_row(formula):
 # ------------------------------------------------------------------ READ 2: statement grid reader (labels x months)
 def detect_units(ws, onto: Ontology):
     """Scale and currency stated in the sheet's title rows ("GBP'000", "$m"). Proposals only: the deal profile confirms them."""
-    text = " ".join(str(c.value) for r in ws.iter_rows(max_row=6) for c in r if isinstance(c.value, str)).lower()
-    scale = next((int(k) for k, ms in sorted(onto.scale_markers.items(), key=lambda x: -int(x[0])) if any(m in text for m in ms)), 1)
-    cur = next((v for k, v in onto.currency_symbols.items() if k in text), None)
+    text = " ".join(str(c.value) for r in ws.iter_rows(max_row=6) for c in r if isinstance(c.value, str))
+    return detect_units_text(text, onto)
+
+
+def detect_units_text(text: str, onto: Ontology):
+    """Scale and currency stated in a block of source text."""
+    lowered = str(text or "").lower()
+    scale = next((int(k) for k, ms in sorted(onto.scale_markers.items(), key=lambda x: -int(x[0])) if any(m in lowered for m in ms)), 1)
+    cur = next((v for k, v in onto.currency_symbols.items() if k in lowered), None)
     return scale, cur
 
 def _col(cell) -> str | None:
     """Column letter for a real cell. Merged fill cells have none."""
     return getattr(cell, "column_letter", None)
+
+
+def _col_index(letter: str) -> int:
+    index = 0
+    for char in letter:
+        index = index * 26 + ord(char) - 64
+    return index
+
+
+def _column_scopes(rows, header_index, month_cols, onto) -> dict[str, dict[str, Any]]:
+    """Map repeated statement columns to the banner above or below the date header.
+
+    A consolidated banner stays the deal total. Other banners become legal entities.
+    Percent and year-over-year banners are not amounts.
+    """
+    if header_index is None or not month_cols:
+        return {}
+    consolidated_words = onto.roles.get("consolidated_scope") or ["consolidated"]
+    skip_words = onto.roles.get("non_amount_column") or ["%", "year-over-year"]
+    partial_words = onto.roles.get("partial_scope") or ["ttm only"]
+    window = rows[max(0, header_index - 3): header_index + 4]
+    banner_row = None
+    for row in window:
+        labels = []
+        for cell in row:
+            letter = _col(cell)
+            value = getattr(cell, "value", None)
+            if not letter or not isinstance(value, str) or not value.strip():
+                continue
+            labels.append((letter, value.strip()))
+        texts = [norm(label) for _, label in labels]
+        if any(any(word in text for word in consolidated_words) for text in texts) and len(labels) >= 2:
+            banner_row = labels
+            break
+    if not banner_row:
+        return {}
+    starts = sorted(((_col_index(letter), letter, label) for letter, label in banner_row), key=lambda item: item[0])
+    scopes: dict[str, dict[str, Any]] = {}
+    for col in month_cols:
+        col_index = _col_index(col)
+        chosen = None
+        for start, _letter, label in starts:
+            if start <= col_index:
+                chosen = label
+            else:
+                break
+        if not chosen:
+            continue
+        text = norm(chosen)
+        partial = any(word in text for word in partial_words)
+        scopes[col] = {
+            "label": chosen,
+            "consolidated": (not partial) and any(word in text for word in consolidated_words),
+            "skip": any(word in text or word in chosen.lower() for word in skip_words),
+        }
+    return scopes
+
+
+def _scoped_dimensions(base, col, scopes, concept) -> dict[str, Any] | None:
+    dims = dict(base or {})
+    scope = scopes.get(col)
+    if not scope:
+        return dims
+    if scope.get("skip"):
+        return None
+    if scope.get("consolidated"):
+        return dims
+    allowed = concept.get("dimensions_allowed") or []
+    if "legal_entity" not in allowed:
+        return None
+    dims["legal_entity"] = scope["label"]
+    return dims
 
 
 def read_statement_grid(
@@ -99,6 +229,8 @@ def read_statement_grid(
     locs,
     fye_month=12,
     basis: str = "ACTUAL",
+    statement: str | None = None,
+    as_of=None,
 ):
     """Returns statement, facts, mapping log, R-SRC-01 checks and row items. ws_v holds cached values, ws_f the formulas.
     scale=None means: use the scale the sheet states (default 1).
@@ -108,25 +240,82 @@ def read_statement_grid(
         return None, [], [], [], []
     rows = list(ws_v.iter_rows())
     sheet_scale, sheet_currency = detect_units(ws_v, onto)
-    if scale is None:
-        scale = sheet_scale
+    if scale is None or int(scale or 1) == 1:
+        scale = sheet_scale or 1
     currency_source = "sheet" if sheet_currency else ("assumed" if currency else "")
     effective_currency = sheet_currency or currency or None
-    fact_basis = basis if basis in _PLAN_BASIS or basis == "ACTUAL" else "ACTUAL"
+    fact_basis = basis_for_sheet(getattr(ws_v, "title", None), basis if basis in _PLAN_BASIS or basis == "ACTUAL" else "ACTUAL")
     months, annual = [], []
-    for r in rows[:12]:
-        ds = [(_col(c), c.value) for c in r if _col(c) and isinstance(c.value, dt.datetime)]
-        if len(ds) >= 6:
-            months = [(col, MONTH_END(v.date())) for col, v in ds]
-            annual = [(_col(c), parse_year_header(c.value)) for c in r if _col(c) and parse_year_header(c.value)]
-            break
+    header_index = None
+    monthly_series = False
+    header_labels: dict[str, str] = {}
+    # A title row can repeat a few year-end dates. The statement header is the
+    # row with the most date columns, which is the monthly series when both exist.
+    best_header = None
+    for index, r in enumerate(rows[:12]):
+        ds = [(_col(c), _as_datetime(c.value)) for c in r if _col(c) and _full_date(c.value)]
+        if len(ds) >= 6 and (best_header is None or len(ds) > len(best_header[1])):
+            best_header = (index, ds, r)
+    if best_header:
+        header_index, ds, r = best_header
+        months = [(col, MONTH_END(v.date())) for col, v in ds]
+        annual = [(_col(c), parse_year_header(c.value)) for c in r if _col(c) and parse_year_header(c.value)]
+        monthly_series = True
+        header_labels = {col: str(getattr(cell, "value", "") or "") for cell in r if (col := _col(cell))}
+    if not months:
+        for index, r in enumerate(rows[:12]):
+            years = [(_col(c), parse_year_header(c.value)) for c in r if _col(c) and parse_year_header(c.value)]
+            if len(years) >= 2:
+                months = [(col, MONTH_END(dt.date(year, fye_month, 1))) for col, year in years]
+                annual = []
+                header_index = index
+                header_labels = {col: str(year) for col, year in years}
+                break
+    if not months:
+        for index, r in enumerate(rows[:12]):
+            ds = [(_col(c), _as_datetime(c.value)) for c in r if _col(c) and _full_date(c.value)]
+            if ds:
+                months = [(col, MONTH_END(v.date())) for col, v in ds]
+                annual = []
+                header_index = index
+                header_labels = {col: str(v.date()) for col, v in ds}
+                break
+    if not months:
+        for index, r in enumerate(rows[:12]):
+            ds = [(_col(c), _as_datetime(c.value)) for c in r if _col(c) and _as_datetime(c.value)]
+            if ds:
+                months = [(col, MONTH_END(v.date())) for col, v in ds]
+                annual = []
+                header_index = index
+                header_labels = {col: str(v.date()) for col, v in ds}
+                break
+    if not months:
+        for index, r in enumerate(rows[:12]):
+            years = [(_col(c), parse_year_header(c.value)) for c in r if _col(c) and parse_year_header(c.value)]
+            if years:
+                months = [(col, MONTH_END(dt.date(year, fye_month, 1))) for col, year in years]
+                annual = []
+                header_index = index
+                header_labels = {col: str(year) for col, year in years}
+                break
     if not months: return None, [], [], [], []
+    months = _retarget_period_columns(rows, header_index, months)
+    snapshot_columns = (not monthly_series) or _annual_snapshot_columns(months, fye_month)
     mcols = {col for col, _ in months} | {col for col, _ in annual}
+    scopes = _column_scopes(rows, header_index, mcols, onto)
+    sheet_basis = _basis_from_banner(rows, header_index, fact_basis)
+    cutoff = as_of
+    if isinstance(cutoff, str):
+        try:
+            cutoff = dt.date.fromisoformat(cutoff[:10])
+        except ValueError:
+            cutoff = None
+    plan_grid = (not monthly_series) and cutoff is not None and any(mend > cutoff for _col, mend in months)
     labelled = []
     for r in rows:
         lab = next((c.value for c in r[:4] if _col(c) and _col(c) not in mcols and isinstance(c.value, str) and c.value.strip()), None)
         if lab: labelled.append((r, lab.strip()))
-    stmt = onto.detect_statement([l for _, l in labelled])
+    stmt = statement or onto.detect_statement([l for _, l in labelled])
     if not stmt: return None, [], [], [], []
 
     # ---- pass 0: row kinds
@@ -135,7 +324,10 @@ def read_statement_grid(
         rn = r[0].row
         cells = {_col(c): c.value for c in r if _col(c)}
         vals = [cells.get(col) for col, _ in months]
-        has = any((isinstance(v, (int, float)) and not isinstance(v, bool)) or (isinstance(v, str) and v.startswith("#")) for v in vals)
+        has = any(
+            ((isinstance(v, (int, float)) and not isinstance(v, bool) and parse_year_header(v) is None) or (isinstance(v, str) and v.startswith("#")))
+            for v in vals
+        )
         kinds = Counter(row_kind(ws_f[f"{col}{rn}"].value) for col, _ in months if cells.get(col) is not None)
         kind = kinds.most_common(1)[0][0] if has and kinds else "HEADER"
         formula = next((ws_f[f"{col}{rn}"].value for col, _ in months if cells.get(col) is not None), None)
@@ -143,7 +335,7 @@ def read_statement_grid(
         from agetic_cdd_api.services_ontology import has_phrase
         if has and any(has_phrase(norm(lab), w) for w in onto.roles["check"]): kind = "CHECK"
         if has and kind == "LINE" and lab.endswith(":") and not any(v for v in vals if isinstance(v, (int, float))): kind = "GROUP"
-        items.append(dict(rn=rn, lab=lab, cells=cells, kind=kind, formula=formula))
+        items.append(dict(rn=rn, lab=lab, cells=cells, kind=kind, formula=formula, doc_id=doc_id, sheet=ws_v.title))
 
     # ---- pass 1: sections and mapping
     top = sec = grp = None; sec_open = False; sec_first = None; sec_anchor = grp_anchor = None; sec_cls = None
@@ -151,11 +343,14 @@ def read_statement_grid(
         k, lab = it["kind"], it["lab"]
         it.update(cid=None, dims={}, how=None, conf=0.0, alt=None, cls=None, path=[x for x in (top, sec, grp) if x], sec_key=(top, sec) if sec_open else None)
         if k == "HEADER":
+            if _percent_label(lab):
+                it["role"] = "NOTE"
+                continue
             nxt = items[i + 1]["kind"] if i + 1 < len(items) else None
             if nxt == "HEADER" and not sec_open:
                 top, sec, grp, sec_open, sec_anchor, grp_anchor, sec_cls = lab, None, None, False, None, None, None; it["role"] = "TOP"
             elif sec_open and sec_first is not None and not (onto.section_class(stmt, lab) not in (None, sec_cls)) and not (
-                    sec_anchor and onto.candidates(lab, (stmt,), "SUM") and onto.candidates(lab, (stmt,), "SUM")[0][0] not in onto.composition(sec_anchor)):
+                    onto.candidates(lab, (stmt,), "SUM") and (not sec_anchor or onto.candidates(lab, (stmt,), "SUM")[0][0] not in onto.composition(sec_anchor))):
                 # a header inside an open section that names nothing outside it is a group within the section
                 grp = lab; c = onto.candidates(lab, (stmt,), "SUM"); grp_anchor = c[0][0] if c else None; it["role"] = "GROUP"
             else:
@@ -182,6 +377,11 @@ def read_statement_grid(
                 closes = k == "ARITH" or bool(rng and sec_first is not None and rng[0] <= sec_first)
             if closes: sec_open, grp, grp_anchor = False, None, None
             else: grp, grp_anchor = None, None
+            it["cls"] = sec_cls if (sec_open and sec_cls) else (onto.default_class(it["cid"]) if it["cid"] else None)
+            if it.get("cid") == "fin.pl.ebitda":
+                it["dims"]["view"] = _ebitda_view(lab)
+            if it.get("cid") == "qoe.adjustment_amount" and "view" not in it["dims"]:
+                it["dims"]["view"] = _adjustment_view(lab)
             continue
         if k == "RATIO":
             c = onto.candidates(lab, ("DERIVED",), "LINE")
@@ -195,21 +395,79 @@ def read_statement_grid(
             by_src = [x for x in c if stmt == "CF" and onto.concepts[x[0]].get("section_by_source")]
             in_g = [x for x in c if x[0] in comp_g]; in_s = [x for x in c if x[0] in comp_s] + by_src
             pick = in_g[0] if in_g else (in_s[0] if in_s else None)
+            revenue_line = stmt == "PL" and sec_anchor == "fin.pl.revenue" and "revenue" in norm(lab)
+            if c and c[0][2] == "EXACT" and c[0][0] not in comp_s and c[0][0] != sec_anchor and not revenue_line:
+                # A line that belongs to another section stays in the open section.
+                # Only a later statement total closes the section.
+                if onto.concepts[c[0][0]].get("concept_class") == "subtotal":
+                    pick = c[0]
+                    sec_open, grp, grp_anchor = False, None, None
             if pick:
                 it.update(cid=pick[0], how=pick[2], conf=pick[1])
                 if not in_g and grp_anchor: grp, grp_anchor = None, None          # a line that belongs elsewhere in the section ends the group
             else:
-                tgt = grp_anchor or onto.residual(sec_anchor) or sec_anchor
-                it.update(cid=tgt, how="GROUP_DEFAULT" if grp_anchor else "SECTION_DEFAULT", conf=0.5)
+                outside = _concept_outside_section(onto, lab, stmt, comp_s, sec_anchor)
+                if outside:
+                    it.update(cid=outside[0], how=outside[2], conf=outside[1])
+                else:
+                    tgt = grp_anchor or onto.residual(sec_anchor) or sec_anchor
+                    it.update(cid=tgt, how="GROUP_DEFAULT" if grp_anchor else "SECTION_DEFAULT", conf=0.5)
             if c and c[0][0] != it["cid"]: it["alt"] = dict(concept=c[0][0], method=c[0][2], reason="section precedence: the line sits inside a section that rolls into " + sec_anchor)
         elif c:
             it.update(cid=c[0][0], how=c[0][2], conf=c[0][1])
+        elif stmt == "BS" and sec_open and sec_anchor and norm(lab).startswith("total"):
+            it.update(cid=sec_anchor, how="SECTION_TOTAL", conf=0.7)
+        if it.get("cid") and _percent_label(lab) and (onto.concepts.get(it["cid"]) or {}).get("unit_type") == "CURRENCY":
+            it.update(cid=None, how=None, conf=0.0)
+        if it.get("cid") == "fin.pl.revenue" and "deferred" in norm(lab):
+            it.update(cid=None, how=None, conf=0.0)
+        # A balance-sheet statement total closes the open section. A component
+        # subtotal such as gross PPE stays inside the section.
+        closes_section = False
+        concept = onto.concepts.get(it.get("cid") or "") or {}
+        if stmt == "BS" and it.get("cid") and sec_open and _bs_statement_total(it["cid"], lab, concept.get("concept_class")):
+            in_section = bool(sec_anchor) and (
+                it["cid"] == sec_anchor or it["cid"] in onto.composition(sec_anchor)
+            )
+            if not in_section:
+                sec_open, grp, grp_anchor = False, None, None
+            elif it["cid"] == sec_anchor:
+                closes_section = True
         it["cls"] = sec_cls if (sec_open and sec_cls) else (onto.default_class(it["cid"]) if it["cid"] else None)
+        if closes_section:
+            sec_open, grp, grp_anchor = False, None, None
         twin = (onto.concepts[it["cid"]].get("class_twins") or {}).get(it["cls"]) if it["cid"] else None
         if twin:                                                 # the source's section decides current vs non-current
             it["alt"] = dict(concept=it["cid"], method=it["how"], reason=f"class twin: the line sits in a {it['cls']} section")
             it.update(cid=twin, how=(it["how"] or "") + "+CLASS_TWIN")
-        if it["cid"] == "fin.pl.ebitda": it["dims"]["view"] = "MANAGEMENT"
+            if it["cid"] == "fin.pl.ebitda":
+                it["dims"]["view"] = _ebitda_view(lab)
+            if it["cid"] == "qoe.adjustment_amount" and "view" not in it["dims"]:
+                it["dims"]["view"] = _adjustment_view(lab)
+
+    # A cost-of-goods total printed immediately above gross profit is cost of sales,
+    # even when the same words also name the product-cost line.
+    if stmt == "PL" and any(it.get("cid") == "fin.pl.gross_profit" for it in items):
+        for it in items:
+            label = norm(it.get("lab") or "")
+            if it.get("kind") in {"LINE", "SUM", "ARITH"} and label in {"total cost of goods sold", "total cogs", "cost of goods sold"}:
+                it["cid"] = "fin.pl.cost_of_sales"
+                it["how"] = (it.get("how") or "") + "+COGS_TOTAL"
+
+    # A printed operating-expense total that sits under a D&A line includes D&A.
+    for i, it in enumerate(items):
+        if it.get("cid") != "fin.pl.opex":
+            continue
+        if not norm(it["lab"]).startswith("total"):
+            continue
+        window = []
+        for prev in reversed(items[:i]):
+            if prev["kind"] == "HEADER":
+                break
+            window.append(prev)
+        if any(prev.get("cid") == "fin.pl.da" for prev in window):
+            it["alt"] = dict(concept="fin.pl.opex", method=it.get("how"), reason="the printed total includes the D&A line in the same section")
+            it.update(cid="fin.pl.opex_incl_da", how=(it.get("how") or "") + "+INCL_DA")
 
     # ---- pass 1b: contra context. A section holding a contra line (accumulated depreciation) states its other lines at cost,
     #      so lines mapped to the NET concept are re-pointed to the GROSS concept the contra reduces.
@@ -221,6 +479,20 @@ def read_statement_grid(
                 if it["cid"] in nets:
                     it["alt"] = dict(concept=it["cid"], method=it["how"], reason="contra context: the section also holds the contra line, so this line is stated at cost")
                     it.update(cid=g, how=(it["how"] or "") + "+CONTRA_CONTEXT")
+
+    # A printed total with no formula is still a total when sibling lines share its concept.
+    by_concept = defaultdict(list)
+    for it in items:
+        if it["kind"] == "LINE" and it.get("cid"):
+            by_concept[it["cid"]].append(it)
+    for cid, rows_for_concept in by_concept.items():
+        if len(rows_for_concept) < 2:
+            continue
+        concept_label = norm(onto.concepts[cid].get("label") or "")
+        for it in rows_for_concept:
+            label = norm(it["lab"])
+            if label == concept_label or label.startswith("total ") or label.startswith("gross "):
+                it["kind"] = "SUM"
 
     # ---- pass 2: several LINE rows on one concept become members of its split dimension
     by_c = defaultdict(list)
@@ -251,6 +523,7 @@ def read_statement_grid(
                         concept_id=cid, dimensions=it["dims"], method=it["how"], confidence=round(it["conf"], 2), classification=it["cls"],
                         alternative=it["alt"], source_formula=it["formula"] if isinstance(it["formula"], str) else None))
         if not cid or k in ("HEADER", "GROUP", "CHECK"): continue
+        if header_index is not None and it["rn"] == header_index + 1: continue
         c = onto.concepts[cid]
         status, reason = ("SELECTED", None) if k == "LINE" else ("COMPARATIVE", "SOURCE_SUBTOTAL" if k in ("SUM", "ARITH") else "COMPUTED_IN_CODE")
         inst = c["period_nature"] == "instant"
@@ -258,13 +531,20 @@ def read_statement_grid(
         for col, mend in months:
             v = it["cells"].get(col)
             if v is None: continue
+            dims = _scoped_dimensions(it["dims"], col, scopes, c)
+            if dims is None: continue
             row_currency = effective_currency if c["unit_type"] == "CURRENCY" else None
             if isinstance(v, str) and v.startswith("#"):
                 loc = _loc(locs, doc_id, ws_v.title, f"{col}{it['rn']}", it["lab"], mend.isoformat(), v)
-                facts.append(Fact(cid, None, c["unit_type"], "AS_AT" if inst else "FM", None if inst else mend.replace(day=1).isoformat(), mend.isoformat(), 0 if inst else 1,
-                                  fact_basis, dict(it["dims"]), doc_id, "B", [loc], status="HELD", currency=row_currency,
+                period_type, period_start, months_covered = _duration_stamp(mend, inst, snapshot_columns, fye_month)
+                held_basis = _row_basis(it["lab"], _column_basis(col, scopes, sheet_basis, header_labels.get(col), mend, cutoff))
+                if plan_grid and held_basis == "ACTUAL":
+                    continue
+                facts.append(Fact(cid, None, c["unit_type"], period_type, period_start, mend.isoformat(), months_covered,
+                                  held_basis, dims, doc_id, "B", [loc], status="HELD", currency=row_currency,
                                   reason_code="FORMULA_ERROR", reason_detail=f"source cell holds {v}")); continue
             if not isinstance(v, (int, float)) or isinstance(v, bool): continue
+            if parse_year_header(v) is not None: continue
             # Never invent a CURRENCY amount without an ISO code (DB refuses empty currency).
             if c["unit_type"] == "CURRENCY" and not row_currency:
                 continue
@@ -280,18 +560,26 @@ def read_statement_grid(
                 classification=it["cls"],
                 row_kind=k,
                 row=it["rn"],
+                sheet_or_page=ws_v.title,
+                row_label_as_read=it["lab"],
                 method=it["how"],
                 confidence=round(it["conf"], 2),
                 currency_source=currency_source if c["unit_type"] == "CURRENCY" else "",
                 scale_source=scale_source,
             )
-            f = Fact(cid, val, c["unit_type"], "AS_AT" if inst else "FM", None if inst else mend.replace(day=1).isoformat(), mend.isoformat(), 0 if inst else 1, fact_basis,
-                     dict(it["dims"]), doc_id, "B", [loc], status=status, reason_code=reason, currency=row_currency,
+            period_type, period_start, months_covered = _duration_stamp(mend, inst, snapshot_columns, fye_month)
+            col_basis = _row_basis(it["lab"], _column_basis(col, scopes, sheet_basis, header_labels.get(col), mend, cutoff))
+            if plan_grid and col_basis == "ACTUAL":
+                continue
+            f = Fact(cid, val, c["unit_type"], period_type, period_start, mend.isoformat(), months_covered, col_basis,
+                     dims, doc_id, "B", [loc], status=status, reason_code=reason, currency=row_currency,
                      scale_applied=scale, mapping=mapping)
             facts.append(f); it["facts"][mend.isoformat()] = f
         for col, yr in annual:                                   # annual columns: COMPARATIVE, tested by R-SRC-03
             v = it["cells"].get(col)
             if not isinstance(v, (int, float)) or isinstance(v, bool) or inst or k == "RATIO": continue
+            dims = _scoped_dimensions(it["dims"], col, scopes, c)
+            if dims is None: continue
             ms = [me for _, me in months if fiscal_year(me, fye_month) == yr]
             n = len(ms)
             if not n: continue
@@ -307,10 +595,19 @@ def read_statement_grid(
                 continue
             loc = _loc(locs, doc_id, ws_v.title, f"{col}{it['rn']}", it["lab"], str(yr), v, [f"column headed {yr}; covers {n} months"] + (["sign flipped as for the row"] if it["flip"] else []))
             av = (-float(v) if it["flip"] else float(v)) * (scale if c["unit_type"] == "CURRENCY" else 1)
-            facts.append(Fact(cid, av, c["unit_type"], period_type, ms[0].replace(day=1).isoformat(), ms[-1].isoformat(), n, fact_basis,
-                              dict(it["dims"]), doc_id, "B", [loc], status="COMPARATIVE", currency=row_currency, reason_code="DUPLICATE",
+            annual_basis = _row_basis(it["lab"], _column_basis(col, scopes, sheet_basis, header_labels.get(col) or str(yr), ms[-1], cutoff))
+            if plan_grid and annual_basis == "ACTUAL":
+                continue
+            facts.append(Fact(cid, av, c["unit_type"], period_type, ms[0].replace(day=1).isoformat(), ms[-1].isoformat(), n, annual_basis,
+                              dims, doc_id, "B", [loc], status="COMPARATIVE", currency=row_currency, reason_code="DUPLICATE",
                               reason_detail=f"source annual column headed {yr} covers {n} months; the {period_type} fact is derived from months",
-                              mapping=dict(row_kind="ANNUAL_COLUMN", row=it["rn"], currency_source=currency_source)))
+                              mapping=dict(
+                                  row_kind="ANNUAL_COLUMN",
+                                  row=it["rn"],
+                                  sheet_or_page=ws_v.title,
+                                  row_label_as_read=it["lab"],
+                                  currency_source=currency_source,
+                              )))
     # ---- R-SRC-01 and the composition of every SUM subtotal
     for it in items:
         if it["kind"] == "SUM" and it.get("range"):
@@ -321,6 +618,8 @@ def read_statement_grid(
             canon = onto.composition(it["cid"]) if it["cid"] else set()
             outside = sorted({x["cid"] for x in lines if x["cid"] and x["cid"] not in canon})
             it["composition_outside"] = [dict(x, contra=bool(onto.concepts[x["cid"]].get("contra_of"))) for x in lines if x["cid"] in outside]
+            for fact in (it.get("facts") or {}).values():
+                fact.mapping["covers_rows"] = [lo, hi]
             checks.append(dict(rule="R-SRC-01", statement=stmt, row=it["rn"], subtotal=it["lab"], concept=it["cid"], lines_in_range=len(lines), unmapped_lines=unmapped,
                                concepts_in_range=sorted({x["cid"] for x in lines if x["cid"]}), outside_canonical_composition=outside, passed=not unmapped))
     return stmt, facts, log, checks, items
@@ -377,8 +676,19 @@ _STATEMENT_XLSX_NAME = re.compile(
     r"(?i)(qoe|quality\s+of\s+earnings|financials?|nwc|net\s+working|"
     r"balance\s*sheet|p\s*&\s*l|income\s+statement|trial\s+balance|"
     r"mgmt\s+accounts|management\s+accounts|databook|data\s*book|"
-    r"forecast|budget|pnl|p\.l\.|statement)"
+    r"forecast|budget|pnl|p\.l\.|p_l|statement)"
 )
+_STATEMENT_FIN_TYPES = {
+    "FIN_AUDITED_FS",
+    "FIN_REVIEWED_FS",
+    "FIN_MGMT_ACCOUNTS",
+    "FIN_TRIAL_BALANCE",
+    "FIN_GENERAL_LEDGER",
+    "FIN_QOE_REPORT",
+    "FIN_FDD_REPORT",
+    "FIN_INVESTOR_WORKBOOK",
+    "CIM",
+}
 _MAX_XLSX_BYTES = 5_000_000
 # Sheet titles that look like market / ESG / cap-table grids even inside a financial workbook.
 _NON_STATEMENT_SHEET = re.compile(
@@ -387,6 +697,7 @@ _NON_STATEMENT_SHEET = re.compile(
     r"esg|ghg|emission|diversion\s+rate|"
     r"cap(?:itali[sz]ation)?\s*table|fully\s+diluted|"
     r"org(?:ani[sz]ation)?\s*chart|headcount\s+plan|"
+    r"unit\s*econ|concentration|cohort|retention|"
     r"comparable|comps?\b|valuation\s*bridge|waterfall"
     r")\b"
 )
@@ -419,6 +730,133 @@ def basis_for_document(doc_type: str | None, basis_default: str | None) -> str:
     if str(doc_type or "").strip() in {"FIN_MGMT_MODEL", "FIN_BUDGET", "DEAL_MODEL"}:
         return "FORECAST"
     return "ACTUAL"
+
+
+def _basis_from_banner(rows, header_index, basis: str) -> str:
+    """A banner above the date header can state that the block is adjusted or pro forma."""
+    if header_index is None:
+        return basis
+    labels = []
+    for row in rows[max(0, header_index - 3): header_index]:
+        for cell in row:
+            value = getattr(cell, "value", None)
+            if isinstance(value, str) and value.strip():
+                labels.append(value.strip())
+    return basis_for_sheet(" ".join(labels), basis)
+
+
+def _column_basis(col, scopes, basis: str, header: str | None = None, period_end=None, as_of=None) -> str:
+    label = (scopes.get(col) or {}).get("label")
+    chosen = basis_for_sheet(label, basis) if label else basis
+    return basis_for_period_column(chosen, header, period_end, as_of)
+
+
+def basis_for_period_column(basis: str, header: str | None, period_end=None, as_of=None) -> str:
+    """Plan headers and years after the latest actual month are FORECAST."""
+    text = str(header or "")
+    if re.search(r"(?i)\b(budget)\b", text):
+        return "BUDGET"
+    if re.search(r"(?i)\b(forecast|plan|proj(?:ection|ected)?)\b", text) or re.search(r"(?i)\d{2,4}\s*[pfe]\b", text):
+        return "FORECAST" if basis not in _PLAN_BASIS else basis
+    if basis in _PLAN_BASIS:
+        return basis
+    end = period_end
+    if hasattr(end, "isoformat"):
+        end_date = end
+    else:
+        try:
+            end_date = dt.date.fromisoformat(str(end)[:10]) if end else None
+        except ValueError:
+            end_date = None
+    cutoff = as_of
+    if isinstance(cutoff, str):
+        try:
+            cutoff = dt.date.fromisoformat(cutoff[:10])
+        except ValueError:
+            cutoff = None
+    if end_date is not None and cutoff is not None and end_date > cutoff:
+        return "FORECAST"
+    return basis
+
+
+def _row_basis(label: str | None, basis: str) -> str:
+    """A row that states it is pro forma keeps that basis."""
+    text = str(label or "").lower()
+    if "pro forma" in text or "proforma" in text:
+        return "PRO_FORMA"
+    return basis
+
+
+def _concept_outside_section(onto: Ontology, label: str, statement: str, composition: set, anchor: str | None):
+    """A line may leave the open section only for a concept on another statement."""
+    for candidate in onto.candidates(label, ("PL", "BS", "CF", "QOE"), "LINE"):
+        concept_id, score, method, _src = candidate
+        if concept_id in composition or concept_id == anchor:
+            continue
+        concept_statement = (onto.concepts.get(concept_id) or {}).get("statement")
+        if concept_statement == statement:
+            continue
+        if method in {"EXACT", "CONTAINS"} and score >= 0.6:
+            return candidate
+    return None
+
+
+def basis_for_sheet(title: str | None, basis: str) -> str:
+    """Adjusted and pro-forma sheets keep their own basis so they do not replace reported totals."""
+    if basis != "ACTUAL":
+        return basis
+    text = str(title or "").lower()
+    if "pro forma" in text or "proforma" in text or re.search(r"(^|[^a-z])pf([^a-z]|$)", text):
+        return "PRO_FORMA"
+    if "adjust" in text or re.search(r"(^|[^a-z])adj([^a-z]|$)", text):
+        return "ADJUSTED"
+    if "forecast" in text or "budget" in text or re.search(r"\d{4}f\b", text):
+        return "FORECAST"
+    return basis
+
+
+def authority_type_for(doc_type: str | None, file_name: str | None) -> str:
+    """Rank a statement by what the file is, not only by a mistyped register label."""
+    name = str(file_name or "")
+    typed = str(doc_type or "").strip()
+    statement_name = bool(_STATEMENT_XLSX_NAME.search(name))
+    if statement_name and re.search(r"(?i)audit", name):
+        return "FIN_AUDITED_FS"
+    if statement_name:
+        return typed if typed in _STATEMENT_FIN_TYPES else "FIN_MGMT_ACCOUNTS"
+    if name.lower().endswith(".pdf") and typed in {"FIN_AUDITED_FS", "FIN_REVIEWED_FS", "FIN_MGMT_ACCOUNTS", "FIN_QOE_REPORT"}:
+        return "CIM"
+    return typed
+
+
+def _annual_snapshot_columns(months, fye_month: int) -> bool:
+    """True when the date header is year-end columns, not a monthly series."""
+    ends = sorted({mend for _col, mend in months})
+    if len(ends) < 2:
+        return False
+    gaps = [(later.year - earlier.year) * 12 + (later.month - earlier.month) for earlier, later in zip(ends, ends[1:])]
+    return all(gap >= 6 for gap in gaps)
+
+
+def _fiscal_year_start(mend, fye_month: int):
+    end_year = mend.year if mend.month <= fye_month else mend.year + 1
+    start_month = 1 if fye_month == 12 else fye_month + 1
+    start_year = end_year if start_month == 1 else end_year - 1
+    return dt.date(start_year, start_month, 1)
+
+
+def _duration_stamp(mend, instant: bool, snapshot_columns: bool, fye_month: int):
+    if instant:
+        return "AS_AT", None, 0
+    if not snapshot_columns:
+        return "FM", mend.replace(day=1).isoformat(), 1
+    start = _fiscal_year_start(mend, fye_month)
+    months = (mend.year - start.year) * 12 + (mend.month - start.month) + 1
+    if mend.month == fye_month and months == 12:
+        return "FY", start.isoformat(), 12
+    if 1 <= months <= 11:
+        return "YTD", start.isoformat(), months
+    return "FM", mend.replace(day=1).isoformat(), 1
 
 
 def preferred_workbook_sheets(
@@ -463,6 +901,7 @@ def read_excel(
     items_out=None,
     basis: str = "ACTUAL",
     preferred_sheets: list[str] | tuple[str, ...] | None = None,
+    as_of=None,
 ):
     """Read statement sheets through the grid. Non-statement tabs (TAM/ESG/cap table, …) are skipped.
 
@@ -492,7 +931,7 @@ def read_excel(
                 continue
             try:
                 found, log, items = _grid_facts(
-                    sheet, formulas[sheet.title], doc_id, onto, currency, locs, scale, fye_month, basis=basis
+                    sheet, formulas[sheet.title], doc_id, onto, currency, locs, scale, fye_month, basis=basis, as_of=as_of
                 )
             except Exception:
                 continue
@@ -507,7 +946,7 @@ def read_excel(
     return facts
 
 
-def read_pdf(path, doc_id, onto, currency, locs, scale=1, fye_month=12, logs=None, items_out=None, basis: str = "ACTUAL") -> dict[str, Any]:
+def read_pdf(path, doc_id, onto, currency, locs, scale=1, fye_month=12, logs=None, items_out=None, basis: str = "ACTUAL", as_of=None) -> dict[str, Any]:
     """Read PDF tables through the same statement grid. An image-only PDF stays unread."""
     import fitz
 
@@ -517,11 +956,22 @@ def read_pdf(path, doc_id, onto, currency, locs, scale=1, fye_month=12, logs=Non
         if not any((page.get_text("text") or "").strip() for page in pages):
             return {"status": "SKIPPED", "status_reason": "no text returned", "facts": []}
         facts: list[Fact] = []
-        for page in pages:
-            for grid in _page_grids(page):
-                blank = _Grid(_blank(grid))
+        page_grids = [(page_number, page, _page_grids(page)) for page_number, page in enumerate(pages, start=1)]
+        for index, (page_number, page, grids) in enumerate(page_grids):
+            page_scale, _page_currency = detect_units_text(page.get_text("text") or "", onto)
+            grid_scale = page_scale if (scale is None or int(scale or 1) == 1) and page_scale != 1 else scale
+            neighbor = page_grids[index + 1][2] if index + 1 < len(page_grids) else []
+            next_statement = _grid_statement(neighbor[0], onto) if neighbor else None
+            for grid in grids:
+                title = f"page {page_number}"
+                blank = _Grid(_blank(grid), title)
+                statement = _grid_statement(grid, onto)
+                if statement is None and neighbor:
+                    combined = _grid_statement(list(grid) + list(neighbor[0]), onto)
+                    if combined and next_statement in (None, combined):
+                        statement = combined
                 found, log, items = _grid_facts(
-                    _Grid(grid), blank, doc_id, onto, currency, locs, scale, fye_month, basis=basis
+                    _Grid(grid, title), blank, doc_id, onto, currency, locs, grid_scale, fye_month, basis=basis, statement=statement, as_of=as_of
                 )
                 facts.extend(found)
                 if logs is not None:
@@ -559,24 +1009,49 @@ def read_room(deal, currency: str, fye_month: int = 12, scale: int = 1) -> dict[
     rows = sorted(register_room(deal), key=_read_priority)
     onto = load_ontology()
     deal_id = str(getattr(deal, "id", None) or getattr(deal, "slug", None) or "")
+    try:
+        from agetic_cdd_api.services_databook_migrate import ensure_ontology_concepts
+        from agetic_cdd_api.settings import settings
+
+        ensure_ontology_concepts(settings.databook_database_url)
+    except Exception:
+        pass
     root = documents_dir(deal)
     stored: list[dict[str, Any]] = []
     read_facts = []
     read_items = []
+    as_of = None
+    try:
+        from agetic_cdd_api.services_deal_profile import published_databook
+
+        published = published_databook(deal_id) or {}
+        as_of = published.get("latest_actual_month")
+    except Exception:
+        as_of = None
     for row in rows:
-        found, locs, items = _file_facts(root / row["file_name"], row, onto, currency, scale, fye_month, deal_id)
+        found, locs, items = _file_facts(root / row["file_name"], row, onto, currency, scale, fye_month, deal_id, as_of=as_of)
         if found is None:
             continue
+        persist_locations(locs.values())
+        for fact in found:
+            mapping = dict(fact.mapping or {})
+            mapping.setdefault("file_name", row.get("file_name"))
+            mapping.setdefault("doc_type", authority_type_for(row.get("doc_type"), row.get("file_name")))
+            fact.mapping = mapping
         stored.extend(
             store_lines(
                 found,
                 locs,
                 deal_id,
-                doc_type=row.get("doc_type"),
+                doc_type=authority_type_for(row.get("doc_type"), row.get("file_name")),
                 file_name=row.get("file_name"),
             )
         )
-        read_facts.extend(found)
+        # Lease facts are owned by the typed reader, which dimensions them per lease.
+        if str(row.get("doc_type") or "") not in {"LEASE_AGREEMENT", "LEASE_SCHEDULE"} and not (
+            str(row.get("file_name") or "").lower().endswith(".pdf") and "lease" in str(row.get("file_name") or "").lower()
+        ):
+            read_facts.extend(found)
         read_items.extend(items)
     from agetic_cdd_api.services_mapper import mappings_for
     from agetic_cdd_api.services_rule_checker import check_rules
@@ -603,12 +1078,20 @@ def read_room(deal, currency: str, fye_month: int = 12, scale: int = 1) -> dict[
     except Exception:
         series_labels = {"synced": 0, "error": "series_label_sync_failed"}
 
-    checked = check_rules(read_facts, deal_id) if read_facts else {"flags": [], "publish_set": [], "blocked_tabs": []}
+    print("PERIODS", deal_id, "facts", len(read_facts), flush=True)
+    periods = _periods(deal_id, read_facts, read_items)
+    # Identities run after authority selection and derived totals, which is the
+    # databook the schedules read. Checking the raw lines flags figures that
+    # the period engine later replaces.
+    checked_facts = read_facts
+    if isinstance(periods, dict):
+        checked_facts = periods.pop("working", None) or read_facts
+    checked = check_rules(checked_facts, deal_id) if checked_facts else {"flags": [], "publish_set": [], "blocked_tabs": []}
     result = {
         "facts": stored,
         "rows": rows,
         "mappings": mappings_for(deal_id),
-        "periods": _periods(deal_id, read_facts, read_items),
+        "periods": periods,
         "flags": checked["flags"],
         "publish_set": checked["publish_set"],
         "series_canonical": series_canonical,
@@ -622,14 +1105,29 @@ def read_room(deal, currency: str, fye_month: int = 12, scale: int = 1) -> dict[
         pass
     try:
         from agetic_cdd_api.services_document_readers import read_typed_room
+        from agetic_cdd_api.services_insights import store_materiality
         from agetic_cdd_api.services_record_insights import generate_record_insights
 
+        print("TYPED", deal_id, flush=True)
         result["typed_reads"] = read_typed_room(deal, currency=currency)
+        try:
+            from agetic_cdd_api.services_commercial_reader import read_commercial_room
+
+            result["commercial_reads"] = read_commercial_room(deal, currency=currency)
+        except Exception as exc:  # noqa: BLE001 - commercial reads must not drop the statement result
+            result["commercial_reads"] = {"error": " ".join(str(exc).split())[:240]}
+        result["materiality"] = store_materiality(deal_id)
         result["record_insights"] = [
             item.insight_id for item in generate_record_insights(deal_id, store=True)
         ]
     except Exception as exc:  # noqa: BLE001 - typed reads must not drop the statement result
         result["typed_reads"] = {"error": " ".join(str(exc).split())[:240]}
+    try:
+        from agetic_cdd_api.services_document_register import restamp_document_facts
+
+        restamp_document_facts(deal_id)
+    except Exception:
+        pass
     return result
 
 
@@ -641,7 +1139,9 @@ def store_lines(
     file_name: str | None = None,
 ) -> list[dict[str, Any]]:
     """Store chosen lines, held errors, and series-mapped source subtotals."""
+    persist_locations(locs.values() if isinstance(locs, dict) else locs)
     stored = []
+    pending: list[dict[str, Any]] = []
     for fact in facts:
         if not _should_store(fact):
             continue
@@ -654,13 +1154,32 @@ def store_lines(
             fact, deal_id, doc_type=doc_type, file_name=file_name, loc=loc
         )
         row = resolve_fact(prepared) if prepared.get("status") in _CHOSEN else prepared
+        pending.append(row)
+    accepted: list[dict[str, Any]] = []
+    for row in pending:
         try:
-            save_fact(row)
+            from agetic_cdd_api.services_fact_repository import _prepare, check_fact_contract, schema_errors, _as_fact, _reject_duplicate
+
+            prepared = _prepare(row)
+            errors = check_fact_contract(_as_fact(prepared)) + schema_errors(prepared)
+            if errors:
+                continue
+            _reject_duplicate(prepared)
+            accepted.append(prepared)
         except (ValueError, RuntimeError):
-            # Bad period stamps / duplicate selected keys must not abort the room.
             continue
-        _persist_location(loc)
-        stored.append(get_fact(row["fact_id"]))
+    if accepted:
+        from agetic_cdd_api.services_fact_repository import save_facts
+
+        try:
+            save_facts(accepted)
+        except (ValueError, RuntimeError):
+            for row in accepted:
+                try:
+                    save_fact(row)
+                except (ValueError, RuntimeError):
+                    continue
+        stored.extend(get_fact(row["fact_id"]) for row in accepted if get_fact(row["fact_id"]))
     return stored
 
 
@@ -700,6 +1219,7 @@ def _file_facts(
     fye_month,
     deal_id,
     preferred_sheets: list[str] | tuple[str, ...] | None = None,
+    as_of=None,
 ):
     locs: dict[str, SourceLocation] = {}
     logs: list[dict[str, Any]] = []
@@ -729,14 +1249,38 @@ def _file_facts(
         except Exception as exc:
             _note_skip(deal_id, row, f"FAILED — lease read: {exc}")
             return None, locs, []
-    if is_non_statement_document(row.get("doc_type")):
+    statement_pdf = path.suffix.lower() == ".pdf" and bool(_STATEMENT_XLSX_NAME.search(path.name))
+    if is_non_statement_document(row.get("doc_type")) and not statement_pdf:
         _note_skip(deal_id, row, "non-statement document type")
         return None, locs, []
     suffix = path.suffix.lower()
     if suffix == ".pdf":
-        # Workbook cells fill Financial history; PDF table OCR stays deferred for large rooms.
-        _note_skip(deal_id, row, "pdf statement OCR deferred")
-        return None, locs, []
+        basis = basis_for_document(row.get("doc_type"), row.get("basis_default"))
+        try:
+            outcome = read_pdf(
+                path,
+                row["doc_id"],
+                onto,
+                currency,
+                locs,
+                scale,
+                fye_month,
+                logs=logs,
+                items_out=items,
+                basis=basis,
+                as_of=as_of,
+            )
+        except Exception as exc:
+            _note_skip(deal_id, row, f"FAILED — pdf read: {exc}")
+            return None, locs, []
+        if outcome.get("status") == "SKIPPED":
+            _note_skip(deal_id, row, outcome.get("status_reason") or "no text returned")
+            return None, locs, []
+        found = outcome.get("facts") or []
+        if not found:
+            _note_skip(deal_id, row, "PARTIAL — pdf statement text read but no figures extracted")
+            return None, locs, []
+        return found, locs, items
     if suffix not in _EXCEL:
         _note_skip(deal_id, row, "format is not an Excel workbook")
         return None, locs, []
@@ -759,6 +1303,7 @@ def _file_facts(
             items,
             basis=basis,
             preferred_sheets=sheets,
+            as_of=as_of,
         )
     except Exception as exc:
         _note_skip(deal_id, row, f"workbook read failed: {exc}")
@@ -838,13 +1383,13 @@ def _periods(deal_id: str, facts, items):
         policy=dict(published.get("ebitda_policy") or {}),
         latest_actual=latest,
         fye_month=year_end,
-        items_by_stmt={item["rn"]: item for item in items},
+        items_by_stmt=index_statement_items(items),
     )
 
 
-def _grid_facts(values, formulas, doc_id, onto, currency, locs, scale, fye_month, basis: str = "ACTUAL"):
+def _grid_facts(values, formulas, doc_id, onto, currency, locs, scale, fye_month, basis: str = "ACTUAL", statement: str | None = None, as_of=None):
     _statement, facts, log, _checks, items = read_statement_grid(
-        values, formulas, doc_id, onto, currency, scale, locs, fye_month=fye_month, basis=basis
+        values, formulas, doc_id, onto, currency, scale, locs, fye_month=fye_month, basis=basis, statement=statement, as_of=as_of
     )
     return facts, log, items
 
@@ -904,17 +1449,63 @@ def _row_from_fact(
     return row
 
 
-def _persist_location(loc: SourceLocation) -> None:
+_DOC_EXISTS: dict[tuple[str, str], bool] = {}
+_LOCATION_BATCH = 200
+
+
+def persist_locations(locations) -> None:
+    """Write source locations in batches so a room ingest stays fast."""
+    rows = [loc for loc in locations if loc is not None and getattr(loc, "cell_range", None)]
+    if not rows:
+        return
     from agetic_cdd_api.settings import settings
 
     url = settings.databook_database_url.strip()
-    if not url or not _document_exists(url, loc.doc_id):
+    if not url:
         return
     from agetic_cdd_api.services_databook_migrate import psql
 
+    ready = [loc for loc in rows if _document_exists(url, loc.doc_id)]
+    for start in range(0, len(ready), _LOCATION_BATCH):
+        chunk = ready[start:start + _LOCATION_BATCH]
+        sql = " ".join(_location_sql(loc) for loc in chunk)
+        result = psql(url, sql)
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip() or "source location write failed")
+
+
+def index_statement_items(items) -> dict[Any, dict[str, Any]]:
+    """Key statement rows by document, sheet and row. Coarser keys stay only when unique."""
+    indexed: dict[Any, dict[str, Any]] = {}
+    doc_row_hits: dict[tuple[str, Any], int] = {}
+    row_hits: dict[Any, int] = {}
+    for item in items:
+        rn = item.get("rn")
+        if rn is None:
+            continue
+        doc_id = item.get("doc_id")
+        sheet = item.get("sheet") or item.get("sheet_or_page")
+        if doc_id and sheet:
+            indexed[(str(doc_id), str(sheet), rn)] = item
+        if doc_id:
+            doc_row_hits[(str(doc_id), rn)] = doc_row_hits.get((str(doc_id), rn), 0) + 1
+        row_hits[rn] = row_hits.get(rn, 0) + 1
+    for item in items:
+        rn = item.get("rn")
+        if rn is None:
+            continue
+        doc_id = item.get("doc_id")
+        if doc_id and doc_row_hits.get((str(doc_id), rn)) == 1:
+            indexed[(str(doc_id), rn)] = item
+        if row_hits.get(rn) == 1:
+            indexed.setdefault(rn, item)
+    return indexed
+
+
+def _location_sql(loc: SourceLocation) -> str:
     steps = _steps(loc.transform_steps)
     bbox_sql = _bbox_sql(getattr(loc, "bbox", None))
-    sql = (
+    return (
         "INSERT INTO source_location ("
         "location_id, doc_id, sheet_or_page, cell_range, row_label_as_read, column_label_as_read, "
         "value_as_read, extraction_method, transform_steps, bbox"
@@ -924,9 +1515,10 @@ def _persist_location(loc: SourceLocation) -> None:
         f"{_sql(loc.extraction_method)}, {steps}, {bbox_sql}"
         ") ON CONFLICT (location_id) DO NOTHING;"
     )
-    result = psql(url, sql)
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or "source location write failed")
+
+
+def _persist_location(loc: SourceLocation) -> None:
+    persist_locations([loc])
 
 
 def _bbox_sql(bbox: list[float] | None) -> str:
@@ -937,10 +1529,16 @@ def _bbox_sql(bbox: list[float] | None) -> str:
 
 
 def _document_exists(url: str, doc_id: str) -> bool:
+    key = (url, doc_id)
+    cached = _DOC_EXISTS.get(key)
+    if cached is not None:
+        return cached
     from agetic_cdd_api.services_databook_migrate import psql
 
     result = psql(url, f"SELECT doc_id FROM document WHERE doc_id = {_sql(doc_id)}")
-    return result.returncode == 0 and doc_id in result.stdout
+    found = result.returncode == 0 and doc_id in result.stdout
+    _DOC_EXISTS[key] = found
+    return found
 
 
 def _steps(steps) -> str:
@@ -954,12 +1552,15 @@ def _sql(value: object) -> str:
 
 
 def _page_grids(page) -> list[list[list[Any]]]:
+    words = _word_grid(page)
     tables = [_table_grid(table) for table in page.find_tables().tables]
     tables = [grid for grid in tables if grid]
-    if tables:
-        return tables
-    grid = _word_grid(page)
-    return [grid] if grid else []
+    chosen = tables
+    if words and _period_header_count(words) >= _period_header_count(tables[0] if tables else []):
+        chosen = [words]
+    elif not chosen and words:
+        chosen = [words]
+    return [_align_year_columns(grid) for grid in chosen if grid]
 
 
 def _table_grid(table) -> list[list[Any]]:
@@ -1030,30 +1631,211 @@ def _blank(grid):
 
 def _parse_cell(text):
     cleaned = str(text).strip()
-    if not cleaned:
+    if not cleaned or cleaned in {"$", "£", "€", "-"}:
         return None
     if cleaned.startswith("#"):
         return cleaned
-    compact = cleaned.replace(",", "")
+    negative = cleaned.startswith("(") and cleaned.endswith(")")
+    compact = cleaned.strip("()").replace(",", "").replace("$", "").replace("£", "").replace("€", "").strip()
     if re.fullmatch(r"-?\d+", compact):
-        return int(compact)
+        value = int(compact)
+        return -value if negative else value
     if re.fullmatch(r"-?\d+\.\d+", compact):
-        return float(compact)
-    dated = _parse_date(cleaned)
+        value = float(compact)
+        return -value if negative else value
+    dated = _parse_date(cleaned) or _parse_date(cleaned.replace(" ", ""))
+    if dated is None:
+        compact_date = re.fullmatch(r"(\d{1,2})([A-Za-z]{3,9})(\d{4})", cleaned.replace(" ", ""))
+        if compact_date:
+            month = MONTHS.get(compact_date.group(2)[:3].lower())
+            if month:
+                dated = dt.datetime(int(compact_date.group(3)), month, int(compact_date.group(1)))
     return cleaned if dated is None else dated
 
 
+def _period_header_count(grid) -> int:
+    count = 0
+    for row in grid or []:
+        for cell in row:
+            if _as_datetime(cell) or parse_year_header(cell):
+                count += 1
+    return count
+
+
+def _align_year_columns(grid):
+    """Put each statement row's figures under the year headers when PDF columns drift."""
+    header_index = None
+    year_cols = []
+    for minimum in (2, 1):
+        for index, row in enumerate(grid[:12]):
+            found = [col for col, cell in enumerate(row) if parse_year_header(cell) or _full_date(cell)]
+            if len(found) >= minimum:
+                header_index = index
+                year_cols = found
+                break
+        if year_cols:
+            break
+    if not year_cols:
+        for index, row in enumerate(grid[:12]):
+            if any(_as_datetime(cell) and not _full_date(cell) for cell in row):
+                header_index = index
+                break
+        if header_index is not None:
+            year_cols = _figure_columns(grid, header_index)
+            if len(year_cols) > 1:
+                year_cols = [_primary_figure_column(grid, header_index)]
+    if header_index is None or not year_cols:
+        return grid
+    if not _columns_have_numbers(grid, header_index, year_cols):
+        figures = _figure_columns(grid, header_index)
+        if len(year_cols) == 1 and figures:
+            year_cols = [_primary_figure_column(grid, header_index)]
+        elif figures:
+            year_cols = figures
+    aligned = [list(row) for row in grid]
+    width = max(len(row) for row in aligned)
+    for row in aligned:
+        row.extend([None] * (width - len(row)))
+    for row in aligned[header_index + 1:]:
+        numbered = [
+            (col, cell)
+            for col, cell in enumerate(row)
+            if isinstance(cell, (int, float)) and not isinstance(cell, bool) and not parse_year_header(cell)
+        ]
+        numbers = [cell for _col, cell in numbered]
+        if not numbered or len(numbers) > len(year_cols):
+            continue
+        if len(year_cols) == 1 and len(numbers) != 1:
+            continue
+        label = next((cell for cell in row if isinstance(cell, str) and cell.strip()), None)
+        rebuilt = [None] * width
+        rebuilt[0] = label
+        if len(numbers) == len(year_cols):
+            for col, value in zip(year_cols, numbers):
+                rebuilt[col] = value
+        else:
+            unused = list(year_cols)
+            for col, value in numbered:
+                target = min(unused, key=lambda year_col: (abs(year_col - col), year_col))
+                unused.remove(target)
+                rebuilt[target] = value
+        row[:] = rebuilt
+    return aligned
+
+
+def _figure_columns(grid, header_index: int) -> list[int]:
+    columns: list[int] = []
+    for row in grid[header_index + 1:]:
+        for col, cell in enumerate(row):
+            if isinstance(cell, (int, float)) and not isinstance(cell, bool) and parse_year_header(cell) is None:
+                if col not in columns:
+                    columns.append(col)
+    return columns
+
+
+def _primary_figure_column(grid, header_index: int) -> int:
+    counts: dict[int, int] = {}
+    for row in grid[header_index + 1:]:
+        for col, cell in enumerate(row):
+            if isinstance(cell, (int, float)) and not isinstance(cell, bool) and parse_year_header(cell) is None:
+                counts[col] = counts.get(col, 0) + 1
+    if not counts:
+        return 1
+    return max(counts, key=lambda col: (counts[col], col))
+
+
+def _columns_have_numbers(grid, header_index: int, columns: list[int]) -> bool:
+    wanted = set(columns)
+    for row in grid[header_index + 1:]:
+        for col, cell in enumerate(row):
+            if col in wanted and isinstance(cell, (int, float)) and not isinstance(cell, bool) and parse_year_header(cell) is None:
+                return True
+    return False
+
+
+def _retarget_period_columns(rows, header_index, months):
+    """Move a title-row period onto the columns that actually hold the figures."""
+    if header_index is None or not months:
+        return months
+    period_cols = {_col_index(col) - 1 for col, _mend in months}
+    has_numbers = False
+    figure_counts: dict[int, int] = {}
+    for row in rows[header_index + 1:]:
+        for cell in row:
+            col = _col(cell)
+            if not col:
+                continue
+            index = _col_index(col) - 1
+            value = cell.value
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and parse_year_header(value) is None:
+                figure_counts[index] = figure_counts.get(index, 0) + 1
+                if index in period_cols:
+                    has_numbers = True
+    if has_numbers or not figure_counts:
+        return months
+    mend = months[0][1]
+    if len(months) == 1:
+        target = max(figure_counts, key=lambda col: (figure_counts[col], col))
+        return [(_letter(target), mend)]
+    ordered = sorted(figure_counts)
+    if len(ordered) == len(months):
+        return [(_letter(col), item[1]) for col, item in zip(ordered, months)]
+    return months
+
+
+def _full_date(value):
+    if isinstance(value, (dt.datetime, dt.date)):
+        return True
+    return isinstance(value, str) and _parse_date(value) is not None
+
+
+def _as_datetime(value):
+    if isinstance(value, dt.datetime):
+        return value
+    if isinstance(value, dt.date):
+        return dt.datetime(value.year, value.month, value.day)
+    if isinstance(value, str):
+        parsed = _parse_date(value)
+        if parsed:
+            return parsed
+        found = re.search(r"([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})", value)
+        if found:
+            return _parse_date(f"{found.group(1)} {found.group(2)} {found.group(3)}")
+        found = re.search(r"(\d{1,2})\s+([A-Za-z]{3,9}),?\s+(\d{4})", value)
+        if found:
+            return _parse_date(f"{found.group(1)} {found.group(2)} {found.group(3)}")
+    return None
+
+
+def _grid_labels(grid) -> list[str]:
+    labels = []
+    for row in grid or []:
+        label = next((str(cell).strip() for cell in row[:4] if isinstance(cell, str) and str(cell).strip()), None)
+        if label:
+            labels.append(label)
+    return labels
+
+
+def _grid_statement(grid, onto: Ontology) -> str | None:
+    return onto.detect_statement(_grid_labels(grid))
+
+
 def _parse_date(text: str):
-    parts = text.split()
+    cleaned = str(text or "").replace(",", " ")
+    parts = cleaned.split()
     if len(parts) == 3 and parts[0].isdigit() and parts[2].isdigit():
         month = MONTHS.get(parts[1][:3].lower())
         if month:
             return dt.datetime(int(parts[2]), month, int(parts[0]))
+    if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+        month = MONTHS.get(parts[0][:3].lower())
+        if month:
+            return dt.datetime(int(parts[2]), month, int(parts[1]))
     if len(parts) == 2 and parts[1].isdigit():
         month = MONTHS.get(parts[0][:3].lower())
         if month:
             return MONTH_END(dt.datetime(int(parts[1]), month, 1))
-    match = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", text)
+    match = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", str(text or "").strip())
     if match:
         return dt.datetime(int(match.group(1)), int(match.group(2)), int(match.group(3)))
     return None

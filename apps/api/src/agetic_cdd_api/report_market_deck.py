@@ -86,6 +86,20 @@ def _company(ctx: BuildContext) -> str:
     return ctx.deal_slug
 
 
+def _reporting_currency(ctx: BuildContext) -> str:
+    try:
+        from agetic_cdd_api.services_deal_profile import reporting_currency_for
+
+        code = reporting_currency_for(str(getattr(ctx, "deal_slug", "") or ""))
+        if code:
+            return str(code)
+    except Exception:
+        pass
+    profile = getattr(ctx, "profile", None)
+    currency = str(getattr(profile, "currency", "") or getattr(ctx, "currency", "") or "USD")
+    return currency or "USD"
+
+
 def _sector_display(ctx: BuildContext) -> str:
     if ctx.profile and ctx.profile.sector:
         return sector_label(resolve_sector(str(ctx.profile.sector)))
@@ -314,6 +328,20 @@ def _clean(
         slug = getattr(ctx, "deal_slug", None) if ctx is not None else None
         t = apply_pack_print_text(t, deal_slug=slug, sources=cite_sources)
         t = align_printed_market_size(t, ctx)
+        vol = {}
+        if ctx is not None:
+            agent = ctx.agent_outputs.get("market_volume_and_growth")
+            if isinstance(agent, dict):
+                vol = agent.get("spec") if isinstance(agent.get("spec"), dict) else {}
+        from agetic_cdd_api.services_pack_basis import (
+            align_historical_company_note,
+            name_unbacked_market_cagr,
+            strip_raw_object_text,
+        )
+
+        t = name_unbacked_market_cagr(t, vol)
+        t = align_historical_company_note(t, slug)
+        t = strip_raw_object_text(t)
     except Exception:
         pass
     from agetic_cdd_api.report_builder_base import polish_printed_insight
@@ -456,6 +484,7 @@ def _as_list(
                 or item.get("force")
                 or item.get("label")
                 or item.get("finding")
+                or item.get("value")
             )
             if text is not None:
                 extra = item.get("intensity") or item.get("detail") or item.get("trend")
@@ -463,6 +492,10 @@ def _as_list(
                 if extra is not None and len(body) < 100:
                     body = f"{body} ({extra})"
                 line = _clean(body, 320, sources=sources, ctx=ctx)
+        if line:
+            from agetic_cdd_api.services_pack_basis import strip_raw_object_text
+
+            line = strip_raw_object_text(line)
         if line and _deck_line_ok(line):
             out.append(line)
         if len(out) >= limit:
@@ -837,7 +870,7 @@ def _key_finding_cards(ctx: BuildContext) -> list[tuple[str, str]]:
             _as_list(_spec(strat).get("investment_drivers"), 4, sources=cite_srcs, ctx=ctx)
             or _findings(strat, 4, ctx=ctx)
         )
-        if _deck_line_ok(line)
+        if _deck_line_ok(line) and "CAGR not in the data room" not in line
     ]
     rationale = drivers[0] if drivers else f"Focus on high-growth {_sector_display(ctx)} with structural demand."
 
@@ -1225,6 +1258,18 @@ def _slide_trajectory(prs: Presentation, ctx: BuildContext, page: int, total: in
                 [r[0], compact_fy_series(r[1], closed_fy=closed_fy, history_only=True), r[3]]
                 for r in fin_rows
             ]
+            try:
+                from agetic_cdd_api.services_pack_basis import (
+                    fill_closed_year_revenue_row,
+                    fill_closed_year_yoy_row,
+                    label_pl_ebitda_rows,
+                )
+
+                table_rows = fill_closed_year_revenue_row(table_rows, ctx.deal_slug)
+                table_rows = fill_closed_year_yoy_row(table_rows, ctx.deal_slug)
+                table_rows = label_pl_ebitda_rows(table_rows, ctx.deal_slug)
+            except Exception:
+                pass
             _add_table(
                 slide,
                 Inches(0.45),
@@ -1425,8 +1470,16 @@ def _slide_competitors(prs: Presentation, ctx: BuildContext, page: int, total: i
             _plain_or_dash(c.get("nps")),
         ])
     if rows:
+        currency = _reporting_currency(ctx)
         _add_table(slide, Inches(0.35), Inches(1.2), Inches(12.6), Inches(4.2),
-                   ["Competitor", "Share", "Units (000s)", "Flagship INR", "Trend", "NPS"], rows)
+                   ["Competitor", "Share", "Units (000s)", f"Flagship {currency}", "Trend", "NPS"], rows)
+        missing_share = all(_share_pct(c.get("market_share_pct")) in {"—", "-", ""} for c in competitors[:8])
+        if missing_share:
+            _add_bullets(
+                slide, Inches(0.55), Inches(5.5), Inches(12.2), Inches(0.8),
+                ["Competitor shares are not stated in the loaded record. Provide a share schedule or third-party share extract."],
+                size=11,
+            )
     else:
         _add_bullets(slide, Inches(0.55), Inches(1.4), Inches(12), Inches(4.5),
                      _as_list(cspec.get("positioning_notes"), 6) or _findings(comp, 6) or ["Competitor set not populated."], size=13)
@@ -1549,7 +1602,15 @@ def _slide_diff_verdict(prs: Presentation, ctx: BuildContext, page: int, total: 
     bits = _as_list(sspec.get("strategy_notes"), 4) + _as_list(sspec.get("share_trends"), 3)
     bits += _as_list(sspec.get("wins"), 2) + _as_list(sspec.get("losses"), 2)
     bits += _as_list(_spec(diff).get("moat_signals"), 2) + _findings(growth, 2)
-    _add_bullets(slide, Inches(0.55), Inches(2.0), Inches(12.2), Inches(4.0), bits[:9] or _findings(share, 6) or ["—"], size=13)
+    share_stated = any(
+        c.get("market_share_pct") not in (None, "", "—")
+        for c in market_competitor_records(ctx)
+    )
+    if not share_stated:
+        bits.append(
+            "Closing market share is unassessed because competitor and company shares are not stated in the loaded record."
+        )
+    _add_bullets(slide, Inches(0.55), Inches(2.0), Inches(12.2), Inches(4.0), bits[:9] or _findings(share, 6) or ["Closing market share is unassessed because shares are not stated in the loaded record."], size=13)
     _chrome(slide, company=company, section="Competitive Landscape", page=page, total=total, part="03")
     _workflow_note(slide, [share, diff, growth])
 
@@ -1717,6 +1778,17 @@ def _slide_appendix(prs: Presentation, ctx: BuildContext, page: int, total: int)
                 bold=True,
                 color=_NAVY,
             )
+            table_rows = [
+                [row[0], compact_fy_series(row[1], max_chars=96), row[2], row[3]]
+                for row in fin_rows
+            ]
+            try:
+                from agetic_cdd_api.services_pack_basis import fill_closed_year_yoy_row, label_pl_ebitda_rows
+
+                table_rows = fill_closed_year_yoy_row(table_rows, ctx.deal_slug)
+                table_rows = label_pl_ebitda_rows(table_rows, ctx.deal_slug)
+            except Exception:
+                pass
             _add_table(
                 slide,
                 Inches(0.35),
@@ -1724,10 +1796,7 @@ def _slide_appendix(prs: Presentation, ctx: BuildContext, page: int, total: int)
                 Inches(12.6),
                 Inches(1.3),
                 ["Line", "FY values", "Unit", "Status"],
-                [
-                    [row[0], compact_fy_series(row[1], max_chars=96), row[2], row[3]]
-                    for row in fin_rows
-                ],
+                table_rows,
             )
             if footnote:
                 _add_textbox(

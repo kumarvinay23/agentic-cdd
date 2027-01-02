@@ -628,7 +628,7 @@ slides:
 - id: S011_value_chain
   'no': 11
   section: business
-  archetype: table_full
+  archetype: table_panel
   exhibit: banded_table
   gate: core
   provenance: blueprint
@@ -671,7 +671,8 @@ slides:
   exception:
   - E1-NOT-PROVIDED
   - E4-UNIT-MISMATCH
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: table
     type: table
@@ -679,10 +680,12 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
-  - name: takeaway
-    type: text
+  - name: right
+    type: bullets
+    head: Reasoning
     limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S012_business_model_flow
   'no': 12
   section: business
@@ -751,7 +754,7 @@ slides:
 - id: S013_business_model_comparison
   'no': 13
   section: business
-  archetype: table_full
+  archetype: table_panel
   exhibit: scorecard
   gate: conditional
   provenance: blueprint
@@ -790,7 +793,8 @@ slides:
   - R5
   exception:
   - E1-NOT-PROVIDED
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: table
     type: table
@@ -798,14 +802,16 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
-  - name: takeaway
-    type: text
+  - name: right
+    type: bullets
+    head: Reasoning
     limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S014_model_scorecard
   'no': 14
   section: business
-  archetype: table_full
+  archetype: table_panel
   exhibit: scorecard
   gate: research_gated
   provenance: blueprint
@@ -845,7 +851,8 @@ slides:
   exception:
   - E1-NOT-PROVIDED
   - E11-NO-PRIMARY
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: table
     type: table
@@ -853,10 +860,12 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
-  - name: takeaway
-    type: text
+  - name: right
+    type: bullets
+    head: Reasoning
     limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S015_barriers
   'no': 15
   section: business
@@ -1125,7 +1134,7 @@ slides:
 - id: S020_highlights_summary
   'no': 20
   section: highlights
-  archetype: numbered_rows
+  archetype: rows_panel
   exhibit: banded_table
   gate: derived
   provenance: blueprint
@@ -1162,7 +1171,8 @@ slides:
   - R5
   exception:
   - E1-NOT-PROVIDED
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: rows
     type: table
@@ -1170,6 +1180,12 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
+  - name: right
+    type: bullets
+    head: Reasoning
+    limits:
+      max_items: 6
+      max_chars_item: 170
 - id: S021_h1_market_size
   'no': 21
   section: highlights
@@ -1659,7 +1675,7 @@ slides:
 - id: S029_h4_differentiation
   'no': 29
   section: highlights
-  archetype: table_full
+  archetype: table_panel
   exhibit: scorecard
   gate: core
   provenance: blueprint
@@ -1701,7 +1717,8 @@ slides:
   - R5
   exception:
   - E1-NOT-PROVIDED
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: table
     type: table
@@ -1709,10 +1726,12 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
-  - name: takeaway
-    type: text
+  - name: right
+    type: bullets
+    head: Reasoning
     limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S030_h4_full_suite
   'no': 30
   section: highlights
@@ -1776,7 +1795,7 @@ slides:
 - id: S031_h5_growth_levers
   'no': 31
   section: highlights
-  archetype: numbered_rows
+  archetype: rows_panel
   exhibit: banded_table
   gate: core
   provenance: blueprint
@@ -1819,7 +1838,8 @@ slides:
   - R5
   exception:
   - E1-NOT-PROVIDED
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: rows
     type: table
@@ -1827,6 +1847,12 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
+  - name: right
+    type: bullets
+    head: Reasoning
+    limits:
+      max_items: 6
+      max_chars_item: 170
 - id: S032_div_market
   'no': 32
   section: market
@@ -1861,7 +1887,7 @@ slides:
 - id: S033_icp_mapping
   'no': 33
   section: market
-  archetype: table_full
+  archetype: table_panel
   exhibit: heat_grid
   gate: conditional
   provenance: blueprint
@@ -1901,7 +1927,8 @@ slides:
   - R5
   exception:
   - E1-NOT-PROVIDED
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: table
     type: table
@@ -1909,14 +1936,16 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
-  - name: takeaway
-    type: text
+  - name: right
+    type: bullets
+    head: Reasoning
     limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S034_market_definitions
   'no': 34
   section: market
-  archetype: table_full
+  archetype: table_panel
   exhibit: banded_table
   gate: core
   provenance: blueprint
@@ -1958,7 +1987,8 @@ slides:
   exception:
   - E1-NOT-PROVIDED
   - E4-UNIT-MISMATCH
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: table
     type: table
@@ -1966,10 +1996,12 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
-  - name: takeaway
-    type: text
+  - name: right
+    type: bullets
+    head: Reasoning
     limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S035_volume_narrowing
   'no': 35
   section: market
@@ -2276,7 +2308,7 @@ slides:
 - id: S040_growth_factors_overview
   'no': 40
   section: market
-  archetype: numbered_rows
+  archetype: rows_panel
   exhibit: banded_table
   gate: core
   provenance: blueprint
@@ -2320,7 +2352,8 @@ slides:
   - E1-NOT-PROVIDED
   - E3-CONFLICT
   - E4-UNIT-MISMATCH
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: rows
     type: table
@@ -2328,6 +2361,12 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
+  - name: right
+    type: bullets
+    head: Reasoning
+    limits:
+      max_items: 6
+      max_chars_item: 170
 - id: S041_gf1_demand
   'no': 41
   section: market
@@ -2634,7 +2673,7 @@ slides:
 - id: S046_sam_growth_build
   'no': 46
   section: market
-  archetype: table_chart
+  archetype: table_panel
   exhibit: walkup
   gate: conditional
   provenance: blueprint
@@ -2677,30 +2716,24 @@ slides:
   - E3-CONFLICT
   - E4-UNIT-MISMATCH
   heads:
-    left_head: Growth build by factor
-    right_head: SAM trajectory
+    right_head: Reasoning
   elements:
-  - name: left
+  - name: table
     type: table
-    head: Growth build by factor
     limits:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
   - name: right
-    type: chart
-    head: SAM trajectory
+    type: bullets
+    head: Reasoning
     limits:
-      max_series: 4
-      max_points: 12
-  - name: takeaway
-    type: text
-    limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S047_scenario_analysis
   'no': 47
   section: market
-  archetype: table_full
+  archetype: table_panel
   exhibit: scenario_table
   gate: conditional
   provenance: blueprint
@@ -2751,7 +2784,8 @@ slides:
   - E3-CONFLICT
   - E4-UNIT-MISMATCH
   - E6-SUITABILITY
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: table
     type: table
@@ -2759,10 +2793,12 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
-  - name: takeaway
-    type: text
+  - name: right
+    type: bullets
+    head: Reasoning
     limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S048_downturn_resilience
   'no': 48
   section: market
@@ -3102,7 +3138,7 @@ slides:
 - id: S054_decision_process
   'no': 54
   section: decisions
-  archetype: table_full
+  archetype: table_panel
   exhibit: heat_grid
   gate: conditional
   provenance: blueprint
@@ -3141,7 +3177,8 @@ slides:
   - R5
   exception:
   - E1-NOT-PROVIDED
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: table
     type: table
@@ -3149,14 +3186,16 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
-  - name: takeaway
-    type: text
+  - name: right
+    type: bullets
+    head: Reasoning
     limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S055_purchase_criteria
   'no': 55
   section: decisions
-  archetype: table_full
+  archetype: table_panel
   exhibit: scorecard
   gate: conditional
   provenance: blueprint
@@ -3195,7 +3234,8 @@ slides:
   - R5
   exception:
   - E1-NOT-PROVIDED
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: table
     type: table
@@ -3203,14 +3243,16 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
-  - name: takeaway
-    type: text
+  - name: right
+    type: bullets
+    head: Reasoning
     limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S056_vertical_needs
   'no': 56
   section: decisions
-  archetype: table_full
+  archetype: table_panel
   exhibit: heat_grid
   gate: research_gated
   provenance: blueprint
@@ -3250,7 +3292,8 @@ slides:
   exception:
   - E1-NOT-PROVIDED
   - E11-NO-PRIMARY
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: table
     type: table
@@ -3258,10 +3301,12 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
-  - name: takeaway
-    type: text
+  - name: right
+    type: bullets
+    head: Reasoning
     limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S057_switching_complexity
   'no': 57
   section: decisions
@@ -3412,7 +3457,7 @@ slides:
 - id: S060_competitor_archetypes
   'no': 60
   section: competition
-  archetype: table_full
+  archetype: table_panel
   exhibit: banded_table
   gate: core
   provenance: blueprint
@@ -3454,7 +3499,8 @@ slides:
   exception:
   - E1-NOT-PROVIDED
   - E3-CONFLICT
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: table
     type: table
@@ -3462,10 +3508,12 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
-  - name: takeaway
-    type: text
+  - name: right
+    type: bullets
+    head: Reasoning
     limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S061_positioning_map
   'no': 61
   section: competition
@@ -3533,7 +3581,7 @@ slides:
 - id: S062_criteria_vs_archetypes
   'no': 62
   section: competition
-  archetype: table_full
+  archetype: table_panel
   exhibit: scorecard
   gate: conditional
   provenance: blueprint
@@ -3574,7 +3622,8 @@ slides:
   exception:
   - E1-NOT-PROVIDED
   - E3-CONFLICT
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: table
     type: table
@@ -3582,14 +3631,16 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
-  - name: takeaway
-    type: text
+  - name: right
+    type: bullets
+    head: Reasoning
     limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S063_feature_benchmarking
   'no': 63
   section: competition
-  archetype: table_full
+  archetype: table_panel
   exhibit: heat_grid
   gate: conditional
   provenance: blueprint
@@ -3627,7 +3678,8 @@ slides:
   - R5
   exception:
   - E1-NOT-PROVIDED
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: table
     type: table
@@ -3635,10 +3687,12 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
-  - name: takeaway
-    type: text
+  - name: right
+    type: bullets
+    head: Reasoning
     limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S064_price_benchmarking
   'no': 64
   section: competition
@@ -4078,7 +4132,7 @@ slides:
 - id: S072_growth_levers_overview
   'no': 72
   section: growth
-  archetype: numbered_rows
+  archetype: rows_panel
   exhibit: banded_table
   gate: core
   provenance: blueprint
@@ -4119,7 +4173,8 @@ slides:
   - R5
   exception:
   - E1-NOT-PROVIDED
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: rows
     type: table
@@ -4127,6 +4182,12 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
+  - name: right
+    type: bullets
+    head: Reasoning
+    limits:
+      max_items: 6
+      max_chars_item: 170
 - id: S073_l1_new_customers
   'no': 73
   section: growth
@@ -4192,7 +4253,7 @@ slides:
 - id: S074_l1_right_to_win
   'no': 74
   section: growth
-  archetype: table_full
+  archetype: table_panel
   exhibit: scorecard
   gate: conditional
   provenance: blueprint
@@ -4232,7 +4293,8 @@ slides:
   - R5
   exception:
   - E1-NOT-PROVIDED
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: table
     type: table
@@ -4240,10 +4302,12 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
-  - name: takeaway
-    type: text
+  - name: right
+    type: bullets
+    head: Reasoning
     limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S075_l1_channel_expansion
   'no': 75
   section: growth
@@ -4304,7 +4368,7 @@ slides:
 - id: S076_l2_partner_whitespace
   'no': 76
   section: growth
-  archetype: table_full
+  archetype: table_panel
   exhibit: heat_grid
   gate: research_gated
   provenance: blueprint
@@ -4342,7 +4406,8 @@ slides:
   exception:
   - E1-NOT-PROVIDED
   - E11-NO-PRIMARY
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: table
     type: table
@@ -4350,10 +4415,12 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
-  - name: takeaway
-    type: text
+  - name: right
+    type: bullets
+    head: Reasoning
     limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S077_l2_partner_willingness
   'no': 77
   section: growth
@@ -4607,7 +4674,7 @@ slides:
 - id: S081_l5_adjacent_segments
   'no': 81
   section: growth
-  archetype: table_full
+  archetype: table_panel
   exhibit: scorecard
   gate: conditional
   provenance: blueprint
@@ -4649,7 +4716,8 @@ slides:
   exception:
   - E1-NOT-PROVIDED
   - E4-UNIT-MISMATCH
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: table
     type: table
@@ -4657,10 +4725,12 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
-  - name: takeaway
-    type: text
+  - name: right
+    type: bullets
+    head: Reasoning
     limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S082_l6_product_expansion
   'no': 82
   section: growth
@@ -4721,7 +4791,7 @@ slides:
 - id: S083_l7_ma
   'no': 83
   section: growth
-  archetype: table_full
+  archetype: table_panel
   exhibit: banded_table
   gate: conditional
   provenance: blueprint
@@ -4766,7 +4836,8 @@ slides:
   - E1-NOT-PROVIDED
   - E3-CONFLICT
   - E6-SUITABILITY
-  heads: {}
+  heads:
+    right_head: Reasoning
   elements:
   - name: table
     type: table
@@ -4774,10 +4845,12 @@ slides:
       max_rows: 9
       max_cols: 6
       max_chars_cell: 90
-  - name: takeaway
-    type: text
+  - name: right
+    type: bullets
+    head: Reasoning
     limits:
-      max_chars: 320
+      max_items: 6
+      max_chars_item: 170
 - id: S084_div_appx_partners
   'no': 84
   section: appx_partners

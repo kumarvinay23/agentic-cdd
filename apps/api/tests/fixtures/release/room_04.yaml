@@ -8,9 +8,13 @@ golden_facts:
 golden_insights:
   - id: cdd09-revenue
     schedule_id: CDD-09
-    figures: [240.0]
+    kind: [trend, cause]
+    figures:
+      - {value: 240.0, unit: CURRENCY, currency: GBP}
     source: databook FY revenue
   - id: fdd08-rent-share
     schedule_id: FDD-08
-    figures: [72.0]
+    kind: [comparison]
+    figures:
+      - {value: 72.0, unit: CURRENCY, currency: GBP}
     source: databook FY operating expenses

@@ -902,6 +902,8 @@ class RequestListItem(BaseModel):
     # Fix 5 — join to findings register when the request protects a finding.
     finding_id: str | None = None
     display_id: str | None = None
+    # RL-6 — the slide that raised this request, so the citation can land there.
+    slide_ref: str | None = None
 
 
 class RequestListDoc(BaseModel):
@@ -1263,6 +1265,8 @@ class SlideSpec(BaseModel):
     completeness_state: Literal["complete", "held", "blocked", "empty"] = "complete"
     completeness_detail: str = ""
     schedule_ids: list[str] = Field(default_factory=list)
+    # P5 — shorter titles the renderer may use when the lead title does not fit.
+    alternate_headlines: list[str] = Field(default_factory=list)
     # cover
     deal_name: str = ""
     engagement: str = "Financial due diligence"

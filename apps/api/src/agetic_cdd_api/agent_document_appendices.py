@@ -505,9 +505,44 @@ def _source_inventory(
     return rows[:100]
 
 
+def _filename_from_locator(locator: str) -> str:
+    text = str(locator or "").strip()
+    match = re.search(r"([^\\/:*?\"<>|\n]+\.(?:xlsx|xlsm|xls|pdf|pptx|docx|txt|csv|md))", text, re.I)
+    return match.group(1).strip() if match else ""
+
+
+def _reopen_source_text(deal: Deal | None, locator: str) -> str | None:
+    """Open the cited file and return its text. A pointer note is followed to the named file."""
+    if deal is None:
+        return None
+    name = _filename_from_locator(locator)
+    if not name:
+        return None
+    from agetic_cdd_api.services_document_readers import _document_text
+    from agetic_cdd_api.services_vdr import documents_dir
+
+    root = documents_dir(deal)
+    path = root / name
+    if not path.is_file():
+        matches = [item for item in root.iterdir() if item.is_file() and item.name.lower() == name.lower()]
+        path = matches[0] if matches else path
+    if not path.is_file():
+        return None
+    text, _method, _page = _document_text(path)
+    if path.suffix.lower() in {".txt", ".md"} and re.search(r"(?i)please see|see ", text or ""):
+        pointed = _filename_from_locator(text)
+        if pointed:
+            target = root / pointed
+            if target.is_file():
+                text, _method, _page = _document_text(target)
+    return text or None
+
+
 def _bidirectional_citation_check(
     claims: list[dict[str, str]],
     sources: list[dict[str, str]],
+    *,
+    deal: Deal | None = None,
 ) -> dict[str, Any]:
     from agetic_cdd_api.prompt_book import cite_reopen
 
@@ -522,14 +557,19 @@ def _bidirectional_citation_check(
             or any(locator.lower() in (s or "").lower() for s in source_locs)
             or locator.startswith("[")
         )
-        # Use locator names as pseudo source text when full text unavailable
+        reopened = _reopen_source_text(deal, locator) if accessible or locator else None
         check = cite_reopen(
             claim=claim,
-            source_text=locator if accessible else None,
-            source_accessible=accessible,
+            source_text=reopened if reopened else (locator if accessible else None),
+            source_accessible=bool(reopened) or accessible,
         )
-        # Soften: locator present in inventory → unverified (available, not reopened)
-        if check["status"] == "does_not_support" and accessible:
+        if reopened is None and check["status"] == "does_not_support" and accessible:
+            check = {
+                **check,
+                "status": "unverified",
+                "reason": "source listed but not reopened against claim text",
+            }
+        elif reopened is None and accessible and check["status"] == "supports":
             check = {
                 **check,
                 "status": "unverified",
@@ -993,6 +1033,7 @@ def _heuristic_appendices_spec(
     geography: str | None = None,
     deal_slots: dict[str, Any] | None = None,
     inventory: dict[str, Any] | None = None,
+    deal: Deal | None = None,
 ) -> dict[str, Any]:
     agents = prior_agents if isinstance(prior_agents, dict) else {}
     slots = deal_slots if isinstance(deal_slots, dict) else {}
@@ -1017,7 +1058,7 @@ def _heuristic_appendices_spec(
                         "source_agent": "runner",
                     }
                 )
-    citation = _bidirectional_citation_check(claims, source_inv)
+    citation = _bidirectional_citation_check(claims, source_inv, deal=deal)
     open_items = _consolidate_open_items(agents)
     avail_matrix = _availability_vs_verification(source_inv, citation)
 
@@ -1198,6 +1239,7 @@ def build_appendices_spec(
         geography=str(geography) if geography else None,
         deal_slots=slots,
         inventory=inv,
+        deal=deal,
     )
 
 

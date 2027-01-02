@@ -7,6 +7,7 @@ status. Spreadsheet errors are held. They are never stored as zero.
 
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ from agetic_cdd_api.services_fact_repository import Fact
 from agetic_cdd_api.services_ontology import load_ontology
 from agetic_cdd_api.services_statement_reader import SourceLocation, _loc
 
+logger = logging.getLogger(__name__)
 READER_MARK = "RL5"
 _ERROR = re.compile(r"#REF!|#N/A|#VALUE!|#DIV/0!|#NAME\?|#NULL!", re.I)
 _NUMBER = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
@@ -118,10 +120,13 @@ def read_typed_room(deal: Any, *, currency: str | None = None, as_at: str | None
     results: list[ReadResult] = []
     stored_facts = 0
     stored_records = 0
+    commercial: dict[str, Any] = {}
     for row in register_room(deal):
         path = root / str(row.get("file_name") or "")
         doc_type = str(row.get("doc_type") or "")
         if doc_type in _STATEMENT_TYPES and str(row.get("status") or "") == "READ" and int(row.get("facts_count") or 0) > 0:
+            continue
+        if str(row.get("status") or "") == "SKIPPED" and str(row.get("status_reason") or "") == "no text returned":
             continue
         if not path.is_file():
             result = ReadResult(
@@ -139,12 +144,20 @@ def read_typed_room(deal: Any, *, currency: str | None = None, as_at: str | None
     _refresh_facility_total(deal_id, currency=currency, as_at=as_at)
     _refresh_lease_total(deal_id, currency=currency, as_at=as_at)
     _prefer_complete_cap_table(deal, deal_id, currency=currency, as_at=as_at)
+    try:
+        from agetic_cdd_api.services_commercial_reader import read_commercial_room
+
+        commercial = read_commercial_room(deal, currency=currency, as_at=as_at)
+        stored_facts += int(commercial.get("facts") or 0)
+    except Exception as exc:  # noqa: BLE001 - commercial reads must not drop the typed result
+        commercial = {"error": " ".join(str(exc).split())[:240] or "commercial read failed"}
     return {
         "deal_id": deal_id,
         "documents": len(results),
         "facts": stored_facts,
         "records": stored_records,
         "statuses": {item.doc_id: item.status for item in results},
+        "commercial": commercial,
     }
 
 
@@ -153,20 +166,31 @@ def store_read_result(deal_id: str, row: dict[str, Any], result: ReadResult) -> 
     _release_reader_facts(deal_id, str(row.get("doc_id") or result.doc_id), str(row.get("file_name") or ""))
     ensure_reader_concepts(deal_id)
     stored = 0
+    dropped = 0
     for fact in result.facts:
         loc = result.locations.get(fact.source_location_ids[0]) if fact.source_location_ids else None
         if loc is None or not loc.cell_range:
+            dropped += 1
             continue
         if _save_fact(deal_id, fact, row, loc):
             stored += 1
-    for loc in result.locations.values():
-        try:
-            from agetic_cdd_api.services_statement_reader import _persist_location
+        else:
+            dropped += 1
+    try:
+        from agetic_cdd_api.services_statement_reader import persist_locations
 
-            _persist_location(loc)
-        except Exception:
-            pass
+        persist_locations(result.locations.values())
+    except Exception:
+        pass
     _replace_reader_records(deal_id, str(row.get("doc_id") or result.doc_id), result.records)
+    if dropped:
+        logger.warning(
+            "reader stored %s of %s facts for %s; %s dropped",
+            stored,
+            len(result.facts),
+            row.get("file_name") or result.doc_id,
+            dropped,
+        )
     return stored
 
 
@@ -240,8 +264,7 @@ def _read_lease(path: Path, row: dict[str, Any], *, currency: str, as_at: str) -
     facts = list(terms.get("facts") or [])
     lease_key = str(row.get("file_name") or doc_id)
     for fact in facts:
-        if fact.concept_id == "lease.rent_contractual":
-            fact.dimensions = {"lease": lease_key}
+        fact.dimensions = {**(fact.dimensions or {}), "lease": lease_key}
     locations = dict(terms.get("locations") or {})
     record = terms.get("record")
     records = [record] if record else []
@@ -274,6 +297,7 @@ def _read_debt(path: Path, row: dict[str, Any], *, currency: str, as_at: str) ->
         if sheets is None:
             return ReadResult(doc_id, doc_type, "FAILED", "workbook could not be opened")
         name_hints = ("loan id", "facility", "lender", "investor", "holder", "borrower")
+        parsed_by_sheet: list[tuple[str, list[dict[str, Any]]]] = []
         for sheet_name, rows in sheets:
             held.extend(_held_errors(sheet_name, rows))
             header_at, columns = _header_row(
@@ -281,16 +305,30 @@ def _read_debt(path: Path, row: dict[str, Any], *, currency: str, as_at: str) ->
                 ("loan id", "facility", "lender", "investor", "holder", "maturity", "end bal", "balance", "rate"),
             )
             parsed = []
+            report_date = _sheet_report_date(rows) or as_at
             if header_at is not None and _column(columns, name_hints) is not None and _balance_column(columns) is not None:
+                started = False
                 for offset, raw in enumerate(rows[header_at + 1 :], start=header_at + 2):
+                    name_col = _column(columns, name_hints)
+                    blank = name_col is None or name_col >= len(raw) or raw[name_col] in (None, "")
+                    if blank and started:
+                        break
                     facility = _facility_from_row(raw, columns, sheet_name, offset)
                     if facility is None:
                         continue
+                    if re.search(r"(?i)loan payable$", str(facility.get("name") or "")):
+                        continue
+                    facility["as_at"] = report_date
                     parsed.append(facility)
+                    started = True
             if not parsed:
                 one = _facility_from_schedule_sheet(rows, sheet_name, as_at)
                 if one is not None:
                     parsed.append(one)
+            parsed_by_sheet.append((sheet_name, parsed))
+        summary = [parsed for name, parsed in parsed_by_sheet if parsed and re.search(r"(?i)summary", name)]
+        chosen = summary or [parsed for _name, parsed in parsed_by_sheet]
+        for parsed in chosen:
             facilities.extend(parsed)
     facilities = _dedupe_facilities(facilities)
     if not facilities:
@@ -305,7 +343,8 @@ def _read_debt(path: Path, row: dict[str, Any], *, currency: str, as_at: str) ->
     total = 0.0
     total_loc = None
     for index, facility in enumerate(facilities, start=1):
-        balance = facility.get("balance")
+        balance = facility.get("reconciled_balance") if facility.get("exception") and facility.get("reconciled_balance") is not None else facility.get("balance")
+        as_at_facility = str(facility.get("as_at") or as_at)
         loc_id = _loc(
             locations,
             doc_id,
@@ -323,7 +362,7 @@ def _read_debt(path: Path, row: dict[str, Any], *, currency: str, as_at: str) ->
                     "debt.balance",
                     float(balance),
                     "CURRENCY",
-                    as_at,
+                    as_at_facility,
                     doc_id,
                     loc_id,
                     currency,
@@ -332,6 +371,31 @@ def _read_debt(path: Path, row: dict[str, Any], *, currency: str, as_at: str) ->
             )
             total += float(balance)
             total_loc = loc_id
+        portion = facility.get("current_portion")
+        if portion is not None:
+            portion_loc = _loc(
+                locations,
+                doc_id,
+                str(facility.get("sheet") or ""),
+                str(facility.get("cell") or f"A{index}"),
+                str(facility.get("name") or "facility"),
+                "principal due within a year",
+                str(portion),
+                steps=["document_reader", doc_type, "current portion"],
+                method="WORKBOOK",
+            )
+            facts.append(
+                _fact(
+                    "debt.maturity_amount",
+                    float(portion),
+                    "CURRENCY",
+                    as_at,
+                    doc_id,
+                    portion_loc,
+                    currency,
+                    dimensions={"facility": _facility_key(facility.get("facility_id") or index)},
+                )
+            )
         if facility.get("rate") is not None:
             rate_loc = _loc(
                 locations,
@@ -592,6 +656,62 @@ def _read_pointer(path: Path, row: dict[str, Any], *, currency: str, as_at: str)
         },
     }
     return ReadResult(doc_id, "POINTER_NOTE", "READ", None, [], {}, [record])
+
+
+def _read_commercial(path: Path, row: dict[str, Any], *, currency: str, as_at: str) -> ReadResult:
+    """Spreadsheet commercial evidence. Other formats keep the generic or contract reader."""
+    if path.suffix.lower() in {".xlsx", ".xlsm"}:
+        from agetic_cdd_api.services_commercial_reader import read_commercial_workbook
+
+        return read_commercial_workbook(path, row, currency=currency, as_at=as_at)
+    if str(row.get("doc_type") or "") in {"CONTRACT_CUSTOMER", "CONTRACT_SUPPLIER", "CONTRACT_GRANT", "DEAL_SPA"}:
+        return _read_contract(path, row, currency=currency, as_at=as_at)
+    return _read_generic(path, row, currency=currency, as_at=as_at)
+
+
+def _read_cim(path: Path, row: dict[str, Any], *, currency: str, as_at: str) -> ReadResult:
+    """Store a claimed saving printed in the CIM, when the page states one."""
+    doc_id = str(row.get("doc_id") or "")
+    doc_type = str(row.get("doc_type") or "CIM")
+    text, method, page = _document_text(path)
+    if not text:
+        return ReadResult(doc_id, doc_type, "FAILED", "CIM could not be read")
+    match = re.search(
+        r"(?i)(?:in-?source|claimed saving|cost saving|subcontract margin)[^\n$]{0,80}\$?\s*(\d+(?:\.\d+)?)\s*([mMkK])?",
+        text,
+    )
+    if match is None:
+        return _read_generic(path, row, currency=currency, as_at=as_at)
+    amount = float(match.group(1))
+    scale = {"k": 1_000, "m": 1_000_000}.get((match.group(2) or "").lower(), 1)
+    locations: dict[str, SourceLocation] = {}
+    loc_id = _loc(
+        locations,
+        doc_id,
+        f"slide {page or 1}",
+        "text",
+        "claimed saving",
+        "claimed saving",
+        match.group(0)[:80],
+        method=method or "OFFICE",
+    )
+    fact = Fact(
+        "deal.claimed_saving",
+        amount * scale,
+        "CURRENCY",
+        "POINT",
+        None,
+        as_at,
+        0,
+        "ACTUAL",
+        {},
+        doc_id,
+        "B",
+        [loc_id],
+        status="SELECTED",
+        currency=currency,
+    )
+    return ReadResult(doc_id, doc_type, "READ", None, [fact], locations, [])
 
 
 def _read_generic(path: Path, row: dict[str, Any], *, currency: str, as_at: str) -> ReadResult:
@@ -954,10 +1074,13 @@ def _facility_from_schedule_sheet(rows: list[tuple[Any, ...]], sheet: str, as_at
         return None
     bal_col = _column(columns, ("end bal", "ending balance"))
     date_col = _column(columns, ("date",))
+    princ_col = _column(columns, ("princ", "principal"))
     if bal_col is None:
         return None
     chosen = None
     chosen_row = header_at + 1
+    current_portion = 0.0
+    horizon = _plus_one_year(as_at)
     for offset, raw in enumerate(rows[header_at + 1 :], start=header_at + 2):
         if bal_col >= len(raw):
             continue
@@ -967,14 +1090,22 @@ def _facility_from_schedule_sheet(rows: list[tuple[Any, ...]], sheet: str, as_at
         stamp = _date_text(raw[date_col]) if date_col is not None and date_col < len(raw) else None
         if stamp is None:
             stamp = next((_date_text(cell) for cell in raw if isinstance(cell, (datetime, date))), None)
-        if stamp is None or stamp > as_at:
+        if stamp is None:
             continue
-        if value < 0:
+        if stamp <= as_at:
+            if value < 0:
+                continue
+            chosen = 0.0 if abs(value) < 0.01 else value
+            chosen_row = offset
             continue
-        chosen = 0.0 if abs(value) < 0.01 else value
-        chosen_row = offset
+        if horizon and stamp <= horizon and princ_col is not None and princ_col < len(raw):
+            principal = _number(raw[princ_col])
+            if principal is not None and principal > 0:
+                current_portion += principal
     if chosen is None:
         return None
+    if maturity and horizon and maturity <= horizon:
+        current_portion = chosen
     return {
         "facility_id": name,
         "name": name,
@@ -986,6 +1117,7 @@ def _facility_from_schedule_sheet(rows: list[tuple[Any, ...]], sheet: str, as_at
         "rate": rate,
         "rate_cell": None,
         "balance": chosen,
+        "current_portion": current_portion,
         "reconciled_balance": None,
         "exception": None,
         "sheet": sheet,
@@ -1187,15 +1319,34 @@ def _workbook_sheets(path: Path) -> list[tuple[str, list[tuple[Any, ...]]]] | No
     return sheets
 
 
-def _held_errors(sheet: str, rows: list[tuple[Any, ...]]) -> list[dict[str, Any]]:
-    count = 0
-    for raw in rows:
+def _sheet_report_date(rows: list[tuple[Any, ...]]) -> str | None:
+    """The report date printed above a facility table, if the sheet carries one."""
+    for raw in rows[:8]:
         for cell in raw:
+            if isinstance(cell, datetime):
+                return cell.date().isoformat()
+            if isinstance(cell, date):
+                return cell.isoformat()
+            text = str(cell or "")
+            found = re.search(r"(20\d{2}-\d{2}-\d{2})", text)
+            if found:
+                return found.group(1)
+    return None
+
+
+def _held_errors(sheet: str, rows: list[tuple[Any, ...]]) -> list[dict[str, Any]]:
+    """Count spreadsheet errors in each column, not as one sheet total."""
+    header = next((raw for raw in rows if any(cell not in (None, "") for cell in raw)), ())
+    counts: dict[int, int] = {}
+    for raw in rows:
+        for index, cell in enumerate(raw):
             if isinstance(cell, str) and _ERROR.search(cell):
-                count += 1
-    if not count:
-        return []
-    return [{"sheet": sheet, "count": count, "held": True}]
+                counts[index] = counts.get(index, 0) + 1
+    held = []
+    for index, count in sorted(counts.items()):
+        label = header[index] if index < len(header) and header[index] not in (None, "") else f"column {index + 1}"
+        held.append({"sheet": sheet, "column": str(label), "count": count, "held": True})
+    return held
 
 
 def _document_text(path: Path) -> tuple[str, str, int | None]:
@@ -1316,13 +1467,14 @@ def _save_fact(deal_id: str, fact: Fact, row: dict[str, Any], loc: SourceLocatio
     )
     prepared["mapping"] = {**(prepared.get("mapping") or {}), "reader": READER_MARK}
     try:
-        save_fact(prepared)
-    except (ValueError, RuntimeError):
-        return False
-    try:
         _persist_location(loc)
     except Exception:
-        return True
+        pass
+    try:
+        save_fact(prepared)
+    except (ValueError, RuntimeError) as exc:
+        logger.warning("reader fact not stored for %s: %s", fact.concept_id, exc)
+        return False
     return True
 
 
@@ -1435,7 +1587,7 @@ def _prefer_complete_cap_table(deal: Any, deal_id: str, *, currency: str, as_at:
 
 
 def _release_reader_concepts(deal_id: str, concepts: tuple[str, ...]) -> None:
-    from agetic_cdd_api.services_fact_repository import _MEMORY
+    from agetic_cdd_api.services_fact_repository import _MEMORY, _forget
     from agetic_cdd_api.settings import settings
 
     wanted = set(concepts)
@@ -1445,7 +1597,7 @@ def _release_reader_concepts(deal_id: str, concepts: tuple[str, ...]) -> None:
             and str(fact.get("concept_id") or "") in wanted
             and str((fact.get("mapping") or {}).get("reader") or "") == READER_MARK
         ):
-            _MEMORY.pop(fact_id, None)
+            _forget(fact_id)
     url = settings.databook_database_url.strip()
     if not url or not deal_id or not concepts:
         return
@@ -1486,6 +1638,8 @@ def _refresh_lease_total(deal_id: str, *, currency: str, as_at: str) -> None:
     locs = list(sample.get("source_location_ids") or [])
     if not locs:
         return
+    from agetic_cdd_api.services_fact_repository import _forget
+
     for fact_id, row in list(_MEMORY.items()):
         if (
             str(row.get("deal_id")) == deal_id
@@ -1493,7 +1647,7 @@ def _refresh_lease_total(deal_id: str, *, currency: str, as_at: str) -> None:
             and not row.get("dimensions")
             and str((row.get("mapping") or {}).get("reader") or "") == READER_MARK
         ):
-            _MEMORY.pop(fact_id, None)
+            _forget(fact_id)
     url = settings.databook_database_url.strip()
     if url:
         from agetic_cdd_api.services_databook_migrate import psql
@@ -1519,6 +1673,7 @@ def _refresh_lease_total(deal_id: str, *, currency: str, as_at: str) -> None:
     prepared = _row_from_fact(fact, deal_id, file_name="lease-total", loc=None)
     prepared["mapping"] = {"reader": READER_MARK, "file_name": "lease-total"}
     prepared["source_location_ids"] = locs
+    prepared["dimensions"] = {}
     try:
         save_fact(prepared)
     except (ValueError, RuntimeError):
@@ -1542,8 +1697,14 @@ def _refresh_facility_total(deal_id: str, *, currency: str, as_at: str) -> None:
     ]
     if not rows:
         return
-    latest = max(str(row.get("period_end") or "") for row in rows)
-    current = [row for row in rows if str(row.get("period_end") or "") == latest]
+    summary_rows = [
+        row
+        for row in rows
+        if "summary" in str((row.get("mapping") or {}).get("sheet") or (row.get("mapping") or {}).get("sheet_or_page") or "").lower()
+    ]
+    population = summary_rows or rows
+    latest = max(str(row.get("period_end") or "") for row in population)
+    current = [row for row in population if str(row.get("period_end") or "") == latest]
     workbook_rows = [
         row
         for row in current
@@ -1571,16 +1732,19 @@ def _refresh_facility_total(deal_id: str, *, currency: str, as_at: str) -> None:
     locs = list(sample.get("source_location_ids") or [])
     if not locs:
         return
-    from agetic_cdd_api.services_fact_repository import _MEMORY
+    from agetic_cdd_api.services_fact_repository import _MEMORY, _forget
 
     for fact_id, row in list(_MEMORY.items()):
         if (
             str(row.get("deal_id")) == deal_id
             and str(row.get("concept_id")) == "debt.balance"
-            and not row.get("dimensions")
             and str((row.get("mapping") or {}).get("reader") or "") == READER_MARK
+            and (
+                not row.get("dimensions")
+                or str((row.get("dimensions") or {}).get("balance_source") or "") in {"BOOK", "SCHEDULE"}
+            )
         ):
-            _MEMORY.pop(fact_id, None)
+            _forget(fact_id)
     url = settings.databook_database_url.strip()
     if url:
         from agetic_cdd_api.services_databook_migrate import psql
@@ -1588,8 +1752,9 @@ def _refresh_facility_total(deal_id: str, *, currency: str, as_at: str) -> None:
         psql(
             url,
             "DELETE FROM fact WHERE deal_id = "
-            f"{_sql(deal_id)} AND concept_id = 'debt.balance' AND dimensions = '{{}}'::jsonb "
-            f"AND mapping->>'reader' = '{READER_MARK}';",
+            f"{_sql(deal_id)} AND concept_id = 'debt.balance' "
+            f"AND mapping->>'reader' = '{READER_MARK}' "
+            "AND (dimensions = '{}'::jsonb OR dimensions->>'balance_source' IN ('BOOK', 'SCHEDULE'));",
         )
     fact = _fact(
         "debt.balance",
@@ -1600,13 +1765,69 @@ def _refresh_facility_total(deal_id: str, *, currency: str, as_at: str) -> None:
         str(locs[0]),
         currency,
     )
+    schedule_total = sum(float(row.get("value") or 0) for row in by_facility.values())
+    book_total, book_locs, book_ids = _book_borrowings_total(deal_id)
     prepared = _row_from_fact(fact, deal_id, file_name=str((sample.get("mapping") or {}).get("file_name") or ""), loc=None)
     prepared["mapping"] = {**(sample.get("mapping") or {}), "reader": READER_MARK, "file_name": "facility-total"}
     prepared["source_location_ids"] = locs
+    prepared["dimensions"] = {"balance_source": "SCHEDULE"}
     try:
         save_fact(prepared)
     except (ValueError, RuntimeError):
         return
+    plain = dict(prepared)
+    plain["fact_id"] = None
+    plain.pop("fact_id", None)
+    plain["dimensions"] = {}
+    try:
+        save_fact(plain)
+    except (ValueError, RuntimeError):
+        pass
+    if book_total is None:
+        return
+    book = _fact(
+        "debt.balance",
+        book_total,
+        "CURRENCY",
+        latest or as_at,
+        str(sample.get("doc_id") or ""),
+        str((book_locs or locs)[0]),
+        currency,
+    )
+    book_row = _row_from_fact(book, deal_id, file_name="facility-book", loc=None)
+    book_row["dimensions"] = {"balance_source": "BOOK"}
+    book_row["status"] = "DERIVED"
+    book_row["derived_from"] = book_ids or [str(sample.get("fact_id"))]
+    book_row["formula"] = "balance-sheet borrowings used as the book facility total"
+    book_row["mapping"] = {"reader": READER_MARK, "file_name": "facility-book", "tied": abs(book_total - schedule_total) <= max(1.0, 0.0001 * abs(book_total))}
+    book_row["source_location_ids"] = book_locs or locs
+    try:
+        save_fact(book_row)
+    except (ValueError, RuntimeError):
+        return
+
+
+def _book_borrowings_total(deal_id: str) -> tuple[float | None, list[str], list[str]]:
+    from agetic_cdd_api.services_comparisons import comparison_facts
+
+    rows = [
+        row for row in comparison_facts(deal_id)
+        if str(row.get("concept_id") or "") in {"fin.bs.borrowings_current", "fin.bs.borrowings_non_current"}
+        and row.get("value") is not None
+        and str(row.get("status") or "") in {"SELECTED", "DERIVED"}
+        and not row.get("dimensions")
+    ]
+    if not rows:
+        return None, [], []
+    latest = max(str(row.get("period_end") or "") for row in rows)
+    current = [row for row in rows if str(row.get("period_end") or "") == latest]
+    by_concept: dict[str, dict[str, Any]] = {}
+    for row in current:
+        by_concept[str(row.get("concept_id"))] = row
+    total = sum(float(row.get("value") or 0) for row in by_concept.values())
+    locs = [loc for row in by_concept.values() for loc in (row.get("source_location_ids") or [])]
+    ids = [str(row.get("fact_id")) for row in by_concept.values() if row.get("fact_id")]
+    return total, locs, ids
 
 
 _READER_OWNED = (
@@ -1639,12 +1860,12 @@ def _release_unmarked_reader_concepts(deal_id: str) -> None:
 
 def _release_all_reader_facts(deal_id: str) -> None:
     """Drop every fact this reader wrote for the deal so a re-read can replace them."""
-    from agetic_cdd_api.services_fact_repository import _MEMORY
+    from agetic_cdd_api.services_fact_repository import _MEMORY, _forget
     from agetic_cdd_api.settings import settings
 
     for fact_id, fact in list(_MEMORY.items()):
         if str(fact.get("deal_id")) == deal_id and str((fact.get("mapping") or {}).get("reader") or "") == READER_MARK:
-            _MEMORY.pop(fact_id, None)
+            _forget(fact_id)
     url = settings.databook_database_url.strip()
     if not url or not deal_id:
         return
@@ -1658,7 +1879,7 @@ def _release_all_reader_facts(deal_id: str) -> None:
 
 
 def _release_reader_facts(deal_id: str, doc_id: str, file_name: str = "") -> None:
-    from agetic_cdd_api.services_fact_repository import _MEMORY
+    from agetic_cdd_api.services_fact_repository import _MEMORY, _forget
     from agetic_cdd_api.settings import settings
 
     stale = [
@@ -1672,7 +1893,7 @@ def _release_reader_facts(deal_id: str, doc_id: str, file_name: str = "") -> Non
         )
     ]
     for fact_id in stale:
-        _MEMORY.pop(fact_id, None)
+        _forget(fact_id)
     url = settings.databook_database_url.strip()
     if not url or not deal_id or not (doc_id or file_name):
         return
@@ -1734,6 +1955,17 @@ def _number(value: Any) -> float | None:
     return number
 
 
+def _plus_one_year(as_at: str) -> str | None:
+    try:
+        stamp = date.fromisoformat(str(as_at)[:10])
+    except ValueError:
+        return None
+    try:
+        return stamp.replace(year=stamp.year + 1).isoformat()
+    except ValueError:
+        return stamp.replace(year=stamp.year + 1, day=28).isoformat()
+
+
 def _date_text(value: Any) -> str | None:
     if isinstance(value, datetime):
         return value.date().isoformat()
@@ -1789,6 +2021,21 @@ def _register_readers() -> None:
     for doc_type in ("CONTRACT_CUSTOMER", "CONTRACT_SUPPLIER", "CONTRACT_GRANT", "DEAL_SPA"):
         _READERS[doc_type] = _read_contract
     _READERS["POINTER_NOTE"] = _read_pointer
+    for doc_type in (
+        "KPI_SYSTEM_EXTRACT",
+        "KPI_CUSTOMER_LIST",
+        "KPI_MGMT_REPORT",
+        "HR_PAYROLL_EXTRACT",
+        "MKT_SIZING_MODEL",
+        "MKT_THIRD_PARTY_REPORT",
+        "MKT_PUBLIC_DATA",
+        "MKT_SURVEY_DATA",
+        "FIN_INVESTOR_WORKBOOK",
+        "FIN_BUDGET",
+        "FIN_MGMT_MODEL",
+    ):
+        _READERS[doc_type] = _read_commercial
+    _READERS["CIM"] = _read_cim
 
 
 _register_readers()

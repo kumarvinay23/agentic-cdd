@@ -272,3 +272,195 @@ def _fill_from_release(
             source=source,
             basis=str(getattr(getattr(cell, "source_basis", None), "value", None) or "release"),
         )
+
+
+_QOE_MARK = "qoe_writeback"
+
+
+def write_qoe_to_databook(doc) -> dict[str, int]:
+    """Write QoE adjustments, sensitivities and diligence EBITDA back to the databook."""
+    if getattr(doc, "worked_example", False):
+        return {"written": 0}
+    from agetic_cdd_api.services_comparisons import comparison_facts
+    from agetic_cdd_api.services_fact_repository import save_fact
+    from agetic_cdd_api.services_fdd_qoe import _management_amount, _scale_factor
+    from agetic_cdd_api.services_insights import store_materiality
+    from agetic_cdd_api.services_published_pages import _deal_id
+    from agetic_cdd_api.settings import settings
+
+    deal_id = _deal_id(str(doc.deal_slug)) or str(doc.deal_slug)
+    factor = _scale_factor(getattr(doc, "scale", None))
+    rows = comparison_facts(deal_id)
+    period = _qoe_period(rows, deal_slug=str(doc.deal_slug))
+    if period is None:
+        return {"written": 0}
+    _release_qoe_facts(deal_id)
+    written = 0
+    currency = str(getattr(doc, "currency", None) or period.get("currency") or "USD")
+    for row in getattr(doc, "register_rows", []) or []:
+        amount = row.diligence_amount if row.diligence_amount is not None else row.amount
+        if amount is None or row.treatment in {"reject", "pending"}:
+            continue
+        source_ids = [str(item) for item in (row.source_fact_ids or []) if item]
+        derived = source_ids or [str(period["fact_id"])]
+        locations = _locations_for(rows, derived) or list(period.get("source_location_ids") or [])
+        if not locations:
+            derived = [str(period["fact_id"])]
+            locations = list(period.get("source_location_ids") or [])
+        if _save_derived(
+            deal_id,
+            "qoe.adjustment_amount",
+            float(amount) * factor,
+            period,
+            currency,
+            {"adjustment": str(row.adjustment_id), "view": "DILIGENCE"},
+            derived,
+            locations,
+            "QoE adjustment written back from the FDD run",
+        ):
+            written += 1
+        management_amount = _management_amount(row)
+        if row.treatment not in {"sensitivity", "pro_forma"} and management_amount:
+            if _save_derived(
+                deal_id,
+                "qoe.adjustment_amount",
+                float(management_amount) * factor,
+                period,
+                currency,
+                {"adjustment": str(row.adjustment_id), "view": "MANAGEMENT"},
+                derived,
+                locations,
+                "Management QoE adjustment written back from the FDD run",
+            ):
+                written += 1
+    for item in getattr(doc, "sensitivities", []) or []:
+        derived = [str(period["fact_id"])]
+        if _save_derived(
+            deal_id,
+            "qoe.sensitivity_amount",
+            float(item.amount) * factor,
+            period,
+            currency,
+            {"sensitivity": str(item.sensitivity_id)},
+            derived,
+            _locations_for(rows, derived) or list(period.get("source_location_ids") or []),
+            "QoE sensitivity written back from the FDD run",
+        ):
+            written += 1
+    adj = getattr(doc, "adjusted_ebitda_diligence", None)
+    if adj is not None:
+        derived = [str(period["fact_id"])]
+        if _save_derived(
+            deal_id,
+            "fin.pl.ebitda",
+            float(adj) * factor,
+            period,
+            currency,
+            {"view": "DILIGENCE"},
+            derived,
+            _locations_for(rows, derived) or list(period.get("source_location_ids") or []),
+            "Diligence adjusted EBITDA written back from the FDD run",
+        ):
+            written += 1
+    revenue = None
+    baseline = (getattr(doc, "baseline", None) or [None])[0]
+    if baseline is not None and getattr(baseline, "revenue", None) is not None:
+        revenue = float(baseline.revenue) * factor
+    store_materiality(
+        deal_id,
+        adj_ebitda=None if adj is None else float(adj) * factor,
+        revenue=revenue,
+    )
+    return {"written": written, "deal_id": deal_id}
+
+
+def _qoe_period(rows: list[dict], deal_slug: str | None = None) -> dict | None:
+    """Closed-year actual P&L period for QoE write-back. Plan years stay out."""
+    usable = [
+        row for row in rows
+        if row.get("concept_id") in {"fin.pl.ebitda", "fin.pl.revenue"}
+        and row.get("status") in {"SELECTED", "DERIVED"}
+        and row.get("period_type") in {"FY", "LTM"}
+        and row.get("value") is not None
+        and str(row.get("basis") or "ACTUAL") in {"ACTUAL", "ADJUSTED"}
+    ]
+    if not usable:
+        return None
+    closed_fy = None
+    if deal_slug:
+        try:
+            from agetic_cdd_api.services_cdd_databook import deal_history_cutoff
+
+            _, closed_fy = deal_history_cutoff(deal_slug)
+        except Exception:
+            closed_fy = None
+    if closed_fy is not None:
+        closed = [
+            row for row in usable
+            if row.get("period_type") == "FY" and str(row.get("period_end") or "")[:4] == str(int(closed_fy))
+        ]
+        if closed:
+            usable = closed
+    else:
+        actual_fy = [
+            row for row in usable
+            if row.get("period_type") == "FY" and str(row.get("basis") or "") == "ACTUAL"
+        ]
+        if actual_fy:
+            usable = actual_fy
+    return max(usable, key=lambda row: (str(row.get("period_end") or ""), row.get("period_type") == "FY"))
+
+
+def _locations_for(rows: list[dict], fact_ids: list[str]) -> list[str]:
+    by_id = {str(row.get("fact_id")): row for row in rows}
+    found = []
+    for fact_id in fact_ids:
+        for loc in (by_id.get(fact_id) or {}).get("source_location_ids") or []:
+            if loc not in found:
+                found.append(loc)
+    return found
+
+
+def _save_derived(deal_id, concept, value, period, currency, dimensions, derived, locations, formula) -> bool:
+    from agetic_cdd_api.services_fact_repository import save_fact
+
+    row = {
+        "deal_id": deal_id,
+        "concept_id": concept,
+        "value": value,
+        "unit_type": "CURRENCY",
+        "currency": currency,
+        "period_type": period.get("period_type") or "FY",
+        "period_start": period.get("period_start"),
+        "period_end": period.get("period_end"),
+        "months_covered": period.get("months_covered") or (12 if period.get("period_type") == "FY" else period.get("months_covered")),
+        "basis": "ADJUSTED" if concept.startswith("qoe.") or dimensions.get("view") == "DILIGENCE" else "ACTUAL",
+        "dimensions": dimensions,
+        "status": "DERIVED",
+        "evidence_tier": "B",
+        "source_location_ids": locations,
+        "derived_from": derived,
+        "formula": formula,
+        "mapping": {"source": _QOE_MARK},
+    }
+    try:
+        save_fact(row)
+        return True
+    except (ValueError, RuntimeError):
+        return False
+
+
+def _release_qoe_facts(deal_id: str) -> None:
+    from agetic_cdd_api.services_fact_repository import _MEMORY, _forget
+    from agetic_cdd_api.settings import settings
+
+    for fact_id, row in list(_MEMORY.items()):
+        if str(row.get("deal_id")) == deal_id and str((row.get("mapping") or {}).get("source") or "") == _QOE_MARK:
+            _forget(fact_id)
+    url = settings.databook_database_url.strip()
+    if not url:
+        return
+    from agetic_cdd_api.services_databook_migrate import psql
+
+    quoted = "'" + deal_id.replace("'", "''") + "'"
+    psql(url, f"DELETE FROM fact WHERE deal_id = {quoted} AND mapping->>'source' = '{_QOE_MARK}';")

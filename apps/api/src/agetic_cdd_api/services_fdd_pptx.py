@@ -186,14 +186,23 @@ def _chrome_header(slide, spec: SlideSpec, chrome: PptxChrome) -> None:
         align=PP_ALIGN.RIGHT,
     )
     if spec.headline:
-        _add_textbox(
+        headline = spec.headline
+        size, fits = _fit_pt(headline, _CONTENT_W, Inches(0.80), 18, 12, bold=True)
+        if not fits:
+            for alternate in spec.alternate_headlines or []:
+                alt_size, alt_fits = _fit_pt(alternate, _CONTENT_W, Inches(0.80), 18, 12, bold=True)
+                if alt_fits or len(alternate) < len(headline):
+                    headline, size, fits = alternate, alt_size, alt_fits
+                    if alt_fits:
+                        break
+        box = _add_textbox(
             slide,
             _MARGIN_L,
             _HEADLINE_TOP,
             _CONTENT_W,
             Inches(0.80),
-            spec.headline,
-            size_pt=_fit_pt(spec.headline, _CONTENT_W, Inches(0.80), 18, 12, bold=True)[0],
+            headline,
+            size_pt=size,
             bold=True,
             color=_COLOR_NAVY,
         )
@@ -385,6 +394,21 @@ def _paragraphs(spec: SlideSpec, lines: Sequence[str]) -> list[dict[str, Any]]:
     return items
 
 
+def _exhibit_shown(spec: SlideSpec) -> list[str]:
+    """Figures already drawn on the slide exhibit, so a restating paragraph can move first."""
+    texts = [str(spec.headline or ""), str(spec.chart_title or "")]
+    for tile in spec.kpis or []:
+        texts.extend([str(tile.label or ""), str(tile.value or "")])
+    table = spec.table
+    if table is not None:
+        texts.extend(str(item) for item in table.headers or [])
+        for row in table.rows or []:
+            texts.extend(str(cell) for cell in row)
+        if table.title:
+            texts.append(str(table.title))
+    return [text for text in texts if text]
+
+
 def _add_paragraphs(
     slide,
     items: list[dict[str, Any]],
@@ -396,6 +420,7 @@ def _add_paragraphs(
     size_pt: float,
     min_pt: float,
     color: RGBColor | None = None,
+    shown: list[str] | None = None,
 ) -> None:
     """Labelled paragraphs that fit the box; the rest are left for the notes sweep."""
     size, kept, _moved = _FIT.fit_paragraphs(
@@ -405,12 +430,15 @@ def _add_paragraphs(
         size_pt,
         min_pt,
         max_items=int(_layout_policy().get("max_paragraphs") or 6),
+        min_items=int(_layout_policy().get("min_paragraphs") or 3),
         family="arial",
+        shown=shown,
     )
     if items and not kept:
         kept = [{"text": str(_layout_policy().get("see_notes") or ""), "label": ""}]
         size = min_pt
     box = slide.shapes.add_textbox(left, top, width, height)
+    box.name = "observations"
     tf = box.text_frame
     tf.word_wrap = True
     for i, item in enumerate(kept):
@@ -462,6 +490,7 @@ def _obs_panel(
         height=body_h,
         size_pt=size_pt,
         min_pt=min_pt,
+        shown=_exhibit_shown(spec),
     )
     if callout_fits:
         call = slide.shapes.add_shape(
@@ -840,6 +869,7 @@ def _layout_adj_detail(slide, spec: SlideSpec, chrome: PptxChrome) -> None:
         height=Inches(4.90),
         size_pt=11,
         min_pt=9,
+        shown=_exhibit_shown(spec),
     )
     if has_table:
         _add_table(
@@ -891,8 +921,8 @@ def _layout_simple_table(
             size_pt=8,
             min_pt=7,
             color=_COLOR_MUTED,
+            shown=_exhibit_shown(spec),
         )
-    _chrome_footer(slide, spec)
 
 
 def render_slide(prs: Presentation, spec: SlideSpec, chrome: PptxChrome | None = None):
@@ -1016,8 +1046,36 @@ def write_fdd_presentation(
 
         for spec in place_fdd_slides(slides):
             render_slide(prs, spec, chrome)
+    _resolve_rendered_slide_links(prs)
     prs.save(str(out))
     return out
+
+
+def _resolve_rendered_slide_links(prs: Presentation) -> None:
+    """Bind remaining slide tokens to the finished slide order."""
+    import re
+
+    pages = {
+        str(slide._element.cSld.get("name") or ""): str(index)
+        for index, slide in enumerate(prs.slides, start=1)
+    }
+    token = re.compile(r"\{\{slide:([A-Za-z0-9_.-]+)\}\}")
+
+    def resolve(text: str) -> str:
+        return token.sub(lambda match: f"slide {pages[match.group(1)]}" if match.group(1) in pages else match.group(0), text)
+
+    for slide in prs.slides:
+        for shape in slide.shapes:
+            if not getattr(shape, "has_text_frame", False):
+                continue
+            for paragraph in shape.text_frame.paragraphs:
+                for run in paragraph.runs:
+                    if "{{slide:" in (run.text or ""):
+                        run.text = resolve(run.text)
+        if slide.has_notes_slide:
+            notes = slide.notes_slide.notes_text_frame
+            if notes is not None and "{{slide:" in (notes.text or ""):
+                notes.text = resolve(notes.text)
 
 
 def stub_pages_to_slides(

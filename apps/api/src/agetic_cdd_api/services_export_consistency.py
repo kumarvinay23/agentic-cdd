@@ -23,7 +23,7 @@ _OUTPUT_NAME = "export_consistency.json"
 _CORE_METRICS = ("revenue", "ebitda", "gross_profit")
 _FY_RE = re.compile(r"(?i)(?:^|_)fy?(\d{4})(?:_|$)")
 _METRIC_RE = re.compile(
-    r"(?i)^(revenue|ebitda|gross_profit|gross_margin|ebitda_margin)"
+    r"(?i)^(revenue|ebitda_margin|ebitda|gross_profit|gross_margin)"
 )
 
 
@@ -278,8 +278,36 @@ def _load_promoted_metrics(deal_slug: str) -> dict[str, Any]:
 
 
 def _kpis_from_historical(spec: dict[str, Any]) -> dict[str, dict[int, float]]:
-    """metric -> {fy: value} from performance_metrics / pl_lines."""
+    """metric -> {fy: value} from pl_lines FY totals, then performance_metrics."""
     out: dict[str, dict[int, float]] = {}
+    for row in spec.get("pl_lines") or []:
+        if not isinstance(row, dict):
+            continue
+        metric = str(row.get("metric_key") or "").strip().lower()
+        if metric not in _CORE_METRICS:
+            continue
+        fy_vals = row.get("fy_values") or row.get("values") or {}
+        years: dict[int, float] = {}
+        if isinstance(fy_vals, dict):
+            for fy, raw in fy_vals.items():
+                try:
+                    year = int(str(fy).replace("FY", "").replace("fy", "")[:4])
+                except ValueError:
+                    continue
+                val = _as_float(raw)
+                if val is None:
+                    continue
+                years[year] = val
+        for key, raw in row.items():
+            match = re.fullmatch(r"fy(20\d{2})_value", str(key))
+            if not match:
+                continue
+            val = _as_float(raw)
+            if val is None:
+                continue
+            years[int(match.group(1))] = val
+        if years:
+            out.setdefault(metric, {}).update(years)
     perf = spec.get("performance_metrics")
     if isinstance(perf, dict):
         for key, raw in perf.items():
@@ -290,24 +318,7 @@ def _kpis_from_historical(spec: dict[str, Any]) -> dict[str, dict[int, float]]:
             val = _as_float(raw)
             if val is None:
                 continue
-            out.setdefault(metric, {})[year] = val
-    for row in spec.get("pl_lines") or []:
-        if not isinstance(row, dict):
-            continue
-        metric = str(row.get("metric_key") or "").strip().lower()
-        if metric not in _CORE_METRICS:
-            continue
-        fy_vals = row.get("fy_values") or row.get("values") or {}
-        if isinstance(fy_vals, dict):
-            for fy, raw in fy_vals.items():
-                try:
-                    year = int(str(fy).replace("FY", "").replace("fy", "")[:4])
-                except ValueError:
-                    continue
-                val = _as_float(raw)
-                if val is None:
-                    continue
-                out.setdefault(metric, {}).setdefault(year, val)
+            out.setdefault(metric, {}).setdefault(year, val)
     return out
 
 
@@ -377,7 +388,7 @@ def _parse_perf_key(key: str) -> tuple[str, int] | None:
     if not m:
         return None
     metric = m.group(1).lower()
-    if metric == "gross_margin":
+    if metric in {"gross_margin", "ebitda_margin"}:
         return None
     fy = _FY_RE.search(key)
     if not fy:

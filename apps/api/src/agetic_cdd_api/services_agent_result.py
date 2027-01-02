@@ -46,7 +46,8 @@ def note_fact(
     if calc_id:
         from agetic_cdd_api.services_calculation_library import ask_calculation
 
-        computed = ask_calculation(calc_id, inputs=inputs or {})
+        used = dict(inputs or {})
+        computed = ask_calculation(calc_id, inputs=used, deal_id=used.get("deal_id"))
         if value is not None and not _same(value, computed["value"]):
             raise ValueError(f"{name} does not match {calc_id}")
         checked = computed["value"]
