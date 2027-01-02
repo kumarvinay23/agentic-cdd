@@ -1,6 +1,30 @@
-# Answer key for the first test room. Figures are test data from the spec example
-# and from the databook facts that room currently holds.
+# Answer key for the first test room: the 15 items of the Reasoning Layer spec example.
+# Each figure is frozen from the source cells named in `source`. A test recomputes every
+# formula from the deal's documents. Percent figures are fractions.
 deal_id: f57de99ae551cda776b7bef9
+documents: test6
+sources:
+  pl: {file: Compost Crew Monthly Financials 23YTD26.xlsx, sheet: Monthly P&L}
+  bs: {file: Compost Crew Monthly Financials 23YTD26.xlsx, sheet: Monthly BS}
+  cf: {file: Compost Crew Monthly Financials 23YTD26.xlsx, sheet: Monthly SoCF}
+  mun: {file: CC_Investor_Workbook_EXTERNAL.xlsx, sheet: Municipal Contracts}
+  model: {file: CC_Investor_Workbook_EXTERNAL.xlsx, sheet: Model Inputs}
+  seg: {file: CC_Investor_Workbook_EXTERNAL.xlsx, sheet: Revenue by Segment}
+  unit: {file: CC_Investor_Workbook_EXTERNAL.xlsx, sheet: Unit Economics}
+  tam: {file: "TAM_SAM_ SOM Data.xlsx", sheet: TAM-SAM-SOM}
+  loan: {file: Vehicle and SBA Loan Schedule_20260831.xlsx, sheet: Loan Summary}
+  # A scanned PDF; the databook's checked lease record holds the same terms.
+  lease:
+    file: CC - 12354 Parking Lease.pdf
+    page: 1
+    record: {class: lease, fields: {base_rent: 1500.0, notice_days: 60, start_date: "2026-04-15", end_date: "2028-04-15"}}
+  cim: {file: CC_CIM_JPC_FINAL_090126.pptx, slide: 31, contains: "AGRICITY"}
+  web:
+    research: tools/cdd-report-builder/examples/compost_crew/research.yaml
+    id: WEB-CID-01
+    url: https://compostcab.com/
+    retrieved: "2026-09-21"
+    cell: Residential price
 golden_facts:
   - concept: fin.pl.revenue
     period_type: FY
@@ -23,47 +47,141 @@ golden_facts:
     basis: ACTUAL
     value: 3521430.93
 golden_insights:
-  - id: fdd02-opex-revenue
+  - id: fdd02-earnings-halved
     schedule_id: FDD-02
-    figures: [864480.21, 1542690.37]
-    source: Monthly P&L
-  - id: fdd02-earnings
-    schedule_id: FDD-02
-    figures: [0.497]
-    source: Monthly P&L
-  - id: fdd07-municipal
+    kind: [cause, trend]
+    says: Earnings halved because SG&A excluding depreciation rose $864k while revenue rose $1,543k.
+    figures:
+      - {label: SG&A ex-D&A change, value: 864480.21, unit: CURRENCY, currency: USD,
+         source: "(pl!AX49 - pl!AX36) - (pl!AW49 - pl!AW36)"}
+      - {label: revenue change, value: 1542690.37, unit: CURRENCY, currency: USD, source: "pl!AX14 - pl!AW14"}
+      - {label: EBITDA change, value: -0.4970, unit: PERCENT,
+         source: "(pl!AX51 + pl!AX36) / (pl!AW51 + pl!AW36) - 1"}
+  - id: fdd07-dc-billings
     schedule_id: FDD-07
-    figures: [551400]
-    source: monthly P&L service lines
-  - id: fdd07-commercial
-    schedule_id: FDD-07
-    figures: [649700]
-    source: monthly P&L
-  - id: fdd03-ni
+    kind: [trend]
+    says: DC billings went $854k to $2,982k to $3,078k; residential was flat (+0.8%).
+    figures:
+      - {label: DC 2023, value: 853598.60, unit: CURRENCY, currency: USD, source: "mun!D5"}
+      - {label: DC 2024, value: 2981860.26, unit: CURRENCY, currency: USD, source: "mun!E5"}
+      - {label: DC 2025, value: 3077660.70, unit: CURRENCY, currency: USD, source: "mun!F5"}
+      - {label: residential growth, value: 0.0082, unit: PERCENT, source: "pl!AX6 / pl!AW6 - 1"}
+  - id: fdd03-net-income-before-dividend
     schedule_id: FDD-03
-    figures: [-560282.21, 244894.50]
-    source: Monthly P&L
-  - id: fdd09-ytd
+    kind: [trend, comparison]
+    says: Net income before the dividend accrual was ($197k) in FY25 against $499k in FY24.
+    figures:
+      - {label: FY25, value: -197495.61, unit: CURRENCY, currency: USD, source: "pl!AX53 + cf!AX7"}
+      - {label: FY24, value: 498871.14, unit: CURRENCY, currency: USD, source: "pl!AW53 + cf!AW7"}
+  - id: fdd07-municipal-reconciliation
+    schedule_id: FDD-07
+    kind: [contradiction, comparison]
+    says: Municipal billings exceed ledger municipal revenue by $75k.
+    figures:
+      - {label: billings over ledger, value: 74549.96, unit: CURRENCY, currency: USD, source: "mun!F38 - pl!AX7"}
+  - id: fdd09-ebitda-to-go
     schedule_id: FDD-09
-    figures: [0.03]
-    source: monthly P&L
-  - id: fdd14-rent
+    kind: [comparison, implication]
+    says: Aug–Dec 2026 needs $420k of EBITDA, about $84k a month, against the $859k plan.
+    figures:
+      - {label: EBITDA to go, value: 419762.10, unit: CURRENCY, currency: USD,
+         source: "model!H7 * 1000000 - (pl!AY51 + pl!AY36)"}
+      - {label: per month, value: 83952.42, unit: CURRENCY, currency: USD,
+         source: "(model!H7 * 1000000 - (pl!AY51 + pl!AY36)) / 5"}
+      - {label: plan, value: 859000, unit: CURRENCY, currency: USD, source: "model!H7 * 1000000"}
+  - id: fdd13-vehicle-loans
+    schedule_id: FDD-13
+    kind: [contradiction, comparison]
+    says: All 32 vehicle closing balances show #REF!; June booked balances tie to the balance sheet.
+    figures:
+      - {label: "#REF! balances", value: 32, unit: COUNT, source: "errors(loan!P7:P38)"}
+      - {label: June booked balances, value: 1447980.32, unit: CURRENCY, currency: USD, source: "sum(loan!Q7:Q38)",
+         ties_to: "bs!AS47"}
+  - id: fdd14-parking-lease
     schedule_id: FDD-14
-    figures: [18000, 405900.05]
-    source: Lease; monthly P&L
-  - id: fdd15-ar
+    kind: [comparison, contradiction]
+    says: The parking lease is $1,500 a month, Apr-26 to Apr-28, on 60 days' notice; it cannot support FY25 rent of $406k.
+    figures:
+      - {label: monthly lease, value: 1500, unit: CURRENCY, currency: USD, source: "lease!base_rent"}
+      - {label: notice, value: 60, unit: DAYS, source: "lease!notice_days"}
+      - {label: FY25 rent, value: 405900.05, unit: CURRENCY, currency: USD, source: "pl!AX38"}
+  - id: fdd15-receivables
     schedule_id: FDD-15
-    figures: [392200]
-    source: Monthly balance sheet
+    kind: [trend, comparison]
+    says: Receivables rose $385k in seven months while revenue grew 3.0%; receivable days went from 33 to 43.
+    figures:
+      - {label: receivables change, value: 384738.05, unit: CURRENCY, currency: USD, source: "bs!AT9 - bs!AM9"}
+      - {label: YTD revenue growth, value: 0.0304, unit: PERCENT, source: "pl!AY14 / sum(pl!AB14:AH14) - 1"}
+      - {label: receivable days Dec-25, value: 33.27, unit: DAYS, source: "bs!AM9 / sum(pl!AB14:AM14) * 365"}
+      - {label: receivable days Jul-26, value: 42.98, unit: DAYS, source: "bs!AT9 / sum(pl!AI14:AT14) * 365"}
   - id: fdd16-dividends
     schedule_id: FDD-16
-    figures: [362800]
-    source: Monthly P&L
+    kind: [comparison, implication, trend]
+    says: FY25 cash dividends were 66.3% of EBITDA; $557.8k has been paid since Jan-25 while the company made losses.
+    figures:
+      - {label: payout ratio, value: 0.6630, unit: PERCENT, source: "-(cf!AX31 + cf!AX32) / (pl!AX51 + pl!AX36)"}
+      - {label: paid since Jan-25, value: 557806.85, unit: CURRENCY, currency: USD,
+         source: "-(cf!AX31 + cf!AX32 + cf!AY31 + cf!AY32)"}
   - id: cdd01-growth
     schedule_id: CDD-01
-    figures: [0.57, 0.13, 0.03]
-    source: Monthly P&L
-  - id: cdd02-mix
+    kind: [trend]
+    says: Revenue grew 57% in 2024 on the DC contract, 13% in 2025 and 3% YTD.
+    figures:
+      - {label: 2024 growth, value: 0.5703, unit: PERCENT, source: "pl!AW14 / pl!AV14 - 1"}
+      - {label: 2025 growth, value: 0.1300, unit: PERCENT, source: "pl!AX14 / pl!AW14 - 1"}
+      - {label: YTD growth, value: 0.0304, unit: PERCENT, source: "pl!AY14 / sum(pl!AB14:AH14) - 1"}
+  - id: cdd02-dc-share-of-growth
     schedule_id: CDD-02
-    figures: [649700]
-    source: Monthly P&L
+    kind: [cause, comparison]
+    says: DC was about 47% of 2024 growth.
+    figures:
+      - {label: DC share of growth, value: 0.4714, unit: PERCENT,
+         source: "(seg!C7 - seg!B7) * 1000000 / (pl!AW14 - pl!AV14)"}
+  - id: cdd05-market-sizing
+    schedule_id: CDD-05
+    kind: [comparison, implication]
+    says: The model prices homes at $25 a month against $29.19 billed; at 20% participation, SOM falls from $139.2m to $92.8m.
+    figures:
+      - {label: model price per month, value: 25, unit: CURRENCY_PER_UNIT, currency: USD,
+         source: "text(tam!D4, r'\\$(\\d+) ASP') / 12"}
+      - {label: billed price per month, value: 29.19, unit: CURRENCY_PER_UNIT, currency: USD, source: "unit!D8"}
+      - {label: SOM, value: 139159034.87, unit: CURRENCY, currency: USD, source: "tam!G10 + tam!G23"}
+      - {label: SOM at 20% participation, value: 92772689.91, unit: CURRENCY, currency: USD,
+         source: "(tam!G10 + tam!G23) * 20 / text(tam!D4, r'(\\d+)% participation')"}
+  - id: cdd09-price-gap
+    schedule_id: CDD-09
+    kind: [comparison]
+    says: $29.19 is 9% below Compost Cab's $32 list price.
+    figures:
+      - {label: billed price, value: 29.19, unit: CURRENCY_PER_UNIT, currency: USD, source: "unit!D8"}
+      - {label: competitor list price, value: 32, unit: CURRENCY_PER_UNIT, currency: USD, source: "web!price"}
+      - {label: gap, value: 0.0878, unit: PERCENT, source: "1 - unit!D8 / web!price"}
+  - id: cdd10-plan-momentum
+    schedule_id: CDD-10
+    kind: [comparison, implication]
+    says: Momentum gives $15.4m–$24.5m of 2030 revenue against the $50.2m plan; DC runs at $3.2m a year against $4.0m in 2026P.
+    figures:
+      - label: momentum low
+        value: 15428160.07
+        unit: CURRENCY
+        currency: USD
+        source: "model!G5 * 1000000 * (pl!AY14 / sum(pl!AB14:AH14)) ** 5"
+        alternatives:
+          - {value: 15578591.80, source: "pl!AX14 * (pl!AY14 / sum(pl!AB14:AH14)) ** 5"}
+      - label: momentum high
+        value: 24468892.12
+        unit: CURRENCY
+        currency: USD
+        source: "model!G5 * 1000000 * (pl!AX14 / pl!AW14) ** 5"
+        alternatives:
+          - {value: 24707475.18, source: "pl!AX14 * (pl!AX14 / pl!AW14) ** 5"}
+      - {label: 2030 plan, value: 50169000, unit: CURRENCY, currency: USD, source: "model!L5 * 1000000"}
+      - {label: DC run rate, value: 3170866.10, unit: CURRENCY, currency: USD, source: "mun!G5 * 2"}
+      - {label: DC 2026P, value: 3955000, unit: CURRENCY, currency: USD, source: "model!B12 * 1000000"}
+  - id: cdd14-agricity-saving
+    schedule_id: CDD-14
+    kind: [comparison, implication]
+    says: The in-sourcing saving is capped by $1.18m of 2025 subcontractor spend.
+    context: [cim]
+    figures:
+      - {label: 2025 subcontractor spend, value: 1175037.99, unit: CURRENCY, currency: USD, source: "pl!AX26"}

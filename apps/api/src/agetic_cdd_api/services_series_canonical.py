@@ -44,7 +44,7 @@ def canonicalize_financial_history(deal_id: str) -> dict[str, Any]:
             "conflicts": [],
         }
 
-    from agetic_cdd_api.services_fact_repository import facts_for, update_fact
+    from agetic_cdd_api.services_fact_repository import facts_for, update_facts
 
     groups: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
     for row in facts_for(deal_id):
@@ -60,6 +60,7 @@ def canonicalize_financial_history(deal_id: str) -> dict[str, Any]:
     winners: list[str] = []
     demoted: list[dict[str, Any]] = []
     conflicts: list[dict[str, Any]] = []
+    pending: list[tuple[str, dict[str, Any]]] = []
 
     for key, pool in groups.items():
         ranked = sorted(pool, key=series_candidate_rank)
@@ -92,13 +93,15 @@ def canonicalize_financial_history(deal_id: str) -> dict[str, Any]:
                 )
             else:
                 reason = "LOWER_AUTHORITY"
-            update_fact(
-                loser_id,
-                {
-                    "status": "COMPARATIVE",
-                    "reason_code": reason,
-                    "reason_detail": _REASONS[reason],
-                },
+            pending.append(
+                (
+                    loser_id,
+                    {
+                        "status": "COMPARATIVE",
+                        "reason_code": reason,
+                        "reason_detail": _REASONS[reason],
+                    },
+                )
             )
             demoted.append(
                 {
@@ -109,6 +112,9 @@ def canonicalize_financial_history(deal_id: str) -> dict[str, Any]:
                     "winner_fact_id": winner_id,
                 }
             )
+
+    if pending:
+        update_facts(pending)
 
     return {
         "deal_id": deal_id,

@@ -1,0 +1,22 @@
+# Answer key for the second-sector statements room. Figures frozen from the databook.
+deal_id: room_01
+golden_facts:
+  - concept: fin.pl.revenue
+    period_type: FY
+    period_end: "2025-12-31"
+    basis: ACTUAL
+    value: 1200.0
+golden_insights:
+  - id: fdd10-revenue
+    schedule_id: FDD-10
+    kind: [trend]
+    figures:
+      - {value: 100.0, unit: CURRENCY, currency: USD}
+    source: databook monthly revenue
+  - id: cdd09-revenue-shock
+    schedule_id: CDD-09
+    kind: [implication]
+    figures:
+      - {value: 1200.0, unit: CURRENCY, currency: USD}
+      - {value: 1140.0, unit: CURRENCY, currency: USD}
+    source: databook FY revenue under a stated shock

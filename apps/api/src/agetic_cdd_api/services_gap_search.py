@@ -114,6 +114,29 @@ def false_gap_rate(reported: list[str], present: set[str]) -> float:
     return wrong / len(reported)
 
 
+def reported_gap_concepts(deal_id: str) -> list[str]:
+    """Concepts the publisher reports as gaps after the databook and the room are searched."""
+    from agetic_cdd_api.services_publisher import publish
+
+    reported: list[str] = []
+    for gap in publish(deal_id).get("gaps") or []:
+        issue = str((gap.get("fields") or {}).get("issue") or "")
+        concept = issue.split(" is required", 1)[0].strip()
+        if concept:
+            reported.append(concept)
+    return reported
+
+
+def measure_false_gap_rate(deal_id: str, present: set[str]) -> dict[str, Any]:
+    reported = reported_gap_concepts(deal_id)
+    wrong = [concept for concept in reported if concept in present]
+    return {
+        "reported": reported,
+        "false": wrong,
+        "rate": false_gap_rate(reported, present),
+    }
+
+
 def _derived_present(present: set[str]) -> set[str]:
     """A derived concept counts as present when every input concept is present."""
     extra: set[str] = set()

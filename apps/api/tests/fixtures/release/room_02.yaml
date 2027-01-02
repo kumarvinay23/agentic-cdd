@@ -1,0 +1,22 @@
+# Held-out room. Figures frozen from the databook. Not used to tune recipes.
+deal_id: room_02
+golden_facts:
+  - concept: fin.pl.revenue
+    period_type: FY
+    period_end: "2025-06-30"
+    basis: ACTUAL
+    value: 840.0
+golden_insights:
+  - id: fdd10-revenue
+    schedule_id: FDD-10
+    kind: [trend]
+    figures:
+      - {value: 70.0, unit: CURRENCY, currency: EUR}
+    source: databook monthly revenue
+  - id: cdd09-revenue-shock
+    schedule_id: CDD-09
+    kind: [implication]
+    figures:
+      - {value: 840.0, unit: CURRENCY, currency: EUR}
+      - {value: 798.0, unit: CURRENCY, currency: EUR}
+    source: databook FY revenue under a stated shock

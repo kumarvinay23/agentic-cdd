@@ -8,8 +8,13 @@ from __future__ import annotations
 
 import functools
 import os
+import re
 
 from PIL import ImageFont
+
+_FIG_RE = re.compile(r"(?<![A-Za-z0-9.])(\d[\d,]*(?:\.\d+)?)\s*(bn|[kKmM](?![A-Za-z]))?")
+_SCALES = {"": 1.0, "k": 1e3, "m": 1e6, "bn": 1e9}
+_EXHIBIT_SCALES = (1.0, 1e3, 1e6, 1e-3, 1e-6)
 
 _STYLES = ((False, False), (True, False), (False, True), (True, True))
 _OFFICE = "/Applications/Microsoft PowerPoint.app/Contents/Resources/DFonts/"
@@ -108,16 +113,64 @@ def paragraph_text(item) -> str:
     return f"{label}: {item['text']}" if label else str(item["text"])
 
 
+def figures_in(text) -> list[tuple[float, float]]:
+    """Printed figures and the half-unit tolerance of the precision shown."""
+    found: list[tuple[float, float]] = []
+    for match in _FIG_RE.finditer(str(text or "")):
+        digits = match.group(1).replace(",", "")
+        scale = _SCALES[(match.group(2) or "").lower()]
+        decimals = len(digits.partition(".")[2])
+        found.append((abs(float(digits) * scale), 10 ** -decimals * scale / 2))
+    return found
+
+
+def shown_numbers(shown) -> list[float]:
+    """Every figure already drawn on the exhibit, the title or another kept line."""
+    out: list[float] = []
+    for item in shown or []:
+        if isinstance(item, bool) or item is None:
+            continue
+        if isinstance(item, (int, float)):
+            out.append(abs(float(item)))
+            continue
+        out.extend(value for value, _tol in figures_in(item))
+    return out
+
+
+def restates(text, shown) -> bool:
+    """True when every figure in ``text`` already sits in ``shown``."""
+    found = figures_in(text)
+    numbers = shown if shown and isinstance(shown[0], (int, float)) else shown_numbers(shown)
+    if not found or not numbers:
+        return False
+    for value, tol in found:
+        if not any(_same_figure(value, number, tol) for number in numbers):
+            return False
+    return True
+
+
+def _same_figure(value: float, number: float, tol: float) -> bool:
+    for factor in _EXHIBIT_SCALES:
+        scaled = abs(number) * factor
+        slack = max(tol, 0.5 * factor if factor >= 1 else 0.5, 0.005 * max(abs(value), scaled, 1.0))
+        if abs(value - scaled) <= slack:
+            return True
+    return False
+
+
 def fit_paragraphs(items, box_w_pt, box_h_pt, pref_pt, min_pt, *, space_after_pt=4, indent_pt=0.0,
-                   max_items=6, family="calibri"):
+                   max_items=6, min_items=0, family="calibri", shown=None):
     """Which paragraphs stay on the page and which move to the notes. No text is ever shortened.
 
     ``items`` are dicts with ``text`` and optionally ``label``, ``rank`` (lower matters more;
-    position by default) and ``pin`` (never moved). Returns ``(size, kept, moved)``: ``kept`` in
-    the order given, ``moved`` in rank order.
+    position by default) and ``pin`` (never moved). ``shown`` holds figures already on the
+    exhibit: a paragraph that only restates those figures moves before a lower-ranked line
+    that adds a figure the page does not yet print. Returns ``(size, kept, moved)``: ``kept``
+    in the order given, ``moved`` in rank order.
     """
     kept = list(range(len(items)))
     moved: list[int] = []
+    exhibit = shown_numbers(shown)
 
     def rank(i):
         value = items[i].get("rank")
@@ -125,14 +178,18 @@ def fit_paragraphs(items, box_w_pt, box_h_pt, pref_pt, min_pt, *, space_after_pt
 
     def drop_lowest() -> bool:
         loose = [i for i in kept if not items[i].get("pin")]
-        if not loose:
+        if not loose or len(kept) <= min_items:
             return False
-        worst = max(loose, key=rank)
+        restating = [i for i in loose if restates(paragraph_text(items[i]), exhibit)]
+        worst = max(restating or loose, key=rank)
         kept.remove(worst)
         moved.append(worst)
         return True
 
-    while len(kept) > max_items and drop_lowest():
+    def counted() -> int:
+        return sum(1 for i in kept if not str(items[i].get("text") or "").lower().startswith("partial page"))
+
+    while counted() > max_items and drop_lowest():
         pass
     while True:
         paragraphs = [(paragraph_text(items[i]), False) for i in kept]

@@ -99,7 +99,7 @@ def _change(deal: dict, kind: str = "trend") -> Insight:
 
 def test_ontology_declares_the_insight_class_and_closed_kinds() -> None:
     bundle = load_ontology().b
-    assert bundle["meta"]["version"] == "1.1.0"
+    assert bundle["meta"]["version"] == "1.1.1"
     fields = " ".join(bundle["record_classes"]["insight"])
     for name in (
         "insight_id",

@@ -408,7 +408,13 @@ def prefer_released_pl_lines(
     release = load_current_release_metrics_for_slug(deal_slug)
     if release is None or not release.cells:
         return _strip_material_agent_values(existing)
-    return released_to_pl_lines(release)
+    lines = released_to_pl_lines(release)
+    try:
+        from agetic_cdd_api.services_pack_basis import fill_closed_year_yoy_lines
+
+        return fill_closed_year_yoy_lines(lines, deal_slug)
+    except Exception:
+        return lines
 
 
 def material_agent_fy_values_present(lines: list[dict[str, Any]] | None) -> bool:
@@ -444,13 +450,23 @@ def released_pl_display_rows(
     Returns (rows, pl_lines, footnote). Footnote is set when any doubtful cells exist.
     """
     pl = prefer_released_pl_lines(deal_slug, existing)
+    selected = list(pl[: max(limit, 0)])
+    if not any(str(line.get("metric_key") or "") == "yoy_growth" for line in selected if isinstance(line, dict)):
+        yoy_line = next((line for line in pl if isinstance(line, dict) and str(line.get("metric_key") or "") == "yoy_growth"), None)
+        if yoy_line is not None:
+            selected.append(yoy_line)
     rows: list[list[str]] = []
     doubtful = False
-    for line in pl[: max(limit, 0)]:
+    for line in selected:
         if not isinstance(line, dict):
             continue
         status = str(line.get("databook_status") or "")
         label = str(line.get("line_item") or "—")
+        metric_key_for_view = str(line.get("metric_key") or line.get("line_item") or "")
+        if "ebitda" in metric_key_for_view.lower() and "margin" not in metric_key_for_view.lower():
+            view = str(line.get("view") or line.get("ebitda_view") or line.get("basis") or "").strip()
+            if view:
+                label = f"{label} ({view} view)"
         if status == "doubtful" or line.get("databook_provisional"):
             label = f"{label} †"
             doubtful = True
@@ -495,6 +511,12 @@ def released_pl_display_rows(
         else:
             years_txt = "; ".join(years) or "—"
         rows.append([label, years_txt, str(line.get("unit") or "—"), status or "proven"])
+    try:
+        from agetic_cdd_api.services_pack_basis import fill_closed_year_yoy_row
+
+        rows = fill_closed_year_yoy_row(rows, deal_slug)
+    except Exception:
+        pass
     footnote = None
     if doubtful:
         footnote = "† Doubtful — provisional released value, not final."

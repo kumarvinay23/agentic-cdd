@@ -42,7 +42,7 @@ PALETTE = [RGBColor.from_string(c) for c in BRAND["chart_palette"]]
 FONT = BRAND["fonts"]["body"]
 EMU_PER_PT = 12700
 # Overridden by content["layout"], which carries the ontology's layout policy.
-LAYOUT = {"max_paragraphs": 6, "moved_note": "Moved from the page: {text}", "see_notes": "See the slide notes."}
+LAYOUT = {"max_paragraphs": 6, "min_paragraphs": 3, "moved_note": "Moved from the page: {text}", "see_notes": "See the slide notes."}
 
 RAG = {
     "good": (RGBColor.from_string("E3F1E8"), C["rag_high"]),
@@ -84,6 +84,47 @@ def rag_class(value: str, scale: str) -> str:
 # ------------------------------------------------------------------ low-level helpers
 def slide_name(slide):
     return slide._element.cSld.get("name")
+
+
+SLIDE_TOKEN_RE = re.compile(r"\{\{slide:([A-Za-z0-9_.-]+)\}\}")
+
+
+def resolve_rendered_slide_links(prs):
+    """Bind remaining slide tokens to the finished rendered order."""
+    pages = {}
+    for index, slide in enumerate(prs.slides, start=1):
+        name = str(slide_name(slide) or "")
+        page_id = name.partition("__")[0]
+        pages[name] = str(index)
+        if page_id and page_id not in pages:
+            pages[page_id] = str(index)
+
+    def resolve(text):
+        return SLIDE_TOKEN_RE.sub(
+            lambda match: f"slide {pages[match.group(1)]}" if match.group(1) in pages else match.group(0),
+            text or "",
+        )
+
+    def rewrite_frame(frame):
+        if frame is None:
+            return
+        for paragraph in frame.paragraphs:
+            for run in paragraph.runs:
+                if "{{slide:" in (run.text or ""):
+                    run.text = resolve(run.text)
+
+    for slide in prs.slides:
+        for shape in slide.shapes:
+            if getattr(shape, "has_text_frame", False):
+                rewrite_frame(shape.text_frame)
+            if getattr(shape, "has_table", False) and shape.has_table:
+                for row in shape.table.rows:
+                    for cell in row.cells:
+                        rewrite_frame(cell.text_frame)
+        if getattr(slide, "has_notes_slide", False):
+            notes = slide.notes_slide.notes_text_frame
+            if notes is not None and "{{slide:" in (notes.text or ""):
+                notes.text = resolve(notes.text)
 
 
 def shape_by_name(slide, name):
@@ -281,6 +322,41 @@ def render_insufficient(sh, spec, sid, name, log):
     log.add(sid, name, kind="insufficient", size=11, fits=True)
 
 
+def _exhibit_shown(sc, *, skip: str) -> list[str]:
+    """Text already drawn on the slide, so a restating paragraph can move first."""
+    texts: list[str] = []
+    for key in ("title", "subtitle"):
+        value = sc.get(key)
+        if isinstance(value, dict):
+            texts.append(str(value.get("text") or ""))
+        elif value:
+            texts.append(str(value))
+    for name, element in (sc.get("elements") or {}).items():
+        if name == skip or not isinstance(element, dict):
+            continue
+        kind = element.get("type")
+        if kind == "table":
+            texts.extend(str(col) for col in element.get("columns") or [])
+            for row in element.get("rows") or []:
+                texts.extend(str(cell) for cell in row)
+        elif kind == "kpis":
+            for item in element.get("items") or []:
+                if isinstance(item, dict):
+                    texts.extend(str(item.get(field) or "") for field in ("label", "value", "text"))
+                else:
+                    texts.append(str(item))
+        elif kind == "chart":
+            texts.append(str(element.get("title") or ""))
+            texts.extend(str(item) for item in element.get("categories") or [])
+            for series in element.get("series") or []:
+                if isinstance(series, dict):
+                    texts.append(str(series.get("name") or ""))
+                    texts.extend(str(item) for item in series.get("values") or [])
+        elif kind == "text":
+            texts.append(str(element.get("text") or ""))
+    return [text for text in texts if text]
+
+
 def render_bullets(sh, spec, sid, name, log, sc):
     """Labelled paragraphs that fit the box; the lowest-ranked rest move to the notes."""
     items = [it if isinstance(it, dict) else {"text": str(it)} for it in spec.get("items", [])]
@@ -292,6 +368,8 @@ def render_bullets(sh, spec, sid, name, log, sc):
     size, kept, moved = fit_paragraphs(
         paragraphs, w_pt, h_pt, spec.get("font_pt", 14), spec.get("font_min_pt", 10),
         space_after_pt=6, indent_pt=13, max_items=int(LAYOUT["max_paragraphs"]),
+        min_items=int(LAYOUT.get("min_paragraphs") or 3),
+        shown=_exhibit_shown(sc, skip=name),
     )
     for it in moved:
         label = f"{it['label']}: " if it.get("label") else ""
@@ -787,6 +865,14 @@ def render_slide(prs, slide, sid, sc, sm_slide, facts, checks, calcs, exceptions
             # a second line may use the gap below the box
             w_pt, h_pt = sh.width / EMU_PER_PT - 6, sh.height / EMU_PER_PT + 6
             size, ok, need = fit_size([(val, key == "title")], w_pt, h_pt, pref, floor)
+            if not ok and key == "title":
+                for alternate in sc.get("alternate_titles") or []:
+                    text = alternate["text"] if isinstance(alternate, dict) else str(alternate)
+                    alt_size, alt_ok, alt_need = fit_size([(text, True)], w_pt, h_pt, pref, floor)
+                    if alt_ok or len(text) < len(val):
+                        val, size, ok, need = text, alt_size, alt_ok, alt_need
+                        if alt_ok:
+                            break
             if not ok and key == "subtitle":
                 val, size, ok = move_to_notes(sc, plain(val)), 12, True
             set_text_keep_format(sh, val)
@@ -799,6 +885,10 @@ def render_slide(prs, slide, sid, sc, sm_slide, facts, checks, calcs, exceptions
         if hs is not None and hk.endswith("_head"):
             set_text_keep_format(hs, hv)
     els = sc.get("elements", {})
+    slots = {el["name"] for el in sm_slide.get("elements", [])}
+    for name in els:
+        if name not in slots:
+            log.add(sid, name, error="ELEMENT_NOT_IN_TEMPLATE")
     for el in sm_slide.get("elements", []):
         name = el["name"]
         spec = els.get(name)
@@ -1030,6 +1120,7 @@ def main():
             prs.slides._sldIdLst.remove(el)
             prs.slides._sldIdLst.append(el)
             break
+    resolve_rendered_slide_links(prs)
     prs.save(a.out)
     overflow = [i for i in log.items if i.get("fits") is False]
     errors = [i for i in log.items if i.get("error")]
@@ -1040,6 +1131,8 @@ def main():
         print("  OVERFLOW", o)
     for e in errors:
         print("  ERROR", e)
+    if errors:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

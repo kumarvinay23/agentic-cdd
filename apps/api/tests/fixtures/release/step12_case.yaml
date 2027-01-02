@@ -13,13 +13,21 @@ golden_facts:
 golden_insights:
   - id: fdd02-ebitda
     schedule_id: FDD-02
-    figures: [1714400.0, 1647400.0]
+    kind: [trend]
+    figures:
+      - {value: 1714400.0, unit: CURRENCY, currency: GBP}
+      - {value: 1647400.0, unit: CURRENCY, currency: GBP}
     source: databook FY EBITDA
   - id: fdd07-revenue
     schedule_id: FDD-07
-    figures: [5842000.0, 5687900.0]
+    kind: [trend]
+    figures:
+      - {value: 5842000.0, unit: CURRENCY, currency: GBP}
+      - {value: 5687900.0, unit: CURRENCY, currency: GBP}
     source: databook FY revenue
   - id: cdd01-revenue
     schedule_id: CDD-01
-    figures: [5842000.0]
+    kind: [trend]
+    figures:
+      - {value: 5842000.0, unit: CURRENCY, currency: GBP}
     source: databook FY revenue

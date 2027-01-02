@@ -34,6 +34,92 @@ class SpreadsheetErrorSummary:
         }
 
 
+_CLOSING_HEADER_RE = re.compile(r"(?i)(?:end|closing)\s*bal")
+_BOOKED_HEADER_RE = re.compile(
+    r"(?i)(?:qbo|booked).*(?:bal|balance|recon)|(?:bal|balance|recon).*(?:qbo|booked)"
+)
+_TOTAL_ROW_RE = re.compile(r"(?i)^(total|sum)\b")
+
+
+@dataclass(frozen=True)
+class ClosingBalanceErrors:
+    path: str
+    ref_error_count: int
+    booked_total: float | None = None
+    column_label: str = ""
+    row_count: int = 0
+
+
+def count_closing_balance_ref_errors(path: Path | str) -> ClosingBalanceErrors:
+    """Count ``#REF!`` cells in a loan closing-balance column and sum booked balances."""
+    p = Path(path)
+    try:
+        import openpyxl
+
+        wb = openpyxl.load_workbook(p, data_only=True, read_only=True)
+    except Exception:
+        return ClosingBalanceErrors(path=str(p.name), ref_error_count=0)
+    best = ClosingBalanceErrors(path=str(p.name), ref_error_count=0)
+    try:
+        for name in wb.sheetnames:
+            ws = wb[name]
+            header_row = None
+            headers: list[str] = []
+            rows = list(ws.iter_rows(values_only=True))
+            for index, row in enumerate(rows[:12], start=1):
+                labels = [str(cell or "") for cell in row]
+                if any(_CLOSING_HEADER_RE.search(label) for label in labels):
+                    header_row = index
+                    headers = labels
+                    break
+            if header_row is None:
+                continue
+            close_cols = [i for i, label in enumerate(headers) if _CLOSING_HEADER_RE.search(label) and "qbo" not in label.lower()]
+            booked_cols = [i for i, label in enumerate(headers) if _BOOKED_HEADER_RE.search(label)]
+            if not close_cols:
+                continue
+            close_col = close_cols[0]
+            booked_col = booked_cols[0] if booked_cols else None
+            refs = 0
+            booked = 0.0
+            booked_n = 0
+            loan_rows = 0
+            started = False
+            for row in rows[header_row:]:
+                label = str(row[0] or "").strip() if row else ""
+                if _TOTAL_ROW_RE.search(label):
+                    break
+                if not label:
+                    if started:
+                        break
+                    continue
+                started = True
+                loan_rows += 1
+                cell = row[close_col] if close_col < len(row) else None
+                broken = cell is not None and "#REF!" in str(cell)
+                if broken:
+                    refs += 1
+                if (
+                    broken
+                    and booked_col is not None
+                    and booked_col < len(row)
+                    and isinstance(row[booked_col], (int, float))
+                ):
+                    booked += float(row[booked_col])
+                    booked_n += 1
+            if refs > best.ref_error_count:
+                best = ClosingBalanceErrors(
+                    path=str(p.name),
+                    ref_error_count=refs,
+                    booked_total=booked if booked_n else None,
+                    column_label=headers[close_col],
+                    row_count=loan_rows,
+                )
+    finally:
+        wb.close()
+    return best
+
+
 def count_ref_errors_in_workbook(path: Path | str) -> SpreadsheetErrorSummary:
     """Count cached ``#REF!`` (and common Excel error tokens) across sheets."""
     p = Path(path)

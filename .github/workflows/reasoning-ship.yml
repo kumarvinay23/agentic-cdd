@@ -1,0 +1,68 @@
+name: Reasoning-layer ship gate
+
+on:
+  push:
+    paths:
+      - "apps/api/src/agetic_cdd_api/services_review.py"
+      - "apps/api/src/agetic_cdd_api/services_release.py"
+      - "apps/api/src/agetic_cdd_api/services_composer.py"
+      - "apps/api/src/agetic_cdd_api/services_comparisons.py"
+      - "apps/api/src/agetic_cdd_api/services_insights.py"
+      - "apps/api/src/agetic_cdd_api/services_deck_inspector.py"
+      - "apps/api/src/agetic_cdd_api/services_figures.py"
+      - "apps/api/src/agetic_cdd_api/databook_sql/**"
+      - "apps/api/src/agetic_cdd_api/prompt_book/**"
+      - "apps/api/tests/test_review_rl8.py"
+      - "apps/api/tests/test_release_reasoning.py"
+      - "apps/api/tests/test_reasoning_measurement.py"
+      - "apps/api/tests/test_p7_review_release.py"
+      - "apps/api/tests/fixtures/release/**"
+      - "scripts/check_*.py"
+      - "tools/cdd-report-builder/config/**"
+      - ".github/workflows/reasoning-ship.yml"
+  pull_request:
+    paths:
+      - "apps/api/src/agetic_cdd_api/services_review.py"
+      - "apps/api/src/agetic_cdd_api/services_release.py"
+      - "apps/api/src/agetic_cdd_api/services_composer.py"
+      - "apps/api/src/agetic_cdd_api/services_comparisons.py"
+      - "apps/api/src/agetic_cdd_api/services_insights.py"
+      - "apps/api/src/agetic_cdd_api/services_deck_inspector.py"
+      - "apps/api/src/agetic_cdd_api/services_figures.py"
+      - "apps/api/src/agetic_cdd_api/databook_sql/**"
+      - "apps/api/src/agetic_cdd_api/prompt_book/**"
+      - "apps/api/tests/test_review_rl8.py"
+      - "apps/api/tests/test_release_reasoning.py"
+      - "apps/api/tests/test_reasoning_measurement.py"
+      - "apps/api/tests/test_p7_review_release.py"
+      - "apps/api/tests/fixtures/release/**"
+      - "scripts/check_*.py"
+      - "tools/cdd-report-builder/config/**"
+      - ".github/workflows/reasoning-ship.yml"
+
+jobs:
+  ship-gate:
+    name: Reasoning-layer checks and RL tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install API package
+        working-directory: apps/api
+        run: pip install -e ".[dev]"
+      - name: Deal-name, account-label and fixed-period scan
+        run: python scripts/check_no_deal_names_in_prod.py
+      - name: Recipe genericity
+        run: python scripts/check_recipes_generic.py
+      - name: Reasoning-layer tests
+        working-directory: apps/api
+        run: >
+          python -m pytest -q --tb=short
+          tests/test_review_rl8.py
+          tests/test_release_reasoning.py
+          tests/test_reasoning_measurement.py
+          tests/test_p7_review_release.py
+          tests/test_p1_one_deck_pipeline.py
+          tests/test_p6_shared_register.py

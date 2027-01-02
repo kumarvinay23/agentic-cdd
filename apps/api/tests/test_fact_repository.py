@@ -39,6 +39,7 @@ def test_calculation_claim_and_report_use_the_repository() -> None:
         "CALC-KPI-GRR",
         inputs={"opening_revenue": 10000, "contraction": 1000, "churn": 273},
         sources=["ledger"],
+        deal_id="calc-room",
     )
     assert calculated["fact_id"].startswith("fact-")
     assert get_fact(calculated["fact_id"])["concept_id"] == "kpi.grr_pct"
@@ -53,7 +54,7 @@ def test_calculation_claim_and_report_use_the_repository() -> None:
         name="grr",
         source="ledger",
         calc_id="CALC-KPI-GRR",
-        inputs={"opening_revenue": 10000, "contraction": 1000, "churn": 273},
+        inputs={"opening_revenue": 10000, "contraction": 1000, "churn": 273, "deal_id": "calc-room"},
     )
     assert fact_id.startswith("fact-")
     assert store[fact_id]["value"] == 0.8727

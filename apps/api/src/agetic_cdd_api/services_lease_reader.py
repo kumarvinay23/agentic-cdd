@@ -394,8 +394,11 @@ def _first(blob: str, pattern: str) -> str | None:
 
 
 def _find_term(pages: list[dict[str, Any]]) -> tuple[int, str, list[float], float, str] | None:
-    term_re = re.compile(r"(?i)(?:term|initial term|lease term)[^\d]{0,24}(\d{1,2})\s*(?:years?|yrs?)")
-    for block in pages:
+    term_re = re.compile(
+        r"(?i)(?:initial\s+lease\s+term|lease\s+term|initial\s+term|term(?:\s+is|\s+of)?)"
+        r"[^\d]{0,32}\(?(\d{1,2})\)?\s*(?:years?|yrs?)"
+    )
+    for block in [*pages, *_joined_pages(pages)]:
         text = block.get("text") or ""
         m = term_re.search(text)
         if m:

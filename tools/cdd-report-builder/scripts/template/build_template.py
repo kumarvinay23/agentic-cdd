@@ -62,6 +62,10 @@ GEOM = {
                   "right_head": (RIGHT_X, 3.17, HALF, HEAD_H), "right": (RIGHT_X, 3.63, HALF, 3.07)},
     "columns5": {"lead": (X0, Y0, W, 0.72)},
     "numbered_rows": {"rows": (X0, Y0, W, 4.85)},
+    "table_panel": {"table": (X0, Y0, WIDE_L, 4.85),
+                    "right_head": (NARROW_X, Y0, NARROW_R, HEAD_H), "right": (NARROW_X, Y0 + 0.46, NARROW_R, 4.39)},
+    "rows_panel": {"rows": (X0, Y0, WIDE_L, 4.85),
+                   "right_head": (NARROW_X, Y0, NARROW_R, HEAD_H), "right": (NARROW_X, Y0 + 0.46, NARROW_R, 4.39)},
     "contents": {"contents_body": (1.2, Y0 - 0.25, 11.0, 5.1)},
     "disclaimer": {"disclaimer_body": (X0, Y0, W, 3.6), "data_notice": (X0, 5.7, W, 0.95)},
     # --- archetypes added for the 97-slide blueprint -------------------------

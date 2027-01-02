@@ -14,6 +14,35 @@ from typing import Any, Iterable
 
 MISSING_CAGR_LABEL = "CAGR not in the data room"
 REVENUE_BASES = ("accounts", "workbook", "CIM")
+_CAGR_CLAIM_RE = re.compile(
+    r"(?i)(?:~?\d+(?:\.\d+)?\s*%\s*(?:\d+\s*-?\s*year\s+)?CAGR|"
+    r"CAGR[^\n%]{0,24}\d+(?:\.\d+)?\s*%)"
+)
+_FY_EBITDA_CLAIM_RE = re.compile(
+    r"(?i)FY\s*(?:20)?(\d{2})\s+EBITDA"
+    r"(?:\s+\([^)]+\))?"
+    r"(?:\s+(?:of|was|is|fell|rose))?"
+    r"\s*(?:of\s+)?"
+    r"(-?\$?-?\d+(?:\.\d+)?)\s*M"
+)
+_DOLLAR_EBITDA_RE = re.compile(
+    r"(?i)(?:\$\s*)?(-?\d+(?:\.\d+)?)\s*M\s+EBITDA"
+    r"(?!\s*\([^)]*view\))"
+)
+_EBITDA_DOLLAR_RE = re.compile(
+    r"(?i)\bEBITDA\b(?!\s*\([^)]*view\))"
+    r"(?:\s+\([^)]+\))?"
+    r"(?:\s+(?:of|was|is))?"
+    r"\s*(?:of\s+)?"
+    r"(?:USD\s+|\$\s*)?(-?\d+(?:\.\d+)?)\s*M"
+)
+_MISSING_STATEMENTS_RE = re.compile(
+    r"(?i)(?:did not provide|were not provided|not provided).{0,80}"
+    r"(?:annual|historical).{0,40}(?:income statement|financial statement|accounts)"
+    r"|(?:annual|historical).{0,40}(?:income statement|financial statement).{0,40}"
+    r"(?:did not provide|were not provided|not provided|missing)"
+)
+_RAW_OBJECT_RE = re.compile(r"(?:\s*\(|^)\s*\{.*$|\s*\{[^{}]*['\"]value['\"].*$")
 
 _MONEY_RE = re.compile(
     r"(?P<prefix>\$)?\s*(?P<num>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*"
@@ -566,7 +595,7 @@ def label_revenue_headline(
     default_basis: str | None = None,
 ) -> str:
     raw = str(text or "")
-    if not raw or _TAM_RE.search(raw) or _ARR_RE.search(raw):
+    if not raw or _TAM_RE.search(raw):
         return raw
     if not _REVENUE_NEAR_RE.search(raw) and not re.search(r"(?i)\$\s*\d", raw):
         return raw
@@ -594,7 +623,8 @@ def label_revenue_headline(
         window = raw[max(0, match.start() - 48) : match.end() + 48]
         if "revenue" not in raw.lower() and not _REVENUE_NEAR_RE.search(window):
             continue
-        if _ARR_RE.search(window):
+        nearby = raw[max(0, match.start() - 16) : match.end() + 12]
+        if _ARR_RE.search(nearby):
             continue
         matched = match_revenue_basis(
             amount_m,
@@ -707,6 +737,353 @@ def closed_year_revenue_headline(deal_slug: str | None) -> str:
     return f"{year}revenue: " + "; ".join(bits) + "."
 
 
+def _millions(value: float) -> float:
+    return value / 1_000_000.0 if abs(value) >= 1000 else value
+
+
+def _qoe_year(period: str | None) -> int | None:
+    match = re.search(r"(?:FY)?(?:20)?(\d{2})", str(period or ""), re.I)
+    if not match:
+        return None
+    year = int(match.group(1))
+    return 2000 + year if year < 100 else year
+
+
+def _qoe_ebitda_views(deal_slug: str) -> dict[int, list[tuple[str, float]]]:
+    """CIM, management and diligence EBITDA from the current QoE workbook."""
+    try:
+        from agetic_cdd_api.services_fdd_store import get_current_run_id, load_qoe_workbook
+    except Exception:
+        return {}
+    run_id = get_current_run_id(deal_slug)
+    if not run_id:
+        return {}
+    try:
+        qoe = load_qoe_workbook(deal_slug, run_id)
+    except Exception:
+        return {}
+    if qoe is None:
+        return {}
+    year = _qoe_year(getattr(qoe, "period", None))
+    if year is None:
+        return {}
+    found: list[tuple[str, float]] = []
+    for view, raw in (
+        ("CIM", getattr(qoe, "cim_ebitda", None)),
+        ("management", getattr(qoe, "adjusted_ebitda_management", None)),
+        ("diligence", getattr(qoe, "adjusted_ebitda_diligence", None)),
+    ):
+        if raw is None:
+            continue
+        try:
+            found.append((view, _millions(float(raw))))
+        except (TypeError, ValueError):
+            continue
+    return {year: found} if found else {}
+
+
+@lru_cache(maxsize=32)
+def fy_ebitda_view_catalog(deal_slug: str | None) -> dict[int, tuple[tuple[str, float], ...]]:
+    """Every closed-year EBITDA view on the databook, in millions."""
+    slug = str(deal_slug or "").strip()
+    if not slug:
+        return {}
+    found: dict[int, list[tuple[str, float]]] = {}
+    try:
+        from agetic_cdd_api.services_comparisons import comparison_facts
+        from agetic_cdd_api.services_published_pages import _deal_id
+    except Exception:
+        comparison_facts = None  # type: ignore[assignment]
+        _deal_id = None  # type: ignore[assignment]
+    if comparison_facts is not None and _deal_id is not None:
+        deal_id = _deal_id(slug)
+        rows = []
+        if deal_id:
+            try:
+                rows = comparison_facts(deal_id)
+            except Exception:
+                rows = []
+        for row in rows:
+            if str(row.get("concept_id") or "") != "fin.pl.ebitda":
+                continue
+            if str(row.get("period_type") or "") != "FY" or str(row.get("basis") or "") != "ACTUAL":
+                continue
+            if row.get("value") is None or str(row.get("status") or "") not in {"SELECTED", "DERIVED"}:
+                continue
+            dims = {k: v for k, v in dict(row.get("dimensions") or {}).items() if k != "view"}
+            if dims:
+                continue
+            period_end = str(row.get("period_end") or "")[:10]
+            if len(period_end) < 4 or not period_end[:4].isdigit():
+                continue
+            year = int(period_end[:4])
+            raw_view = str((row.get("dimensions") or {}).get("view") or "unviewed total")
+            view = {
+                "REPORTED": "reported",
+                "MANAGEMENT": "management",
+                "CIM": "CIM",
+                "unviewed total": "management",
+            }.get(raw_view, raw_view.replace("_", " ").lower())
+            millions = _millions(float(row["value"]))
+            found.setdefault(year, [])
+            if not any(abs(millions - prior) < 0.0005 and view == name for name, prior in found[year]):
+                found[year].append((view, millions))
+    for year, items in _qoe_ebitda_views(slug).items():
+        found.setdefault(year, [])
+        for view, millions in items:
+            if not any(abs(millions - prior) < 0.0005 and view == name for name, prior in found[year]):
+                found[year].append((view, millions))
+    return {year: tuple(items) for year, items in found.items()}
+
+
+def _view_for_printed_ebitda(year: int, printed: float, catalog: dict[int, tuple[tuple[str, float], ...]]) -> str:
+    best: tuple[float, str] | None = None
+    for view, value in catalog.get(year) or ():
+        gap = abs(abs(printed) - abs(value))
+        if best is None or gap < best[0]:
+            best = (gap, view)
+    if best is None or best[0] > 0.002:
+        return ""
+    return best[1]
+
+
+def label_pl_ebitda_rows(
+    rows: list[list[str]],
+    deal_slug: str | None,
+) -> list[list[str]]:
+    """Name the EBITDA view beside each released FY figure."""
+    if not rows:
+        return rows
+    catalog = fy_ebitda_view_catalog(deal_slug) if deal_slug else {}
+    if not catalog:
+        return rows
+    out: list[list[str]] = []
+    pair = re.compile(r"(FY(\d{4}))=(-?\d+(?:\.\d+)?)(?!\s*\()")
+    for row in rows:
+        cells = list(row)
+        label = str(cells[0] if cells else "")
+        if not re.search(r"(?i)\bebitda\b", label) or re.search(r"(?i)margin", label):
+            out.append(cells)
+            continue
+        series = str(cells[1] if len(cells) > 1 else "")
+
+        def repl(match: re.Match[str]) -> str:
+            year = int(match.group(2))
+            try:
+                printed = float(match.group(3))
+            except ValueError:
+                return match.group(0)
+            view = _view_for_printed_ebitda(year, printed, catalog)
+            if not view:
+                return match.group(0)
+            tag = view if view.endswith("view") or view == "unviewed total" else f"{view} view"
+            return f"{match.group(1)}={match.group(3)} ({tag})"
+
+        cells[1] = pair.sub(repl, series)
+        out.append(cells)
+    return out
+
+
+def fill_closed_year_yoy_lines(
+    lines: list[dict[str, Any]],
+    deal_slug: str | None,
+) -> list[dict[str, Any]]:
+    """Fill YoY Growth from released closed-year revenue when both years exist."""
+    if not lines:
+        return lines
+    closed_fy = None
+    if deal_slug:
+        try:
+            from agetic_cdd_api.services_cdd_databook import deal_history_cutoff
+
+            _, closed_fy = deal_history_cutoff(deal_slug)
+        except Exception:
+            closed_fy = None
+    revenue = next(
+        (
+            line for line in lines
+            if str(line.get("metric_key") or "").strip().lower() == "revenue"
+            or re.search(r"(?i)^revenue\b", str(line.get("line_item") or ""))
+        ),
+        None,
+    )
+    years: dict[int, float] = {}
+    if isinstance(revenue, dict):
+        for key, value in revenue.items():
+            match = _FY_LINE_VALUE_RE.match(str(key))
+            if not match or value is None:
+                continue
+            year = int(match.group(1))
+            if closed_fy is not None and year > int(closed_fy):
+                continue
+            try:
+                years[year] = float(value)
+            except (TypeError, ValueError):
+                continue
+    if len(years) < 2 and deal_slug:
+        years = _closed_year_revenue_by_year(deal_slug, closed_fy)
+    if len(years) < 2:
+        return lines
+    yoy_values: dict[int, float] = {}
+    for year in sorted(years):
+        prior = years.get(year - 1)
+        if prior in (None, 0):
+            continue
+        yoy_values[year] = (years[year] - prior) / abs(prior) * 100.0
+    if not yoy_values:
+        return lines
+    out = [dict(line) for line in lines]
+    yoy = next((line for line in out if str(line.get("metric_key") or "") == "yoy_growth"), None)
+    if yoy is None:
+        yoy = {
+            "line_item": "YoY Growth (closed-year revenue)",
+            "metric_key": "yoy_growth",
+            "unit": "%",
+            "databook": True,
+            "databook_status": "proven",
+            "sources": list((revenue or {}).get("sources") or []),
+            "fy_status": {},
+        }
+        out.append(yoy)
+    else:
+        yoy["line_item"] = "YoY Growth (closed-year revenue)"
+        yoy["unit"] = yoy.get("unit") or "%"
+        yoy.pop("missing_years", None)
+    for year, value in yoy_values.items():
+        yoy[f"fy{year}_value"] = value
+        yoy.setdefault("fy_status", {})[str(year)] = "proven"
+        reasons = dict(yoy.get("fy_reasons") or {})
+        reasons[str(year)] = "Computed from closed-year revenue"
+        yoy["fy_reasons"] = reasons
+    closed_printed = [
+        year for year in yoy_values
+        if closed_fy is None or year <= int(closed_fy)
+    ]
+    if closed_printed and all(
+        int(str(key)[2:6]) <= int(closed_fy or 9999)
+        for key in yoy
+        if str(key).startswith("fy") and str(key).endswith("_value") and yoy.get(key) is not None
+    ):
+        yoy["databook_status"] = "proven"
+    return out
+
+
+def _closed_year_revenue_by_year(deal_slug: str, closed_fy: int | None) -> dict[int, float]:
+    """Closed-year FY revenue in millions from selected databook facts."""
+    try:
+        from agetic_cdd_api.services_comparisons import comparison_facts
+        from agetic_cdd_api.services_published_pages import _deal_id
+    except Exception:
+        return {}
+    deal_id = _deal_id(deal_slug)
+    if not deal_id:
+        return {}
+    try:
+        rows = comparison_facts(deal_id)
+    except Exception:
+        return {}
+    found: dict[int, float] = {}
+    for row in rows:
+        if str(row.get("concept_id") or "") != "fin.pl.revenue":
+            continue
+        if str(row.get("period_type") or "") != "FY" or str(row.get("basis") or "") != "ACTUAL":
+            continue
+        if row.get("value") is None or str(row.get("status") or "") not in {"SELECTED", "DERIVED"}:
+            continue
+        dims = {k: v for k, v in dict(row.get("dimensions") or {}).items() if k != "view"}
+        if dims:
+            continue
+        period_end = str(row.get("period_end") or "")[:10]
+        if len(period_end) < 4 or not period_end[:4].isdigit():
+            continue
+        year = int(period_end[:4])
+        if closed_fy is not None and year > int(closed_fy):
+            continue
+        found[year] = _millions(float(row["value"]))
+    return found
+
+
+_FY_LINE_VALUE_RE = re.compile(r"^fy(\d{4})_value$", re.I)
+
+
+def fill_closed_year_yoy_row(
+    rows: list[list[str]],
+    deal_slug: str | None,
+) -> list[list[str]]:
+    """Replace a missing YoY Growth display row from closed-year revenue."""
+    if not rows:
+        return rows
+    lines = []
+    for row in rows:
+        label = str(row[0] if row else "")
+        series = str(row[1] if len(row) > 1 else "")
+        line: dict[str, Any] = {"line_item": label, "metric_key": ""}
+        if re.search(r"(?i)^revenue\b", label):
+            line["metric_key"] = "revenue"
+        elif re.search(r"(?i)^yoy growth", label):
+            line["metric_key"] = "yoy_growth"
+        for match in re.finditer(r"FY(\d{4})=(-?\d+(?:\.\d+)?)", series):
+            line[f"fy{match.group(1)}_value"] = float(match.group(2))
+        lines.append(line)
+    filled = fill_closed_year_yoy_lines(lines, deal_slug)
+    yoy = next((line for line in filled if line.get("metric_key") == "yoy_growth"), None)
+    if yoy is None:
+        return rows
+    closed_fy = None
+    if deal_slug:
+        try:
+            from agetic_cdd_api.services_cdd_databook import deal_history_cutoff
+
+            _, closed_fy = deal_history_cutoff(deal_slug)
+        except Exception:
+            closed_fy = None
+    series = "; ".join(
+        f"FY{key[2:6]}={float(value):.2f}".rstrip("0").rstrip(".")
+        for key, value in sorted(yoy.items())
+        if str(key).startswith("fy") and str(key).endswith("_value") and value is not None
+        and (closed_fy is None or int(str(key)[2:6]) <= int(closed_fy))
+    )
+    if not series:
+        return rows
+    out = [list(row) for row in rows]
+    for row in out:
+        if re.search(r"(?i)^yoy growth", str(row[0] if row else "")):
+            row[0] = "YoY Growth (closed-year revenue)"
+            if len(row) > 1:
+                row[1] = series
+            if len(row) > 3:
+                row[3] = "proven"
+            return out
+    sample = list(out[0]) if out else ["", "", "", ""]
+    new_row = ["YoY Growth (closed-year revenue)", series]
+    if len(sample) > 2:
+        new_row.append("%")
+    if len(sample) > 3:
+        new_row.append("proven")
+    out.append(new_row)
+    return out
+
+
+def fill_closed_year_revenue_row(
+    rows: list[list[str]],
+    deal_slug: str | None,
+) -> list[list[str]]:
+    """Print closed-year revenue on a released row that only holds later years."""
+    headline = closed_year_revenue_headline(deal_slug)
+    if not rows or not headline:
+        return rows
+    missing = "closed-year values not on this released row"
+    out: list[list[str]] = []
+    for row in rows:
+        cells = list(row)
+        label = str(cells[0] if cells else "")
+        series = str(cells[1] if len(cells) > 1 else "")
+        if re.search(r"(?i)^revenue\b", label) and missing in series:
+            cells[1] = headline.rstrip(".")
+        out.append(cells)
+    return out
+
+
 def label_pl_revenue_rows(
     rows: list[list[str]],
     deal_slug: str | None,
@@ -735,6 +1112,208 @@ def label_pl_revenue_rows(
     return out
 
 
+def market_cagr_present(spec: dict[str, Any] | None) -> bool:
+    cagr = (spec or {}).get("cagr_pct")
+    if isinstance(cagr, dict):
+        return cagr.get("value") not in (None, "", "—", [])
+    if isinstance(cagr, (int, float)) and not isinstance(cagr, bool):
+        return True
+    if isinstance(cagr, str) and re.search(r"\d", cagr):
+        return True
+    return False
+
+
+def name_unbacked_market_cagr(text: str, spec: dict[str, Any] | None) -> str:
+    """Keep a stated market CAGR. Name the gap when a percent CAGR has no source."""
+    raw = str(text or "")
+    if not raw or market_cagr_present(spec):
+        return raw
+    if _CAGR_CLAIM_RE.search(raw):
+        return MISSING_CAGR_LABEL
+    return raw
+
+
+@lru_cache(maxsize=32)
+def labelled_fy_ebitda_views(deal_slug: str | None) -> dict[int, tuple[str, float, str]]:
+    """Latest closed-year EBITDA by view, preferring the reported view."""
+    slug = str(deal_slug or "").strip()
+    if not slug:
+        return {}
+    try:
+        from agetic_cdd_api.services_comparisons import comparison_facts
+        from agetic_cdd_api.services_published_pages import _deal_id
+    except Exception:
+        return {}
+    deal_id = _deal_id(slug)
+    if not deal_id:
+        return {}
+    chosen: dict[int, tuple[str, float, str, str]] = {}
+    try:
+        rows = comparison_facts(deal_id)
+    except Exception:
+        return {}
+    for row in rows:
+        if str(row.get("concept_id") or "") != "fin.pl.ebitda":
+            continue
+        if str(row.get("period_type") or "") != "FY":
+            continue
+        if str(row.get("basis") or "") != "ACTUAL":
+            continue
+        if row.get("value") is None:
+            continue
+        if str(row.get("status") or "") not in {"SELECTED", "DERIVED"}:
+            continue
+        dims = {k: v for k, v in dict(row.get("dimensions") or {}).items() if k != "view"}
+        if dims:
+            continue
+        period_end = str(row.get("period_end") or "")[:10]
+        if len(period_end) < 4 or not period_end[:4].isdigit():
+            continue
+        year = int(period_end[:4])
+        view = str((row.get("dimensions") or {}).get("view") or "unviewed total")
+        rank = "2" if view == "REPORTED" else "1" if view == "unviewed total" else "0"
+        prior = chosen.get(year)
+        if prior is None or rank > prior[3] or (rank == prior[3] and period_end >= prior[0]):
+            chosen[year] = (
+                period_end,
+                float(row["value"]),
+                str(row.get("currency") or "USD"),
+                rank,
+            )
+    out: dict[int, tuple[str, float, str]] = {}
+    for year, (_end, value, currency, rank) in chosen.items():
+        view = "reported" if rank == "2" else "unviewed total" if rank == "1" else "management"
+        out[year] = (view, value, currency)
+    return out
+
+
+def _labelled_ebitda_phrase(year: int, view: str, value: float, currency: str) -> str:
+    printed = value / 1_000_000.0 if abs(value) >= 1000 else value
+    return f"FY{year} EBITDA ({view} view) {currency} {printed:.3f}M"
+
+
+_NARRATIVE_EBITDA_RES = (
+    re.compile(
+        r"(?i)(?:normalized\s+)?(?:operating\s+)?EBITDA\s*\(\s*\$?\s*(-?\d+(?:\.\d+)?)\s*M\s*\)"
+        r"(?!\s*\([^)]*view\))"
+    ),
+    re.compile(
+        r"(?i)\$\s*(-?\d+(?:\.\d+)?)\s*M\s*/\s*-?\d+(?:\.\d+)?\s*%"
+        r"(?!\s*\([^)]*view\))"
+    ),
+    re.compile(
+        r"(?i)-?\d+(?:\.\d+)?\s*%\s*\(\s*\$?\s*(-?\d+(?:\.\d+)?)\s*M\s+on\b"
+        r"(?!\s*\([^)]*view\))"
+    ),
+)
+
+
+def _view_tag(view: str) -> str:
+    name = str(view or "").strip()
+    if not name:
+        return ""
+    if name.endswith("view"):
+        return name
+    return f"{name} view"
+
+
+def _catalog_match(
+    printed: float,
+    catalog: dict[int, tuple[tuple[str, float], ...]],
+    year: int | None = None,
+) -> tuple[int, str, float] | None:
+    years = [year] if year is not None and year in catalog else list(catalog)
+    best: tuple[float, int, str, float] | None = None
+    for item_year in years:
+        for view, value in catalog.get(item_year) or ():
+            gap = abs(abs(printed) - abs(value))
+            if best is None or gap < best[0]:
+                best = (gap, item_year, view, value)
+    if best is None or best[0] > 0.002:
+        return None
+    return best[1], best[2], best[3]
+
+
+def align_printed_fy_ebitda(text: str, deal_slug: str | None) -> str:
+    """Label a printed FY EBITDA figure with the matching databook or QoE view."""
+    raw = str(text or "")
+    views = labelled_fy_ebitda_views(deal_slug)
+    catalog = fy_ebitda_view_catalog(deal_slug)
+    if not raw or (not views and not catalog):
+        return raw
+
+    def repl(match: re.Match[str]) -> str:
+        year = 2000 + int(match.group(1))
+        amount_match = re.search(r"(-?\$?-?\d+(?:\.\d+)?)\s*M", match.group(0))
+        printed = None
+        if amount_match:
+            try:
+                printed = float(amount_match.group(1).replace("$", ""))
+            except ValueError:
+                printed = None
+        if printed is not None:
+            matched = _catalog_match(printed, catalog, year)
+            if matched is not None:
+                _year, view, _value = matched
+                tag = f"({_view_tag(view)})"
+                after = match.string[match.end(): match.end() + 16]
+                if tag in match.group(0) or tag in after:
+                    return match.group(0)
+                return f"{match.group(0)} {tag}"
+        labelled = views.get(year)
+        if labelled is None:
+            return match.group(0)
+        view, value, currency = labelled
+        return _labelled_ebitda_phrase(year, view, value, currency)
+
+    def repl_amount(match: re.Match[str]) -> str:
+        raw_amount = next((group for group in match.groups() if group), "")
+        try:
+            printed = float(str(raw_amount).replace("$", "").replace(",", ""))
+        except ValueError:
+            return match.group(0)
+        matched = _catalog_match(printed, catalog)
+        if matched is None:
+            return match.group(0)
+        _year, view, _value = matched
+        text_out = match.group(0)
+        tag = f"({_view_tag(view)})"
+        after = match.string[match.end(): match.end() + 16]
+        if tag in text_out or tag in after:
+            return text_out
+        amount = re.search(r"\$?\s*-?\d+(?:\.\d+)?\s*M", text_out)
+        if amount is None:
+            return f"{text_out} {tag}"
+        return f"{text_out[:amount.end()]} {tag}{text_out[amount.end():]}"
+
+    rewritten = _FY_EBITDA_CLAIM_RE.sub(repl, raw)
+    rewritten = _DOLLAR_EBITDA_RE.sub(repl_amount, rewritten)
+    rewritten = _EBITDA_DOLLAR_RE.sub(repl_amount, rewritten)
+    for pattern in _NARRATIVE_EBITDA_RES:
+        rewritten = pattern.sub(repl_amount, rewritten)
+    return rewritten
+
+
+def align_historical_company_note(text: str, deal_slug: str | None) -> str:
+    """Drop a missing-statements claim when closed-year databook revenue exists."""
+    raw = str(text or "")
+    if not raw or not deal_slug or not _MISSING_STATEMENTS_RE.search(raw):
+        return raw
+    headline = closed_year_revenue_headline(deal_slug)
+    if not headline:
+        return raw
+    return headline
+
+
+def strip_raw_object_text(text: str) -> str:
+    """Keep the stored sentence and drop a trailing raw object."""
+    raw = str(text or "").strip()
+    if not raw:
+        return raw
+    cleaned = _RAW_OBJECT_RE.sub("", raw).strip(" ;,")
+    return cleaned or raw
+
+
 def apply_pack_print_text(
     text: str,
     *,
@@ -747,11 +1326,14 @@ def apply_pack_print_text(
     if pack is None and deal_slug:
         pack = concentration_pack(deal_slug)
     rewritten = rewrite_concentration_text(text, pack)
-    return label_revenue_headline(
+    labelled = label_revenue_headline(
         rewritten,
         bases=bases or (load_revenue_bases(deal_slug) if deal_slug else None),
         sources=sources,
     )
+    labelled = align_printed_fy_ebitda(labelled, deal_slug)
+    labelled = align_historical_company_note(labelled, deal_slug)
+    return strip_raw_object_text(labelled)
 
 
 def market_volume_cells(spec: dict[str, Any] | None, *, fmt) -> list[tuple[str, str, str]]:

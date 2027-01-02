@@ -87,6 +87,57 @@ def _company(ctx: BuildContext) -> str:
     return ctx.deal_slug
 
 
+def _reporting_currency(ctx: BuildContext) -> str:
+    try:
+        from agetic_cdd_api.services_deal_profile import reporting_currency_for
+
+        code = reporting_currency_for(str(getattr(ctx, "deal_slug", "") or ""))
+        if code:
+            return str(code)
+    except Exception:
+        pass
+    profile = getattr(ctx, "profile", None)
+    currency = str(getattr(profile, "currency", "") or getattr(ctx, "currency", "") or "USD")
+    return currency or "USD"
+
+
+def _share_price_label(ctx: BuildContext) -> str:
+    return f"Equity / share ({_reporting_currency(ctx)})"
+
+
+def _labelled_ebitda_sentence(ctx: BuildContext) -> str:
+    """Name the databook EBITDA view the memo is willing to print."""
+    try:
+        from agetic_cdd_api.services_comparisons import comparison_facts
+        from agetic_cdd_api.services_published_pages import _deal_id
+    except Exception:
+        return ""
+    deal_id = _deal_id(str(ctx.deal_slug or ""))
+    if not deal_id:
+        return ""
+    rows = [
+        row for row in comparison_facts(deal_id)
+        if str(row.get("concept_id") or "") == "fin.pl.ebitda"
+        and str(row.get("period_type") or "") == "FY"
+        and str(row.get("basis") or "") == "ACTUAL"
+        and row.get("value") is not None
+        and str(row.get("status") or "") in {"SELECTED", "DERIVED"}
+        and not {k: v for k, v in dict(row.get("dimensions") or {}).items() if k != "view"}
+    ]
+    if not rows:
+        return ""
+    latest = max(str(row.get("period_end") or "")[:10] for row in rows)
+    at_latest = [row for row in rows if str(row.get("period_end") or "")[:10] == latest]
+    reported = next((row for row in at_latest if str((row.get("dimensions") or {}).get("view") or "") == "REPORTED"), None)
+    chosen = reported or next((row for row in at_latest if not (row.get("dimensions") or {}).get("view")), at_latest[0])
+    view = str((chosen.get("dimensions") or {}).get("view") or "unviewed total")
+    year = latest[:4]
+    value = float(chosen["value"])
+    currency = str(chosen.get("currency") or _reporting_currency(ctx))
+    printed = f"{currency} {value / 1_000_000:.3f}M" if abs(value) >= 1000 else f"{currency} {value:,.0f}"
+    return f"FY{year} EBITDA ({view.lower()} view) is {printed}."
+
+
 def _sector(ctx: BuildContext) -> str:
     if ctx.profile and ctx.profile.sector:
         return resolve_sector(str(ctx.profile.sector))
@@ -982,7 +1033,7 @@ def _divider(styles: dict, number: str, title: str, subtitle: str) -> list:
             ]
         )
     )
-    return [PageBreak(), block, PageBreak()]
+    return [block, PageBreak()]
 
 
 def _compose_market_risk(styles: dict, ctx: BuildContext, section: StorylineSection) -> list:
@@ -1850,6 +1901,14 @@ def _compose_exec_summary(styles: dict, ctx: BuildContext, section: StorylineSec
         bits.append(f"Overall rating: {score}/5" + (f" ({label})" if label else "") + ".")
     if conf:
         bits.append(f"Confidence: {conf}.")
+    blockers = spec.get("blockers") if isinstance(spec.get("blockers"), list) else []
+    named = [
+        str(item.get("item") or item.get("name") or "").strip()
+        for item in blockers
+        if isinstance(item, dict) and str(item.get("item") or item.get("name") or "").strip()
+    ]
+    if str(conf or "").lower() == "blocked" and named:
+        bits.append("Blocked pending: " + "; ".join(named[:4]) + ".")
     out.append(_snapshot_heading(styles))
     out.append(_insight(styles, " ".join(bits)))
     out.append(Spacer(1, 6))
@@ -2153,13 +2212,20 @@ def _compose_appendices(styles: dict, ctx: BuildContext, section: StorylineSecti
                 pass
             from agetic_cdd_api.report_market_deck import compact_fy_series
 
+            table_rows = [
+                [row[0], compact_fy_series(row[1], max_chars=96), row[2], row[3]]
+                for row in fin_rows
+            ]
+            try:
+                from agetic_cdd_api.services_pack_basis import label_pl_ebitda_rows
+
+                table_rows = label_pl_ebitda_rows(table_rows, ctx.deal_slug)
+            except Exception:
+                pass
             out.append(_data_table(
                 styles,
                 ["Line", "FY values", "Unit", "Status"],
-                [
-                    [row[0], compact_fy_series(row[1], max_chars=96), row[2], row[3]]
-                    for row in fin_rows
-                ],
+                table_rows,
                 [1.8 * inch, 2.6 * inch, 0.9 * inch, 1.0 * inch],
             ))
             if footnote:
@@ -2366,6 +2432,7 @@ def _build_ic_story(styles: dict, ctx: BuildContext, page_map: dict[str, str]) -
 # ---------------------------------------------------------------------------
 # Builder
 # ---------------------------------------------------------------------------
+
 
 class ICMemoBuilder(ReportBuilder):
     report_type = "ic_memo"

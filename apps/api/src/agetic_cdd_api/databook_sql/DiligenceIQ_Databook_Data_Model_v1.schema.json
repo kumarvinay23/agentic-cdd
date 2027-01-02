@@ -411,6 +411,7 @@
       "fin.pl.profit_before_tax",
       "fin.pl.income_tax",
       "fin.pl.net_income",
+      "fin.pl.net_income_before_dividend",
       "fin.bs.current_assets",
       "fin.bs.cash",
       "fin.bs.restricted_cash",
@@ -642,7 +643,8 @@
       "sec.pay.merchant_attrition_pct",
       "sec.pay.residuals",
       "fin.eq.shares_issued",
-      "fin.eq.shares_fully_diluted"
+      "fin.eq.shares_fully_diluted",
+      "deal.claimed_saving"
      ],
      "description": "must be an ontology concept"
     },

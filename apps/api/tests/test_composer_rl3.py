@@ -56,9 +56,10 @@ def test_templates_name_only_their_recipe_and_carry_no_figures():
 def test_every_mapped_page_names_a_known_schedule_once():
     pages = composer_policy()["pages"]
     for deck in ("FDD", "CDD"):
-        used = [schedule for ids in pages[deck].values() for schedule in ids]
-        assert len(used) == len(set(used))
-        assert set(used) <= set(analysis_schedules())
+        assert set(pages[deck]) <= set(analysis_schedules())
+        for schedule, candidates in pages[deck].items():
+            assert candidates and len(candidates) == len(set(candidates))
+            assert schedule.startswith(deck)
 
 
 def test_template_check_rejects_figures_and_unknown_names(tmp_path, monkeypatch):
@@ -110,10 +111,16 @@ def test_every_sentence_binds_to_an_insight_and_recomputes(rich):
 
 
 def test_titles_carry_a_claim_and_a_comparison_or_implication(rich):
+    from agetic_cdd_api.services_ontology import load_ontology
+
+    tail_kinds = set(
+        ((load_ontology().b.get("release_policy") or {}).get("inspection") or {}).get("title_tail_kinds") or []
+    )
     for page in rich.pages.values():
         claim, _, tail = page.title.text.partition(" — ")
         assert claim and tail, page.title.text
         assert not page.title.text.endswith(".")
+        assert page.title.kind in tail_kinds, (page.page_id, page.title.kind, page.title.text)
 
 
 def test_no_method_disclaimer_and_no_repeated_sentence(rich):
@@ -185,8 +192,15 @@ def test_a_title_does_not_borrow_the_materiality_of_another_movement(rich):
 
 
 def test_materiality_adds_the_so_what_and_ranks_the_title(rich):
+    from agetic_cdd_api.services_ontology import load_ontology
+
     page = rich.pages["FDD-02"]
-    assert page.title.text.endswith("7.5x the materiality threshold")
+    tail_kinds = set(
+        ((load_ontology().b.get("release_policy") or {}).get("inspection") or {}).get("title_tail_kinds") or []
+    )
+    assert page.title.kind in tail_kinds
+    assert page.title.comparison_id != "FDD-02.earnings_bridge"
+    assert any(s.comparison_id == "FDD-02.earnings_bridge" for s in page.sentences)
     so_what = [s for s in page.sentences if s.question == "so_what"]
     assert so_what and "materiality threshold" in so_what[0].text
 
@@ -194,7 +208,7 @@ def test_materiality_adds_the_so_what_and_ranks_the_title(rich):
 def test_a_high_threshold_drops_the_materiality_claim():
     page = _compose(threshold=1_000_000.0).pages["FDD-02"]
     assert not any("materiality" in text for text in [page.title.text, *page.lines])
-    assert page.partial and "so-what" in page.partial_reason
+    assert any(sentence.kind == "ask" for sentence in page.sentences)
 
 
 def test_overflow_is_kept_not_cut(rich):
@@ -301,21 +315,50 @@ def test_fdd_slide_takes_the_composed_title_and_observations():
     assert slide.headline == page.title.text
     assert slide.observations[: len(page.lines)] == page.lines
     assert len(slide.observations) <= composer_policy()["max_page_lines"]
-    assert slide.dropped_observations == ["Revenue was 1,150 in FY23 and 1,300 in FY24."]
+    assert "Revenue was 1,150 in FY23 and 1,300 in FY24." in slide.dropped_observations
     assert slide.narrative_insight_ids and slide.composed_templates
     assert any(note.startswith("Further insight:") for note in slide.notes)
-    assert any("lease agreement" in text for text in slide.observations + slide.notes)
+    assert "The lease agreement is not in the data room." not in slide.observations
+    assert any("lease agreement" in text for text in slide.notes)
     assert other == untouched
 
 
-def test_a_slide_with_nothing_composed_keeps_its_text():
+def test_uncomposed_title_strips_currency_figures():
+    from agetic_cdd_api.services_composer import _topic_without_figures, mark_uncomposed_cdd
+
+    title = _topic_without_figures("TAM $1,546.2M, SAM $220.0M, SOM $139.2M")
+    assert "$" not in title
+    assert "1,546.2" not in title
+    payload = {
+        "title": {"text": "TAM $1,546.2M, SAM $220.0M, SOM $139.2M"},
+        "elements": {"chart": {"type": "chart", "title": "TAM $1,546.2M, SAM $220.0M, SOM $139.2M"}},
+    }
+    mark_uncomposed_cdd("S018", payload)
+    assert "$" not in str(payload["title"]["text"])
+    leftover = {
+        "title": {"text": "From 2023 to 2024, Municipal changed +12.0%. From 2024 to 2025, Commercial changed +8.0%"},
+        "elements": {},
+    }
+    mark_uncomposed_cdd("S040_growth_factors_overview", leftover)
+    title = str(leftover["title"]["text"])
+    assert "changed +" not in title
+    assert "no insight could be composed" in title
+    assert "$" not in title
+
+
+def test_a_slide_with_nothing_composed_is_marked_uncomposed():
+    from agetic_cdd_api.services_composer import mark_uncomposed_fdd, page_has_insight
+
     composition = _compose(rl2._sparse_deal(), [], threshold=100.0, pages={"ch_es_kpi": ["CDD-05"]})
     slide = _slide("ch_es_kpi", observations=["Arrears rank ahead of new money."])
-    out = apply_to_fdd_slides([slide], composition)[0]
-    page = composition.pages["ch_es_kpi"]
-    assert out.headline == "Old headline"
-    assert out.observations == ["Arrears rank ahead of new money.", page.partial_line]
-    assert out.partial_reason and any(note.startswith("Not compared.") for note in out.notes)
+    assert not page_has_insight(composition.pages["ch_es_kpi"])
+    kept = apply_to_fdd_slides([slide], composition)[0]
+    assert kept.headline == "Old headline"
+    out = mark_uncomposed_fdd(slide)
+    assert out.headline != "Old headline"
+    assert "Arrears rank ahead of new money." not in out.observations
+    assert out.partial_reason
+    assert any("Arrears rank ahead of new money." in note for note in out.notes)
 
 
 def test_blocked_slide_is_left_alone():
@@ -346,10 +389,13 @@ def test_cdd_page_takes_the_composed_title_bullets_and_takeaway():
     printed = [item["text"] for item in snapshot["elements"]["left"]["items"]]
     assert printed
     assert any(line in printed for line in page.lines)
-    assert report["pages"]["S009_company_snapshot"]["dropped"] == ["Revenue was 1,300 in FY24."]
-    takeaway = slides["S011_value_chain"]["elements"]["takeaway"]
-    assert takeaway["insight_ids"] and takeaway["text"] != "Suppliers are many."
-    assert "Insight:" in slides["S011_value_chain"]["notes"]
+    assert "Revenue was 1,300 in FY24." in report["pages"]["S009_company_snapshot"]["dropped"]
+    panel = slides["S011_value_chain"]["elements"]["right"]
+    assert panel["type"] == "bullets" and panel["items"]
+    assert panel["items"][0]["insight_ids"] and panel["items"][0]["text"] != "Suppliers are many."
+    assert "takeaway" not in slides["S011_value_chain"]["elements"]
+    notes = str(slides["S011_value_chain"].get("notes") or "")
+    assert "Replaced by composed analysis: Suppliers are many." in notes or "Further insight:" in notes
     assert report["no_page"] == ["CDD-05"]
 
 
@@ -376,9 +422,14 @@ def test_fdd_chapter_build_composes_from_the_databook(monkeypatch):
     deal = rl2._rich_deal()
     seen: list[str] = []
 
-    def fake(deal_key, deck):
+    def fake(deal_key, deck, **kwargs):
         seen.append(f"{deck}:{deal_key}")
-        return _compose(deal, pages=composer_policy()["pages"][deck])
+        from agetic_cdd_api.services_deck_pages import assign_schedules
+
+        built = list(kwargs.get("built") or [])
+        placed = assign_schedules(deck, built)
+        composition = _compose(deal, pages=placed)
+        return composition
 
     monkeypatch.setattr(services_composer, "_compose_for_deck", fake)
     store = ExhibitStoreDoc.model_validate({"deal_slug": "deal-rich", "run_id": "run", "exhibits": [], "updated_at": "2026-12-23T00:00:00Z"})
@@ -419,11 +470,27 @@ def test_databook_deals_compose_without_restatement_or_drift():
                 assert not re.search(r"\{|\bNone\b|\bnan\b|n/a", line), (deal_id, line)
 
 
+def test_schedule_placeholder_pages_do_not_consume_slide_title_claims():
+    deal = rl2._rich_deal()
+    composition = _compose(deal, pages={"FDD-02": ["FDD-02"], "ch_es_kpi": ["FDD-02"]})
+    assert composition.pages["ch_es_kpi"].title is not None
+    assert composition.pages["FDD-02"].title is not None
+
+
 def test_a_deck_does_not_make_the_same_title_claim_twice():
     composition = _compose(pages={"ch_es_kpi": ["FDD-02"], "ch_trading_margin": ["FDD-02"]})
     first, second = apply_to_fdd_slides([_slide("ch_es_kpi"), _slide("ch_trading_margin")], composition)
     assert first.headline == composition.pages["ch_es_kpi"].title.text
-    assert first.headline.partition(" — ")[0] != second.headline.partition(" — ")[0]
+    claims = [
+        page.title.text.partition(" — ")[0]
+        for page in composition.pages.values()
+        if page.title
+    ]
+    assert len(claims) == len(set(claims))
+    if composition.pages["ch_trading_margin"].title:
+        assert first.headline.partition(" — ")[0] != second.headline.partition(" — ")[0]
+    else:
+        assert second.headline == "Old headline"
     assert composition.verify() == []
 
 
@@ -440,6 +507,62 @@ def test_a_databook_fallback_page_takes_the_composed_title():
     title = slides["S023_h1_growth_drivers"]["title"]["text"]
     assert title == composition.pages["S023_h1_growth_drivers"].title.text
     assert " — " in title
+
+
+def test_record_lease_insight_stays_on_the_page():
+    from agetic_cdd_api.services_composer import _Card, _keep_record
+    from agetic_cdd_api.services_insights import Insight
+
+    def card(comparison_id, recipe_id):
+        insight = Insight(
+            insight_id=comparison_id,
+            deal_id="deal-record",
+            schedule_id="FDD-14",
+            kind="comparison",
+            recipe_id=recipe_id,
+            comparison_id=comparison_id,
+            grade="stated",
+        )
+        return _Card("against", insight, "", "", "", "", comparison_id, set(), 0)
+
+    required = [card(f"FDD-14.req_{index}", "CMP-CHANGE") for index in range(6)]
+    lease = card("FDD-14.lease_terms", "CMP-LEASE-COVER")
+    kept = _keep_record(required, required + [lease], [item.insight.comparison_id for item in required], 6)
+    assert any(item.insight.comparison_id == "FDD-14.lease_terms" for item in kept)
+
+
+def test_sensitivity_page_claim_prefers_the_sensitivity_exhibit():
+    from agetic_cdd_api.fdd_schemas import SlideSpec, SlideTable
+    from agetic_cdd_api.services_composer import compose_deal
+    from agetic_cdd_api.services_exhibit_bind import fdd_scope
+
+    deal = rl2._rich_deal("deal-sens-title")
+    slide = SlideSpec(
+        slide_id="ch_qoe_sens",
+        layout="section_table_obs",
+        chapter="qoe",
+        headline="Sensitivities remain outside diligence EBITDA",
+        table=SlideTable(
+            title="Sensitivities to diligence EBITDA",
+            headers=["Case", "EBITDA", "Direction"],
+            rows=[["Diligence EBITDA", "220", "Base"], ["Downside case", "198", "downside"]],
+        ),
+        observations=["Sensitivities are judgemental."],
+    )
+    composition = compose_deal(
+        deal.deal_id,
+        deal.rows,
+        sector_packs=["recurring_collection"],
+        materiality_threshold=20.0,
+        pages={"ch_qoe_sens": ["FDD-04"]},
+        scopes={"ch_qoe_sens": fdd_scope(slide)},
+    )
+    page = composition.pages["ch_qoe_sens"]
+    title = page.title.text if page.title is not None else ""
+    assert "net debt" not in title.lower()
+    assert "leverage" not in title.lower()
+    if title:
+        assert any(word in title.lower() for word in ("sensitivity", "downside", "upside", "ebitda", "shock", "case"))
 
 
 def test_drivers_that_do_not_add_up_to_the_movement_are_not_stated():

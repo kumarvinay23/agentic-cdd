@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from agetic_cdd_api.services_fact_repository import facts_for, update_fact
+from agetic_cdd_api.services_fact_repository import selected_fact, update_fact
 from agetic_cdd_api.services_ontology import load_ontology
 
 _CHOSEN = {"SELECTED", "DERIVED"}
@@ -40,13 +40,10 @@ def resolve_fact(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _peer(row: dict[str, Any]) -> dict[str, Any] | None:
-    key = _key(row)
-    for fact in facts_for(str(row.get("deal_id") or "")):
-        if fact.get("fact_id") == row.get("fact_id") or fact.get("status") not in _CHOSEN:
-            continue
-        if _key(fact) == key:
-            return fact
-    return None
+    peer = selected_fact(row)
+    if peer is None or peer.get("status") not in _CHOSEN:
+        return None
+    return peer
 
 
 def _outcome(current: dict[str, Any], incoming: dict[str, Any]) -> tuple[bool, str]:
@@ -82,13 +79,15 @@ def _family(row: dict[str, Any], families: dict[str, str]) -> str:
 
 
 def _doc_type(row: dict[str, Any]) -> str:
-    if row.get("doc_type"):
-        return str(row["doc_type"])
-    if row.get("status") == "DERIVED":
+    if row.get("status") == "DERIVED" and not row.get("doc_id"):
         return "CALCULATED"
-    from agetic_cdd_api.services_document_register import document_type
+    from agetic_cdd_api.services_document_register import document_row, document_type
+    from agetic_cdd_api.services_statement_reader import authority_type_for
 
-    return document_type(str(row.get("doc_id") or "")) or ""
+    registered = document_row(str(row.get("doc_id") or ""))
+    typed = str(row.get("doc_type") or (registered or {}).get("doc_type") or document_type(str(row.get("doc_id") or "")) or "")
+    file_name = str(row.get("file_name") or (registered or {}).get("file_name") or (row.get("mapping") or {}).get("file_name") or "")
+    return authority_type_for(typed, file_name) or typed
 
 
 def _key(row: dict[str, Any]) -> tuple:

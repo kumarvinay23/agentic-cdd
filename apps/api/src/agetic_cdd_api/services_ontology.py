@@ -17,13 +17,28 @@ _LOADED: Ontology | None = None
 
 
 def norm(s) -> str:
-    s = str(s).lower().replace("&amp;", "&").replace("&", " and ")
-    s = re.sub(r"[^a-z0-9%'#= +-]", " ", s)
-    return re.sub(r"\s+", " ", s).strip(" -/:'")
+    s = str(s).lower().replace("&amp;", "&").replace("&", " and ").replace("-", " ")
+    s = re.sub(r"[^a-z0-9%'#= +]", " ", s)
+    return re.sub(r"\s+", " ", s).strip(" /:'")
 
 
 def has_phrase(text: str, phrase: str) -> bool:
     return bool(re.search(r"(^|[\s(-])" + re.escape(phrase) + r"($|[\s)-])", text))
+
+
+def _signature_hit(text: str, word: str) -> bool:
+    phrase = norm(word)
+    if has_phrase(text, phrase):
+        return True
+    if phrase and not phrase.endswith("s") and has_phrase(text, phrase + "s"):
+        return True
+    return False
+
+
+def is_bs_plug_label(label) -> bool:
+    """True when a caption is the liabilities-and-equity total, not equity or liabilities alone."""
+    text = norm(label)
+    return bool(re.search(r"liabilit\w*", text) and re.search(r"\bequity\b", text))
 
 
 class Ontology:
@@ -54,6 +69,8 @@ class Ontology:
         """Concept candidates for a label within the given statements. Exact > longest contained synonym; LINE rows lean to
         line concepts, subtotal rows to subtotal concepts."""
         n = norm(label); best = {}
+        if "BS" in statements and is_bs_plug_label(n) and "fin.bs.total_liabilities_and_equity" in self.concepts:
+            return [("fin.bs.total_liabilities_and_equity", 1.0, "EXACT", "CORE")]
         for s, cid, src in self.terms:
             c = self.concepts[cid]
             if c["statement"] not in statements: continue
@@ -92,6 +109,9 @@ class Ontology:
 
     def section_class(self, statement, label):
         n = norm(label)
+        # A liabilities-and-equity caption is the statement plug, not an equity section.
+        if statement == "BS" and is_bs_plug_label(n):
+            return None
         return next((cls for p, st, cls in self.sections if st == statement and has_phrase(n, p)), None)
 
     def default_class(self, cid):
@@ -101,11 +121,16 @@ class Ontology:
         return None
 
     def detect_statement(self, labels):
-        t = " | ".join(norm(l) for l in labels)
-        for st in ("BS", "CF", "PL"):
-            if all(any(has_phrase(t, norm(w)) for w in group) for group in self.signatures[st]): return st
-        return None
-
+        normalised = [norm(label) for label in labels]
+        text = " | ".join(normalised)
+        # "Deferred revenue" is a balance-sheet caption. It must not satisfy the P&L revenue signature.
+        profit_and_loss = " | ".join(
+            label for label in normalised if not re.search(r"\b(deferred|unearned)\b", label)
+        )
+        for statement in ("BS", "CF", "PL"):
+            haystack = profit_and_loss if statement == "PL" else text
+            if all(any(_signature_hit(haystack, word) for word in group) for group in self.signatures[statement]):
+                return statement
 
 def load_ontology(bundle_path: str | None = None) -> Ontology:
     """Load the bundle once. A later call returns the same object."""

@@ -573,10 +573,17 @@ def _export_chapter_pptx(
     # Fix 8 / A3 — refuse deck production while open block flags sit on FDD
     # schedules, including hard footing failures discovered on chapter slides.
     from agetic_cdd_api.services_fdd_deck_gate import assert_deck_release_allowed
+    from agetic_cdd_api.services_rule_checker import recheck_deal_rules
 
-    # Fast path: ontology block flags alone are enough to refuse before render.
-    assert_deck_release_allowed(str(getattr(ctx, "deal_slug", "") or ""))
+    deal_key = str(getattr(ctx, "deal_slug", "") or "")
+    # Fast path: already-open block flags refuse before the chapter render.
+    assert_deck_release_allowed(deal_key)
+    # QoE writes the bridge back before the release gate reads the flags.
     manifest, store, spec, rendered = _cached_bundle_and_render(ctx, kind="deck")
+    from agetic_cdd_api.services_published_pages import _deal_id
+
+    recheck_deal_rules(_deal_id(deal_key) or deal_key)
+    assert_deck_release_allowed(deal_key)
     chapter_slides = list(getattr(spec, "slides", None) or [])
     extra_flags: list[dict] = []
     if chapter_slides:
@@ -596,10 +603,19 @@ def _export_chapter_pptx(
     if chapter_slides:
         from agetic_cdd_api.services_release import assert_reasoning_release
 
+        from agetic_cdd_api.services_deck_pipeline import last_pipeline
+
+        pipeline = last_pipeline(str(getattr(ctx, "deal_slug", "") or ""), "FDD")
+        from agetic_cdd_api.services_fdd_register import load_deal_register
+
+        findings, requests = load_deal_register(str(getattr(ctx, "deal_slug", "") or ""))
         assert_reasoning_release(
             str(getattr(ctx, "deal_slug", "") or ""),
             report_type="FDD",
             slides=chapter_slides,
+            findings=findings,
+            requests=requests,
+            pipeline_faults=pipeline.release_faults() if pipeline is not None else [],
         )
     if chapter_slides:
         from agetic_cdd_api.services_fdd_chapters import default_chrome
@@ -618,6 +634,9 @@ def _export_chapter_pptx(
             slides=chapter_slides,
             company=company,
         )
+        from agetic_cdd_api.services_release import inspect_release_deck
+
+        inspect_release_deck(path, deal_key=str(ctx.deal_slug or ""), report_type="FDD", slides=chapter_slides)
         return _artifact_relpath(path, ctx.deal_slug)
 
     pages = _published_pages(ctx)

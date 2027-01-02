@@ -492,7 +492,7 @@ def _build_gl_map(
                 "category": label,
                 "gl_accounts": [],
                 "amount": _NA,
-                "share_pct": 0.0,
+                "share_pct": None,
                 "mapped_to": "Cost of sales" if label.startswith("Materials") or label.startswith("Direct") else "Operating costs",
                 "source": row.get("source") or _DOC_CITE,
                 "notes": _MAP_RULE,
@@ -530,7 +530,7 @@ def _build_gl_map(
                 "category": label,
                 "gl_accounts": ", ".join(str(a) for a in accounts[:8]) if accounts else _NA,
                 "amount": slot.get("amount") or _NA,
-                "share_pct": share if isinstance(share, (int, float)) and share else None,
+                "share_pct": share if isinstance(share, (int, float)) else None,
                 "mapped_to": slot.get("mapped_to") or "Operating costs",
                 "source": slot.get("source") or _DOC_CITE,
                 "notes": _MAP_RULE,
@@ -1673,7 +1673,10 @@ def _normalise_llm_spec(
 
     bom = llm.get("bom_components") if isinstance(llm.get("bom_components"), list) else []
     bom = [
-        {"category": _clean(b.get("category"), 60), "share_pct": _num(b.get("share_pct"))}
+        {
+            "category": _clean(b.get("category"), 60),
+            "share_pct": None if _num(b.get("share_pct")) in {None, 0.0} and b.get("share_pct") in {None, "", 0, 0.0} else _num(b.get("share_pct")),
+        }
         for b in bom
         if isinstance(b, dict) and b.get("category")
     ] or heur.get("bom_components") or []

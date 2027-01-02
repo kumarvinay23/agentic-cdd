@@ -37,6 +37,27 @@ def _write_agent(root: Path, slug: str, key: str, spec: dict) -> None:
     )
 
 
+def test_margin_keys_are_not_read_as_ebitda() -> None:
+    from agetic_cdd_api.services_export_consistency import _kpis_from_historical, _parse_perf_key
+
+    assert _parse_perf_key("ebitda_margin_fy2027_usd_m") is None
+    assert _parse_perf_key("ebitda_fy2027_usd_m") == ("ebitda", 2027)
+    mapped = _kpis_from_historical(
+        {
+            "performance_metrics": {
+                "ebitda_margin_fy2027_usd_m": 0.018,
+                "ebitda_fy2025_usd_m": -0.041,
+            },
+            "pl_lines": [
+                {"metric_key": "ebitda", "fy2025_value": 0.572, "fy2027_value": 0.325},
+            ],
+        }
+    )
+    assert mapped["ebitda"][2025] == 0.572
+    assert mapped["ebitda"][2027] == 0.325
+    assert "ebitda_margin" not in mapped
+
+
 def test_export_consistency_flags_kpi_mismatch(deal_root: Path) -> None:
     slug = "consist-1"
     _write_agent(

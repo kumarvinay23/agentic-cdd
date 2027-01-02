@@ -17,6 +17,7 @@ import ast
 import hashlib
 import json
 import logging
+import calendar
 import math
 import os
 import re
@@ -114,6 +115,33 @@ def comparison_selectors() -> dict[str, dict[str, Any]]:
 
 def comparison_reason_codes() -> dict[str, str]:
     return {item["code"]: item["meaning"] for item in load_ontology().b.get("comparison_reason_codes") or []}
+
+
+def ratio_units_compatible(numerator_unit: str | None, denominator_unit: str | None) -> bool:
+    """True when two units can form a cover, share, or period count."""
+    top = str(numerator_unit or "").upper()
+    bottom = str(denominator_unit or "").upper()
+    if not top or not bottom:
+        return True
+    if top == bottom:
+        return True
+    return (top, bottom) == ("CURRENCY", "CURRENCY_PER_UNIT")
+
+
+def ratio_pick_units_ok(rows: Iterable[FactRow]) -> bool:
+    items = [row for row in rows if isinstance(row, Mapping)]
+    if len(items) < 2:
+        return True
+    return ratio_units_compatible(items[0].get("unit_type"), items[1].get("unit_type"))
+
+
+def insight_ratio_units_ok(insight: Any, facts: Mapping[str, Mapping[str, Any]]) -> bool:
+    """False when a stored ratio insight divides incompatible units."""
+    if str(getattr(insight, "recipe_id", "") or "") != "CMP-RATIO":
+        return True
+    ids = list(getattr(insight, "input_fact_ids", None) or [])
+    rows = [facts.get(str(fact_id)) or {} for fact_id in ids]
+    return ratio_pick_units_ok(rows)
 
 
 def sector_pack_dirs() -> list[Path]:
@@ -216,6 +244,12 @@ def run_comparisons(
         except _Skip as skip:
             run.not_computable.append(reason(skip.code, skip.detail))
             continue
+        if str(spec.get("recipe") or "") == "CMP-RATIO":
+            kept = [pick for pick in picks if ratio_pick_units_ok(pick.rows)]
+            if picks and not kept:
+                run.not_computable.append(reason("NOT_COMPUTABLE", "the two inputs have units that cannot form a ratio"))
+                continue
+            picks = kept
         built, error = 0, ""
         for pick in picks:
             try:
@@ -251,7 +285,71 @@ def last_comparison_run(deal_id: str) -> Optional[ComparisonRun]:
     return _LAST_RUNS.get(deal_id)
 
 
+def comparison_coverage_report(
+    deal_id: str,
+    facts: Optional[Iterable[FactRow]] = None,
+    *,
+    sector_packs: Optional[Iterable[str]] = None,
+    run: Optional[ComparisonRun] = None,
+) -> dict[str, Any]:
+    """Each required comparison that could not run, with its reason and the concepts behind it."""
+    given = None if facts is None else [dict(row) for row in facts]
+    rows = with_annual_rollups(comparison_facts(deal_id) if given is None else given)
+    packs = list(sector_packs) if sector_packs is not None else deal_sector_packs(deal_id)
+    run = run or run_comparisons(deal_id, given, sector_packs=packs)
+    specs = {str(spec["id"]): spec for spec in required_comparisons(None, packs)}
+    pool = _Pool(rows)
+    meanings = comparison_reason_codes()
+    skipped: list[dict[str, Any]] = []
+    for item in run.not_computable:
+        spec = specs.get(item.comparison_id) or {}
+        concepts = [str(spec["concept"])] if spec.get("concept") else []
+        concepts += [str(_role(role).get("concept") or "") for role in spec.get("concepts") or []]
+        concepts = [concept for concept in dict.fromkeys(concepts) if concept]
+        named = [concept for concept in concepts if re.search(rf"(?<![\w.]){re.escape(concept)}(?![\w.])", item.detail)]
+        absent = [concept for concept in concepts if not pool.primary.get(concept)]
+        skipped.append({
+            "schedule_id": item.schedule_id,
+            "comparison_id": item.comparison_id,
+            "recipe_id": item.recipe_id,
+            "kind": str(spec.get("kind") or ""),
+            "selector": str(spec.get("select") or ""),
+            "reason_code": item.reason_code,
+            "reason": meanings.get(item.reason_code, ""),
+            "detail": item.detail,
+            "missing_concepts": named or absent or concepts,
+            "absent_concepts": absent,
+            **({"pack_id": item.pack_id} if item.pack_id else {}),
+        })
+    failed = {item["comparison_id"] for item in skipped}
+    built = {spec_id for spec_id in specs if spec_id not in failed}
+    by_schedule: dict[str, dict[str, int]] = {}
+    for spec in specs.values():
+        bucket = by_schedule.setdefault(str(spec["schedule_id"]), {"required": 0, "computed": 0, "not_computable": 0})
+        bucket["required"] += 1
+        bucket["computed"] += int(str(spec["id"]) in built)
+    for item in skipped:
+        if item["schedule_id"] in by_schedule:
+            by_schedule[item["schedule_id"]]["not_computable"] += 1
+    absent_counts = Counter(concept for item in skipped for concept in item["absent_concepts"])
+    return {
+        "deal_id": deal_id,
+        "required": len(specs),
+        "computed": len(built),
+        "not_computable_count": len(skipped),
+        "by_reason": dict(Counter(item["reason_code"] for item in skipped).most_common()),
+        "by_schedule": by_schedule,
+        "absent_concepts": dict(absent_counts.most_common()),
+        "not_computable": skipped,
+    }
+
+
 def with_annual_rollups(rows: list[FactRow]) -> list[FactRow]:
+    """Add in-memory FY, YTD, member-total and materiality facts derived from stored figures."""
+    return _with_materiality_fact(_with_market_rate_totals(_with_member_totals(_with_ytd_rollups(_with_fy_rollups(rows)))))
+
+
+def _with_fy_rollups(rows: list[FactRow]) -> list[FactRow]:
     """Add an in-memory FY total when twelve selected months cover a fiscal year and no FY fact exists."""
     existing = {
         (
@@ -310,6 +408,282 @@ def with_annual_rollups(rows: list[FactRow]) -> list[FactRow]:
         })
         existing.add(marker)
     return list(rows) + rolled
+
+
+def _fy_end_month(rows: list[FactRow]) -> Optional[int]:
+    months = [end.month for row in rows if row.get("period_type") == "FY" for end in [_end(row)] if end is not None]
+    return max(set(months), key=months.count) if months else None
+
+
+def _month_shift(end: date, months: int) -> date:
+    month = end.month - 1 + months
+    year = end.year + month // 12
+    month = month % 12 + 1
+    day = min(end.day, calendar.monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+def _with_ytd_rollups(rows: list[FactRow]) -> list[FactRow]:
+    """Add an in-memory YTD total from stored months when the same months exist this year and last."""
+    statuses = set(comparison_policy().get("statuses") or ["SELECTED", "DERIVED"])
+    existing = {
+        (
+            str(row.get("concept_id") or ""),
+            str(row.get("basis") or ""),
+            str(row.get("period_end") or "")[:10],
+            json.dumps(row.get("dimensions") or {}, sort_keys=True),
+        )
+        for row in rows
+        if row.get("period_type") == "YTD"
+    }
+    fy_month = _fy_end_month(rows) or 12
+    month_rows = [
+        row for row in rows
+        if row.get("period_type") == "FM" and row.get("value") is not None and row.get("status") in statuses
+    ]
+    latest = max((_end(row) for row in month_rows if _end(row) is not None), default=None)
+    if latest is None:
+        return rows
+    start_month = (fy_month % 12) + 1
+    months_covered = (latest.month - start_month) % 12 + 1
+    groups: dict[tuple, dict[tuple[int, int], FactRow]] = {}
+    for row in month_rows:
+        end = _end(row)
+        if end is None:
+            continue
+        nature = str((load_ontology().concepts.get(str(row.get("concept_id") or "")) or {}).get("period_nature") or "duration")
+        if nature != "duration":
+            continue
+        dims = json.dumps(row.get("dimensions") or {}, sort_keys=True)
+        key = (str(row.get("concept_id") or ""), str(row.get("basis") or ""), dims, str(row.get("entity_id") or ""))
+        groups.setdefault(key, {})[(end.year, end.month)] = row
+    rolled: list[FactRow] = []
+    ends = [latest, date(latest.year - 1, latest.month, min(latest.day, calendar.monthrange(latest.year - 1, latest.month)[1]))]
+    for key, by_month in groups.items():
+        concept, basis, dims, entity = key
+        for ytd_end in ends:
+            window: list[FactRow] = []
+            cursor = _month_shift(ytd_end, 1 - months_covered)
+            for _ in range(months_covered):
+                match = by_month.get((cursor.year, cursor.month))
+                if match is None:
+                    window = []
+                    break
+                window.append(match)
+                cursor = _month_shift(cursor, 1)
+            if len(window) != months_covered:
+                continue
+            last = window[-1]
+            period_end = str(last.get("period_end") or "")[:10]
+            marker = (concept, basis, period_end, dims)
+            if marker in existing:
+                continue
+            rolled.append({
+                **dict(last),
+                "fact_id": "ytdroll-" + hashlib.sha1(f"{concept}|{basis}|{period_end}|{dims}|{entity}".encode()).hexdigest()[:12],
+                "value": sum(float(row["value"]) for row in window),
+                "period_type": "YTD",
+                "period_end": period_end,
+                "months_covered": months_covered,
+                "status": "DERIVED",
+                "derived_from": [str(row["fact_id"]) for row in window],
+                "source_location_ids": list(dict.fromkeys(loc for row in window for loc in (row.get("source_location_ids") or []))),
+            })
+            existing.add(marker)
+    return list(rows) + rolled
+
+
+def _with_materiality_fact(rows: list[FactRow]) -> list[FactRow]:
+    """Add the deal materiality threshold from stored earnings and revenue when it is not already on record."""
+    from agetic_cdd_api.services_insights import _fallback_materiality, _latest_amount, _usable_statuses
+
+    policy = (load_ontology().b.get("insight_policy") or {}).get("materiality") or {}
+    concept = str(policy.get("concept_id") or "")
+    usable = set(_usable_statuses()) - {"COMPARATIVE"}
+    if not concept or any(row.get("concept_id") == concept and row.get("status") in usable and row.get("value") is not None for row in rows):
+        return rows
+    amount = _fallback_materiality(rows, usable)
+    if amount is None:
+        return rows
+    periods = [str(item) for item in policy.get("period_preference") or ["FY", "LTM"]]
+    source = _latest_amount(rows, str(policy.get("fallback_concept_id") or ""), usable, periods) or _latest_amount(
+        rows, str(policy.get("revenue_concept_id") or ""), usable, periods
+    )
+    if source is None:
+        return rows
+    deal_id = str(source.get("deal_id") or next((row.get("deal_id") for row in rows if row.get("deal_id")), ""))
+    derived = [
+        str(row["fact_id"]) for row in rows
+        if row.get("concept_id") in {policy.get("fallback_concept_id"), policy.get("revenue_concept_id")}
+        and row.get("fact_id") and row.get("status") in usable
+    ][:2]
+    fact_id = "mat-" + hashlib.sha1(f"{deal_id}|{concept}|{amount}".encode()).hexdigest()[:12]
+    return list(rows) + [{
+        "fact_id": fact_id,
+        "deal_id": deal_id,
+        "entity_id": source.get("entity_id") or "CONSOLIDATED",
+        "concept_id": concept,
+        "value": float(amount),
+        "unit_type": "CURRENCY",
+        "currency": source.get("currency"),
+        "period_type": "POINT",
+        "period_end": source.get("period_end"),
+        "basis": "ACTUAL",
+        "dimensions": {},
+        "status": "DERIVED",
+        "evidence_tier": source.get("evidence_tier") or "B",
+        "source_location_ids": list(source.get("source_location_ids") or []),
+        "derived_from": derived or [str(source["fact_id"])],
+        "formula": "FDD materiality on the latest full year or LTM",
+    }]
+
+
+def _split_dims(row: FactRow) -> dict[str, Any]:
+    dims = dict(row.get("dimensions") or {})
+    dims.pop("view", None)
+    return dims
+
+
+def _with_member_totals(rows: list[FactRow]) -> list[FactRow]:
+    """Add a derived total when a concept is stored only as members of one dimension."""
+    statuses = set(comparison_policy().get("statuses") or ["SELECTED", "DERIVED"])
+    views = [str(item) for item in comparison_policy().get("total_view_preference") or []]
+    existing = {
+        (
+            str(row.get("concept_id") or ""),
+            str(row.get("basis") or ""),
+            str(row.get("period_type") or ""),
+            str(row.get("period_end") or "")[:10],
+            str(row.get("entity_id") or ""),
+        )
+        for row in rows
+        if row.get("value") is not None and row.get("status") in statuses and not _split_dims(row)
+    }
+    grouped: dict[tuple, list[FactRow]] = {}
+    for row in rows:
+        if row.get("value") is None or row.get("status") not in statuses:
+            continue
+        split = _split_dims(row)
+        if len(split) != 1:
+            continue
+        view = str((row.get("dimensions") or {}).get("view") or "")
+        key = (
+            str(row.get("concept_id") or ""),
+            str(row.get("basis") or ""),
+            str(row.get("period_type") or ""),
+            str(row.get("period_end") or "")[:10],
+            str(row.get("entity_id") or ""),
+            view,
+            next(iter(split)),
+        )
+        grouped.setdefault(key, []).append(row)
+    preferred_view: dict[tuple[str, str, str], tuple[int, str]] = {}
+    for key in grouped:
+        concept, basis, _period_type, _period_end, entity, view, _dimension = key
+        concept_key = (concept, basis, entity)
+        rank = views.index(view) if view in views else (len(views) if view else -1)
+        current = preferred_view.get(concept_key)
+        if current is None or rank < current[0]:
+            preferred_view[concept_key] = (rank, view)
+    chosen: dict[tuple, list[FactRow]] = {}
+    for key, items in grouped.items():
+        concept, basis, period_type, period_end, entity, view, _dimension = key
+        total_key = (concept, basis, period_type, period_end, entity)
+        if total_key in existing or not items:
+            continue
+        if view != preferred_view.get((concept, basis, entity), (0, view))[1]:
+            continue
+        chosen[total_key] = items
+    rolled: list[FactRow] = []
+    for total_key, items in chosen.items():
+        concept, basis, period_type, period_end, entity = total_key
+        last = items[0]
+        rolled.append({
+            **dict(last),
+            "fact_id": "memsum-" + hashlib.sha1(f"{concept}|{basis}|{period_type}|{period_end}|{entity}".encode()).hexdigest()[:12],
+            "value": sum(float(row["value"]) for row in items),
+            "dimensions": {},
+            "status": "DERIVED",
+            "derived_from": [str(row["fact_id"]) for row in items],
+            "source_location_ids": list(dict.fromkeys(loc for row in items for loc in (row.get("source_location_ids") or []))),
+            "formula": "sum of stored members",
+        })
+        existing.add(total_key)
+    return list(rows) + rolled
+
+
+def _with_market_rate_totals(rows: list[FactRow]) -> list[FactRow]:
+    """Add an undimensioned market rate when members state one usable total."""
+    statuses = set(comparison_policy().get("statuses") or ["SELECTED", "DERIVED"])
+    concepts = {item["id"]: item for item in load_ontology().b.get("concepts") or []}
+    existing = {
+        (
+            str(row.get("concept_id") or ""),
+            str(row.get("basis") or ""),
+            str(row.get("period_type") or ""),
+            str(row.get("period_end") or "")[:10],
+            str(row.get("entity_id") or ""),
+        )
+        for row in rows
+        if row.get("value") is not None and row.get("status") in statuses and not _dims(row)
+    }
+    grouped: dict[tuple[str, str, str, str, str], list[FactRow]] = {}
+    for row in rows:
+        concept = str(row.get("concept_id") or "")
+        if str((concepts.get(concept) or {}).get("concept_class") or "") != "market_measure":
+            continue
+        if row.get("value") is None or row.get("status") not in statuses:
+            continue
+        dims = _dims(row)
+        if not dims or set(dims) == {"view"}:
+            continue
+        key = (
+            concept,
+            str(row.get("basis") or ""),
+            str(row.get("period_type") or ""),
+            str(row.get("period_end") or "")[:10],
+            str(row.get("entity_id") or ""),
+        )
+        grouped.setdefault(key, []).append(row)
+    rolled: list[FactRow] = []
+    for key, items in grouped.items():
+        if key in existing or not items:
+            continue
+        picked, formula = _market_rate_members(items)
+        if not picked:
+            continue
+        concept, basis, period_type, period_end, entity = key
+        last = picked[0]
+        rolled.append({
+            **dict(last),
+            "fact_id": "mktrate-" + hashlib.sha1(f"{concept}|{basis}|{period_type}|{period_end}|{entity}".encode()).hexdigest()[:12],
+            "dimensions": {},
+            "status": "DERIVED",
+            "derived_from": [str(row["fact_id"]) for row in picked],
+            "source_location_ids": list(dict.fromkeys(loc for row in picked for loc in (row.get("source_location_ids") or []))),
+            "formula": formula,
+        })
+        existing.add(key)
+    return list(rows) + rolled
+
+
+def _market_rate_members(items: list[FactRow]) -> tuple[list[FactRow], str]:
+    def unanimous(members: list[FactRow]) -> list[FactRow]:
+        values = {round(float(row["value"]), 8) for row in members if row.get("value") is not None}
+        return members if members and len(values) == 1 else []
+
+    hit = unanimous(items)
+    if hit:
+        return hit, "stated market rate"
+    scoped = [row for row in items if str(_dims(row).get("market_scope") or "") == "CURRENT"]
+    hit = unanimous(scoped)
+    if hit:
+        return hit, "stated current-scope market rate"
+    home = [row for row in (scoped or items) if str(_dims(row).get("driver") or "") == "HOME"]
+    hit = unanimous(home)
+    if hit:
+        return hit, "stated homes market rate"
+    return [], ""
 
 
 def comparison_facts(deal_id: str) -> list[FactRow]:
@@ -430,7 +804,10 @@ class _Pool:
                 self.primary.setdefault(concept, []).append(row)
             elif row.get("status") in second:
                 self.second.setdefault(concept, []).append(row)
-        self.fy_ends = {_end(row) for items in self.primary.values() for row in items if row.get("period_type") == "FY"} - {None}
+        fy_ends = {_end(row) for items in self.primary.values() for row in items if row.get("period_type") == "FY"} - {None}
+        months = [item.month for item in fy_ends]
+        year_end_month = max(set(months), key=months.count) if months else None
+        self.fy_ends = {item for item in fy_ends if year_end_month is None or item.month == year_end_month}
 
         def rank(row: FactRow) -> tuple:
             status = statuses.index(row["status"]) if row.get("status") in statuses else len(statuses)
@@ -462,19 +839,74 @@ class _Pool:
 
     def totals(self, concept: str, bases: list[str]) -> list[FactRow]:
         rows = self.rows(concept, bases)
-        plain = [row for row in rows if not _dims(row)]
-        if plain:
-            return plain
-        for view in self.policy.get("total_view_preference") or []:
-            hit = [row for row in rows if _dims(row) == {"view": view}]
-            if hit:
-                return hit
+        views = [str(item) for item in self.policy.get("total_view_preference") or []]
+        grouped: dict[tuple[Any, ...], list[FactRow]] = {}
+        for row in rows:
+            dims = _dims(row)
+            if dims and set(dims) != {"view"}:
+                continue
+            key = (row.get("basis"), row.get("period_type"), str(row.get("period_end") or "")[:10], row.get("entity_id"))
+            grouped.setdefault(key, []).append(row)
+        chosen: list[FactRow] = []
+        for items in grouped.values():
+            picked = None
+            for view in views:
+                hit = [row for row in items if _dims(row) == {"view": view}]
+                if hit:
+                    picked = hit
+                    break
+            if picked is None:
+                picked = [row for row in items if not _dims(row)]
+            chosen.extend(picked)
+        if chosen:
+            return chosen
+        if self.concept_class(concept) == "market_measure":
+            return self._unanimous_market_rate(rows)
         return []
+
+    def _unanimous_market_rate(self, rows: list[FactRow]) -> list[FactRow]:
+        """A market rate stated on every member can stand as the total."""
+        if not rows:
+            return []
+        latest = max((_end(row) or date.min) for row in rows)
+        current = [row for row in rows if (_end(row) or date.min) == latest]
+
+        def unanimous(items: list[FactRow], formula: str) -> list[FactRow]:
+            values = {round(float(row["value"]), 8) for row in items if row.get("value") is not None}
+            if not items or len(values) != 1:
+                return []
+            chosen = min(items, key=self.rank)
+            concept = str(chosen.get("concept_id") or "")
+            basis = str(chosen.get("basis") or "")
+            period_type = str(chosen.get("period_type") or "")
+            period_end = str(chosen.get("period_end") or "")[:10]
+            entity = str(chosen.get("entity_id") or "")
+            return [{
+                **dict(chosen),
+                "fact_id": "mktrate-" + hashlib.sha1(f"{concept}|{basis}|{period_type}|{period_end}|{entity}".encode()).hexdigest()[:12],
+                "dimensions": {},
+                "status": "DERIVED",
+                "derived_from": [str(row["fact_id"]) for row in items],
+                "formula": formula,
+            }]
+
+        hit = unanimous(current, "stated market rate")
+        if hit:
+            return hit
+        scoped = [row for row in current if str(_dims(row).get("market_scope") or "") == "CURRENT"]
+        hit = unanimous(scoped, "stated current-scope market rate")
+        if hit:
+            return hit
+        # A homes price is the unit rate that can sit beside a billed household price.
+        home = [row for row in (scoped or current) if str(_dims(row).get("driver") or "") == "HOME"]
+        return unanimous(home, "stated homes market rate")
 
     def members(self, concept: str, dimension: str, bases: list[str]) -> dict[str, list[FactRow]]:
         out: dict[str, list[FactRow]] = {}
         for row in self.rows(concept, bases):
-            dims = _dims(row)
+            dims = dict(_dims(row))
+            if dimension != "view":
+                dims.pop("view", None)
             if len(dims) == 1 and dimension in dims:
                 out.setdefault(str(dims[dimension]), []).append(row)
         return out
@@ -500,7 +932,12 @@ class _Pool:
     def annual(self, concept: str, rows: list[FactRow], bases: list[str]) -> list[FactRow]:
         nature = self.nature(concept)
         if nature == "instant":
-            return self.series([row for row in rows if _end(row) in self.fy_ends], ["AS_AT"], bases)
+            as_at = self.series([row for row in rows if _end(row) in self.fy_ends], ["AS_AT"], bases)
+            if len(as_at) >= 2:
+                return as_at
+            # Some rooms store a year-end stock as an FY figure rather than an AS_AT balance.
+            fy = self.series(rows, ["FY"], bases)
+            return fy or as_at
         if nature == "none":
             return self.series([row for row in rows if _end(row) is not None], None, bases)
         return self.series(rows, ["FY"], bases)
@@ -593,10 +1030,17 @@ def _plan_year_for(pool: _Pool, concept: str, row: FactRow) -> FactRow:
 
 
 def _effective_bases(pool: _Pool, concept: str, bases: list[str]) -> list[str]:
-    """Requested bases, or plan bases when those years cannot make a two-year comparison."""
+    """Requested bases, then other observed bases, then plan, when a two-year series is missing."""
     series = pool.annual(concept, pool.totals(concept, bases), bases)
     if len(series) >= 2:
         return bases
+    observed = [str(item) for item in comparison_policy().get("observed_bases") or []]
+    for basis in observed:
+        if basis in bases:
+            continue
+        found = pool.annual(concept, pool.totals(concept, [basis]), [basis])
+        if len(found) >= 2:
+            return [basis]
     plan = _plan_bases()
     if set(bases) & set(plan):
         return bases
@@ -846,6 +1290,38 @@ def _member_change_fy_last_two(pool: _Pool, spec: dict[str, Any]) -> list[_Pick]
     return [pick for _size, pick in moves[: _top(spec)]]
 
 
+def _tree_change_ytd_vs_prior_ytd(pool: _Pool, spec: dict[str, Any]) -> list[_Pick]:
+    concept = _concept(spec)
+    bases = _effective_bases(pool, concept, _bases(spec))
+    tree = pool.trees.get(concept)
+    if not tree:
+        raise _Skip("NO_TREE", f"{concept}: no summation tree")
+    earlier, later = _ytd_pair(pool, concept, bases)
+    if float(later["value"]) == float(earlier["value"]):
+        raise _Skip("NOT_COMPUTABLE", f"{concept}: the total did not change")
+    moves: list[tuple[float, _Pick]] = []
+    for child in tree.get("children") or []:
+        child_id, weight = str(child.get("concept") or ""), float(child.get("weight") or 0)
+        by_end = {_end(row): row for row in pool.typed(pool.totals(child_id, bases), "YTD", bases)}
+        start, end = by_end.get(_end(earlier)), by_end.get(_end(later))
+        if start is None or end is None or not weight:
+            continue
+        change = weight * (float(end["value"]) - float(start["value"]))
+        if change:
+            moves.append((abs(change), _Pick([start, end, earlier, later], {"weight": weight})))
+    if not moves:
+        raise _Skip("NO_TREE", f"{concept}: no child of the tree is on record for both year-to-date periods")
+    _must_explain(
+        concept,
+        float(later["value"]) - float(earlier["value"]),
+        [item[1].rows[1] for item in moves],
+        [item[1].rows[0] for item in moves],
+        [item[1].params["weight"] for item in moves],
+    )
+    moves.sort(key=lambda item: -item[0])
+    return [pick for _size, pick in moves[: _top(spec)]]
+
+
 def _tree_change_fy_last_two(pool: _Pool, spec: dict[str, Any]) -> list[_Pick]:
     concept = _concept(spec)
     bases = _effective_bases(pool, concept, _bases(spec))
@@ -958,6 +1434,36 @@ def _member_vs_member(pool: _Pool, spec: dict[str, Any]) -> list[_Pick]:
     return [_Pick([left[key], right[key]])]
 
 
+def _authority_rank(row: FactRow) -> int:
+    from agetic_cdd_api.services_resolver import _rank
+
+    return _rank(row)
+
+
+def _order_by_authority(left: FactRow, right: FactRow) -> tuple[FactRow, FactRow]:
+    """Higher authority first; equal authority keeps the selected status first."""
+    if _authority_rank(right) < _authority_rank(left):
+        return right, left
+    return left, right
+
+
+def _reconciliation_pairs(deal_id: str, selected_id: str) -> list[str]:
+    from agetic_cdd_api.services_insights import _json_list, _sql
+    from agetic_cdd_api.settings import settings
+
+    url = settings.databook_database_url.strip()
+    if not url or not deal_id:
+        return []
+    from agetic_cdd_api.services_databook_migrate import psql
+
+    result = psql(
+        url,
+        "SELECT coalesce(json_agg(comparative_fact_id), '[]'::json)::text FROM reconciliation "
+        f"WHERE deal_id = {_sql(deal_id)} AND selected_fact_id = {_sql(selected_id)};",
+    )
+    return [str(item) for item in _json_list(result.stdout)] if result.returncode == 0 else []
+
+
 def _source_comparative_latest(pool: _Pool, spec: dict[str, Any]) -> list[_Pick]:
     concept, bases = _concept(spec), _bases(spec)
     selected = pool.latest(concept, pool.totals(concept, bases), bases)
@@ -965,15 +1471,289 @@ def _source_comparative_latest(pool: _Pool, spec: dict[str, Any]) -> list[_Pick]
         raise _Skip("NO_INPUT", f"{concept}: no usable fact")
     key = (selected.get("period_type"), _end(selected), selected.get("basis"))
     linked = {str(item) for item in selected.get("comparative_fact_ids") or []}
+    linked.update(_reconciliation_pairs(str(selected.get("deal_id") or ""), str(selected.get("fact_id") or "")))
     others = [
         row
         for row in pool.rows(concept, bases, second=True)
-        if not _dims(row) and ((row.get("period_type"), _end(row), row.get("basis")) == key or str(row["fact_id"]) in linked)
+        if ((row.get("period_type"), _end(row), row.get("basis")) == key or str(row["fact_id"]) in linked)
+        and (not _dims(row) or _dims(row) == _dims(selected) or str(row["fact_id"]) in linked)
     ]
+    if not others:
+        members = [
+            row
+            for row in pool.rows(concept, bases, second=True)
+            if _dims(row) and (row.get("period_type"), _end(row), row.get("basis")) == key
+        ]
+        others = members
     if not others:
         raise _Skip("NO_SECOND_SOURCE", f"{concept}: no second source for {selected.get('period_end')}")
     others.sort(key=lambda row: (-abs(float(row["value"]) - float(selected["value"])), str(row["fact_id"])))
-    return [_Pick([selected, row]) for row in others[: _top(spec)]]
+    picks = []
+    for row in others[: _top(spec)]:
+        first, second = _order_by_authority(selected, row)
+        picks.append(_Pick([first, second]))
+    return picks
+
+
+def _bridge_fy_last_two(pool: _Pool, spec: dict[str, Any]) -> list[_Pick]:
+    roles = [_role(item) for item in spec.get("concepts") or []]
+    if len(roles) != 3:
+        raise _Skip("NOT_COMPUTABLE", "the comparison needs revenue, cost and earnings")
+    series = []
+    for role in roles:
+        concept = str(role.get("concept") or "")
+        bases = _effective_bases(pool, concept, [str(item) for item in role.get("bases") or _bases(spec)])
+        rows = {_end(row): row for row in pool.annual(concept, pool.totals(concept, bases), bases)}
+        if len(rows) < 2:
+            raise _Skip("ONE_PERIOD", f"{concept}: fewer than two fiscal years")
+        series.append(rows)
+    common = sorted(set(series[0]) & set(series[1]) & set(series[2]) - {None})
+    if len(common) < 2:
+        raise _Skip("ONE_PERIOD", "the bridge concepts share fewer than two years")
+    earlier, later = common[-2], common[-1]
+    return [_Pick([series[0][earlier], series[0][later], series[1][earlier], series[1][later], series[2][earlier], series[2][later]])]
+
+
+def _fy_path_ytd(pool: _Pool, spec: dict[str, Any]) -> list[_Pick]:
+    concept, bases = _concept(spec), _bases(spec)
+    series = _annual_series(pool, concept, bases)
+    _need(series, concept, 3)
+    prior, latest = _ytd_pair(pool, concept, bases)
+    return [_Pick([series[-3], series[-2], series[-1], prior, latest])]
+
+
+def _member_fy_series(pool: _Pool, concept: str, dimension: str, bases: list[str]) -> dict[str, list[FactRow]]:
+    out: dict[str, list[FactRow]] = {}
+    for member, rows in pool.members(concept, dimension, bases).items():
+        annual = pool.annual(concept, rows, bases)
+        if annual:
+            out[member] = annual
+    return out
+
+
+def _member_series(pool: _Pool, spec: dict[str, Any]) -> list[_Pick]:
+    roles = [_role(item) for item in spec.get("concepts") or []]
+    if len(roles) != 2:
+        raise _Skip("NOT_COMPUTABLE", "the comparison needs a series split and a flat-member split")
+    first, second = roles
+    first_bases = [str(item) for item in first.get("bases") or _bases(spec)]
+    second_bases = [str(item) for item in second.get("bases") or _bases(spec)]
+    series_members = {
+        member: rows
+        for member, rows in _member_fy_series(pool, str(first["concept"]), str(first.get("dimension") or ""), first_bases).items()
+        if _detail_member(member)
+    }
+    long = {member: rows for member, rows in series_members.items() if len(rows) >= 3}
+    if not long:
+        raise _Skip("ONE_PERIOD", f"{first.get('concept')}: no member has three fiscal years")
+    chosen = max(long.values(), key=lambda rows: (abs(float(rows[-1]["value"])), str(rows[-1]["fact_id"])))
+    flat_members = {
+        member: rows
+        for member, rows in _member_fy_series(pool, str(second["concept"]), str(second.get("dimension") or ""), second_bases).items()
+        if _detail_member(member)
+    }
+    flats = []
+    for rows in flat_members.values():
+        if len(rows) < 2 or float(rows[-2]["value"]) == 0:
+            continue
+        flats.append((abs(float(rows[-1]["value"]) / float(rows[-2]["value"]) - 1), rows[-2], rows[-1]))
+    if not flats:
+        raise _Skip("NO_MEMBERS", f"{second.get('concept')}: no member has two fiscal years")
+    flats.sort(key=lambda item: (item[0], str(item[2]["fact_id"])))
+    _size, flat_base, flat_current = flats[0]
+    return [_Pick([chosen[-3], chosen[-2], chosen[-1], flat_base, flat_current])]
+
+
+def _balance_since_fye(pool: _Pool, spec: dict[str, Any]) -> list[_Pick]:
+    concept, bases = _concept(spec), _bases(spec)
+    series = pool.typed(pool.totals(concept, bases), "AS_AT", bases)
+    _need(series, concept, 1)
+    year_ends = [row for row in series if _end(row) in pool.fy_ends]
+    if not year_ends:
+        raise _Skip("NO_PRIOR_PERIOD", f"{concept}: no fiscal year-end balance")
+    year_end = year_ends[-1]
+    later = [row for row in series if (_end(row) or date.min) > (_end(year_end) or date.min)]
+    if not later:
+        raise _Skip("SAME_PERIOD", f"{concept}: no balance after {year_end.get('period_end')}")
+    return [_Pick([year_end, later[-1]])]
+
+
+def _cumulative_since_fye(pool: _Pool, spec: dict[str, Any]) -> list[_Pick]:
+    concept, bases = _concept(spec), _bases(spec)
+    years = pool.annual(concept, pool.totals(concept, bases), bases)
+    ytd = pool.typed(pool.totals(concept, bases), "YTD", bases)
+    if not years:
+        raise _Skip("NO_INPUT", f"{concept}: no fiscal-year flow")
+    if not ytd:
+        raise _Skip("NO_INPUT", f"{concept}: no year-to-date flow")
+    year_flow = years[-1]
+    later = [row for row in ytd if (_end(row) or date.min) > (_end(year_flow) or date.min)]
+    if not later:
+        raise _Skip("NO_PRIOR_PERIOD", f"{concept}: no year to date after {year_flow.get('period_end')}")
+    return [_Pick([year_flow, later[-1]])]
+
+
+def _momentum_to_last_plan(pool: _Pool, spec: dict[str, Any]) -> list[_Pick]:
+    concept, bases = _concept(spec), _bases(spec)
+    years = pool.annual(concept, pool.totals(concept, bases), bases)
+    _need(years, concept)
+    last_fy, prior_fy = years[-1], years[-2]
+    prior_ytd, ytd = _ytd_pair(pool, concept, bases)
+    plans = [row for row in pool.typed(pool.totals(concept, _plan_bases()), "FY", _plan_bases()) if (_end(row) or date.min) > (_end(last_fy) or date.min)]
+    if not plans:
+        raise _Skip("NO_PLAN", f"{concept}: no plan year after the latest actual")
+    return [_Pick([last_fy, prior_fy, prior_ytd, ytd, plans[-1]])]
+
+
+def _member_drivers_prior_year(pool: _Pool, spec: dict[str, Any]) -> list[_Pick]:
+    concept = _concept(spec)
+    bases = _effective_bases(pool, concept, _bases(spec))
+    totals = pool.annual(concept, pool.totals(concept, bases), bases)
+    _need(totals, concept, 3)
+    earlier, later = totals[-3], totals[-2]
+    if float(later["value"]) == float(earlier["value"]):
+        raise _Skip("NOT_COMPUTABLE", f"{concept}: the total did not change")
+    _dimension, members = _members_by_dimension(pool, spec, concept, bases)
+    moves: list[tuple[float, _Pick]] = []
+    for rows in members.values():
+        by_end = {_end(row): row for row in pool.annual(concept, rows, bases)}
+        start, end = by_end.get(_end(earlier)), by_end.get(_end(later))
+        if start is None or end is None:
+            continue
+        change = float(end["value"]) - float(start["value"])
+        if change:
+            moves.append((abs(change), _Pick([start, end, earlier, later])))
+    if not moves:
+        raise _Skip("NO_MEMBERS", f"{concept}: no member moved between the prior two years")
+    _must_explain(concept, float(later["value"]) - float(earlier["value"]), [item[1].rows[1] for item in moves], [item[1].rows[0] for item in moves])
+    moves.sort(key=lambda item: -item[0])
+    return [pick for _size, pick in moves[: _top(spec)]]
+
+
+def _tokens(text: str) -> set[str]:
+    return {item for item in re.findall(r"[a-z0-9]+", str(text or "").lower()) if len(item) > 1}
+
+
+def _member_name(row: FactRow) -> str:
+    dims = _dims(row)
+    return " ".join(str(value) for value in dims.values()) if dims else str(row.get("concept_id") or "")
+
+
+def _detail_member(name: str) -> bool:
+    """A split member that is neither a total nor a printed share."""
+    text = str(name or "")
+    return "%" not in text and "total" not in _tokens(text)
+
+
+def _member_run_rate_vs_plan(pool: _Pool, spec: dict[str, Any]) -> list[_Pick]:
+    roles = [_role(item) for item in spec.get("concepts") or []]
+    if len(roles) != 2:
+        raise _Skip("NOT_COMPUTABLE", "the comparison needs a year-to-date split and a plan split")
+    actual, plan = roles
+    actual_bases = [str(item) for item in actual.get("bases") or _bases(spec)]
+    plan_bases = [str(item) for item in plan.get("bases") or _plan_bases()]
+    actual_dim = str(actual.get("dimension") or "")
+    plan_dim = str(plan.get("dimension") or actual_dim)
+    ytd_members = []
+    for member, rows in pool.members(str(actual["concept"]), actual_dim, actual_bases).items():
+        if not _detail_member(member):
+            continue
+        series = pool.typed(rows, "YTD", actual_bases)
+        if series:
+            ytd_members.append(series[-1])
+    if not ytd_members:
+        raise _Skip("NO_MEMBERS", f"{actual.get('concept')}: no year-to-date member")
+    ytd = max(ytd_members, key=lambda row: (abs(float(row["value"])), str(row["fact_id"])))
+    plan_rows = []
+    for member, rows in pool.members(str(plan["concept"]), plan_dim, plan_bases).items():
+        if not _detail_member(member):
+            continue
+        series = pool.typed(rows, "FY", plan_bases)
+        if series:
+            ahead = [row for row in series if (_end(row) or date.min) >= (_end(ytd) or date.min)]
+            plan_rows.append(ahead[0] if ahead else series[-1])
+    if not plan_rows:
+        raise _Skip("NO_PLAN", f"{plan.get('concept')}: no plan member")
+    months = int(ytd.get("months_covered") or 0) or 1
+    run_rate = float(ytd["value"]) / months * _year_months()
+    wanted = _tokens(_member_name(ytd))
+    ranked = sorted(
+        plan_rows,
+        key=lambda row: (-len(wanted & _tokens(_member_name(row))), abs(float(row["value"]) - run_rate), str(row["fact_id"])),
+    )
+    return [_Pick([ytd, ranked[0]])]
+
+
+def _source_member_tie(pool: _Pool, spec: dict[str, Any]) -> list[_Pick]:
+    roles = [_role(item) for item in spec.get("concepts") or []]
+    if len(roles) != 2:
+        raise _Skip("NOT_COMPUTABLE", "the comparison needs a second-source total and a selected split")
+    source, ledger = roles
+    source_bases = [str(item) for item in source.get("bases") or _bases(spec)]
+    ledger_bases = [str(item) for item in ledger.get("bases") or _bases(spec)]
+    totals = pool.annual(str(source["concept"]), pool.totals(str(source["concept"]), source_bases), source_bases)
+    members = []
+    for dimension in (source.get("dimension"), "customer", "segment", "service_line"):
+        if not dimension:
+            continue
+        found = {
+            member: rows
+            for member, rows in pool.members(str(source["concept"]), str(dimension), source_bases).items()
+            if "%" not in member
+        }
+        if found:
+            members = [pool.annual(str(source["concept"]), rows, source_bases)[-1] for rows in found.values() if pool.annual(str(source["concept"]), rows, source_bases)]
+            break
+    totals_named = [row for row in members if "total" in _tokens(_member_name(row))]
+    if totals_named:
+        totals = [max(totals_named, key=lambda row: (_end(row) or date.min, abs(float(row["value"]))))]
+        members = [row for row in members if "total" not in _tokens(_member_name(row))]
+    elif not totals and members:
+        sample = members[0]
+        total = dict(sample)
+        total["value"] = sum(float(row["value"]) for row in members if _end(row) == _end(sample))
+        totals = [total]
+    if not totals:
+        raise _Skip("NO_INPUT", f"{source.get('concept')}: no second-source total")
+    source_total = totals[-1]
+    ledger_members = []
+    for dimension in ("service_line", "segment", "customer", "split"):
+        found = pool.members(str(ledger["concept"]), dimension, ledger_bases)
+        if found:
+            for rows in found.values():
+                annual = pool.annual(str(ledger["concept"]), rows, ledger_bases)
+                hit = next((row for row in annual if _end(row) == _end(source_total)), None)
+                if hit is not None:
+                    ledger_members.append(hit)
+            if ledger_members:
+                break
+    if not ledger_members:
+        selected = pool.latest(str(ledger["concept"]), pool.totals(str(ledger["concept"]), ledger_bases), ledger_bases)
+        if selected is None:
+            raise _Skip("NO_INPUT", f"{ledger.get('concept')}: no selected figure")
+        first, second = _order_by_authority(selected, source_total)
+        return [_Pick([first, second])]
+    # Match the named second-source total, not every leftover member token.
+    group = _tokens(_member_name(source_total)) - {"total"}
+    if not group:
+        for row in members:
+            group |= _tokens(_member_name(row))
+        group -= {"total"}
+    group |= _tokens(str((source_total.get("mapping") or {}).get("sheet") or (source_total.get("mapping") or {}).get("row_label_as_read") or ""))
+    source_amount = abs(float(source_total["value"]))
+    ranked = sorted(
+        ledger_members,
+        key=lambda row: (
+            -len(group & _tokens(_member_name(row))),
+            abs(abs(float(row["value"])) - source_amount),
+            str(row["fact_id"]),
+        ),
+    )
+    chosen = ranked[0]
+    if not (group & _tokens(_member_name(chosen))) and len(ledger_members) > 1:
+        chosen = min(ledger_members, key=lambda row: (abs(abs(float(row["value"])) - source_amount), str(row["fact_id"])))
+    first, second = _order_by_authority(chosen, source_total)
+    return [_Pick([first, second])]
 
 
 def _role(item: Any) -> dict[str, Any]:
@@ -1026,6 +1806,24 @@ def _concepts_latest(pool: _Pool, spec: dict[str, Any]) -> list[_Pick]:
             names = ", ".join(str(roles[index]["concept"]) for index in aligned)
             raise _Skip("NO_INPUT", f"{names}: no common period")
         common = max(ends)
+        duration_only = all(pool.nature(str(roles[index]["concept"])) == "duration" for index in aligned)
+        # A year-to-date latest period is a partial year. Two duration flows also compare at the last common year end.
+        partial = any(
+            pool.nature(str(roles[index]["concept"])) == "duration"
+            and {row.get("period_type") for row in candidates[index] if _end(row) == common} <= {"YTD"}
+            for index in aligned
+        )
+        if duration_only or partial:
+            fy_ends = None
+            for index in aligned:
+                nature = pool.nature(str(roles[index]["concept"]))
+                if nature == "instant":
+                    role_fy = {_end(row) for row in candidates[index] if row.get("period_type") == "AS_AT" and _end(row) in pool.fy_ends} - {None}
+                else:
+                    role_fy = {_end(row) for row in candidates[index] if row.get("period_type") == "FY"} - {None}
+                fy_ends = role_fy if fy_ends is None else fy_ends & role_fy
+            if fy_ends:
+                common = max(fy_ends)
         for index in aligned:
             role = roles[index]
             at = [row for row in candidates[index] if _end(row) == common]
@@ -1139,6 +1937,7 @@ _SELECTORS: dict[str, Callable[[_Pool, dict[str, Any]], list[_Pick]]] = {
     "RATIO_YTD_VS_PRIOR_YTD": _ratio_ytd_vs_prior_ytd,
     "MEMBER_CHANGE_FY_LAST_TWO": _member_change_fy_last_two,
     "TREE_CHANGE_FY_LAST_TWO": _tree_change_fy_last_two,
+    "TREE_CHANGE_YTD_VS_PRIOR_YTD": _tree_change_ytd_vs_prior_ytd,
     "LARGEST_MEMBER_LATEST": _largest_member_latest,
     "LARGEST_MEMBER_FY_LAST_TWO": _largest_member_fy_last_two,
     "LARGEST_MEMBER_TREND": _largest_member_trend,
@@ -1152,6 +1951,15 @@ _SELECTORS: dict[str, Callable[[_Pool, dict[str, Any]], list[_Pick]]] = {
     "MONTHLY_RANGE_LTM": _monthly_range_ltm,
     "PAIR_FY_FIRST_LAST": _pair_fy_first_last,
     "TREE_LARGEST_CHILD_LATEST": _tree_largest_child_latest,
+    "BRIDGE_FY_LAST_TWO": _bridge_fy_last_two,
+    "FY_PATH_YTD": _fy_path_ytd,
+    "MEMBER_SERIES": _member_series,
+    "BALANCE_SINCE_FYE": _balance_since_fye,
+    "CUMULATIVE_SINCE_FYE": _cumulative_since_fye,
+    "MOMENTUM_TO_LAST_PLAN": _momentum_to_last_plan,
+    "MEMBER_DRIVERS_PRIOR_YEAR": _member_drivers_prior_year,
+    "MEMBER_RUN_RATE_VS_PLAN": _member_run_rate_vs_plan,
+    "SOURCE_MEMBER_TIE": _source_member_tie,
 }
 
 

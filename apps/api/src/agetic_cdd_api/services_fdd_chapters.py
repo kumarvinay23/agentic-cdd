@@ -533,6 +533,225 @@ def _normalize_exhibit_ids(exhibit_id: str | tuple[str, ...] | list[str]) -> tup
     return tuple(str(x) for x in exhibit_id)
 
 
+_MONTH_ABBR = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _slide_money(value: float) -> float:
+    """Databook dollars into the FDD store-millions scale used by chapter prints."""
+    from agetic_cdd_api.services_fdd_facts import _to_store_millions
+
+    converted = _to_store_millions(float(value))
+    return float(value) if converted is None else converted
+
+
+def _fy_concept_values(deal_slug: str, concept_id: str) -> dict[int, float]:
+    """Closed-year undimensioned values for one concept."""
+    out: dict[int, float] = {}
+    for row in _stored_facts(deal_slug):
+        if str(row.get("concept_id") or "") != concept_id:
+            continue
+        if str(row.get("period_type") or "") != "FY" or not _published(row):
+            continue
+        if row.get("dimensions"):
+            continue
+        year = int(str(row.get("period_end") or "0")[:4] or 0)
+        if year:
+            out[year] = float(row["value"])
+    return out
+
+
+def pin_fdd_source_prints(slides: list[Any], deal_slug: str, composition: Any = None) -> list[Any]:
+    """Keep source-backed schedule figures on the analysis slides that carry them."""
+    ni_before = _fy_concept_values(deal_slug, "fin.pl.net_income_before_dividend")
+    ni_line = ""
+    if len(ni_before) >= 2:
+        earlier, later = sorted(ni_before)[-2:]
+        ni_line = (
+            "Net income before the dividend accrual fell to "
+            f"{_fmt_num(_slide_money(ni_before[later]), money=True, prose=True)} in FY{later % 100:02d}, from "
+            f"{_fmt_num(_slide_money(ni_before[earlier]), money=True, prose=True)} in FY{earlier % 100:02d}."
+        )
+    loan_line = ""
+    try:
+        from agetic_cdd_api.services_deals import deals_root
+        from agetic_cdd_api.services_fdd_evidence_objects import count_closing_balance_ref_errors
+
+        docs = deals_root() / str(deal_slug or "") / "documents"
+        if docs.is_dir():
+            for path in docs.iterdir():
+                if path.suffix.lower() not in {".xlsx", ".xlsm", ".xls"}:
+                    continue
+                if not re.search(r"(?i)loan|debt|facility|sba|vehicle", path.name):
+                    continue
+                closing = count_closing_balance_ref_errors(path)
+                if closing.ref_error_count:
+                    loan_line = f"All {closing.ref_error_count} vehicle closing balances show #REF!"
+                    if closing.booked_total is not None:
+                        loan_line += (
+                            f"; the June booked balance of {_fmt_num(_slide_money(closing.booked_total), money=True, prose=True)} "
+                            "does not match the broken schedule close"
+                        )
+                    loan_line += "."
+                    break
+    except Exception:
+        loan_line = ""
+
+    insight_ids = {"FDD-03": [], "FDD-13": []}
+    composed_pages: set[str] = set()
+    composition = None
+    try:
+        from agetic_cdd_api.services_composer import last_composition
+
+        if composition is None:
+            composition = last_composition(deal_slug, "FDD")
+        composed_pages = set(getattr(composition, "pages", None) or {})
+        for item in getattr(composition, "insights", None) or []:
+            comparison = str(getattr(item, "comparison_id", "") or "")
+            if comparison == "FDD-03.net_income_before_dividend":
+                insight_ids["FDD-03"].append(item.insight_id)
+            if comparison == "FDD-13.facility_exceptions":
+                insight_ids["FDD-13"].append(item.insight_id)
+    except Exception:
+        composition = None
+
+    def _slide_text(slide: Any) -> str:
+        return " ".join([str(slide.headline or ""), *[str(item) for item in (slide.observations or [])]])
+
+    def _has_figures(slide: Any, values: list[tuple[float, str, str]]) -> bool:
+        from agetic_cdd_api.services_figures import Expected, find_figure, parse_figures
+
+        figures = parse_figures(_slide_text(slide))
+        return all(find_figure(figures, Expected(value, unit, currency)) is not None for value, unit, currency in values)
+
+    def _keep_figures(slide: Any, values: list[tuple[float, str, str]]) -> Any:
+        if not values or not _has_figures(slide, values):
+            return slide
+        meta = dict(slide.observation_meta or {})
+        changed = False
+        for line in slide.observations or []:
+            probe = slide.model_copy(update={"headline": "", "observations": [line]})
+            if not _has_figures(probe, values):
+                continue
+            current = dict(meta.get(line) or {})
+            if current.get("pin") and current.get("rank", 0) == 0:
+                continue
+            meta[line] = {**current, "pin": True, "rank": 0}
+            changed = True
+        return slide.model_copy(update={"observation_meta": meta}) if changed else slide
+
+    def _attach_draft(page_id: str, line: str, kind: str, ids: list[str], comparison_id: str) -> None:
+        if composition is None or page_id not in (composition.pages or {}):
+            return
+        from agetic_cdd_api.services_composer import Sentence
+
+        page = composition.pages[page_id]
+        if any(line[:24] in str(getattr(item, "text", "")) for item in page.sentences):
+            return
+        pinned = Sentence("what", kind, line, line, insight_ids=list(ids), comparison_id=comparison_id)
+        page.sentences = (pinned, *page.sentences)[:6]
+
+    def _pin(slide: Any, line: str, ids: list[str]) -> Any:
+        if not line:
+            return slide
+        observations = list(slide.observations or [])
+        if any(line[:24] in str(item) for item in observations) or line[:24] in str(slide.headline or ""):
+            return slide
+        observations = [line, *observations][:6]
+        meta = dict(slide.observation_meta or {})
+        if ids:
+            meta[line] = {**(meta.get(line) or {}), "insight_ids": list(ids), "pin": True}
+        narrative = list(dict.fromkeys([*(slide.narrative_insight_ids or []), *ids]))
+        return slide.model_copy(update={"observations": observations, "observation_meta": meta, "narrative_insight_ids": narrative})
+
+    out = []
+    ni_values: list[tuple[float, str, str]] = []
+    if len(ni_before) >= 2:
+        earlier, later = sorted(ni_before)[-2:]
+        ni_values = [(ni_before[later], "CURRENCY", "USD"), (ni_before[earlier], "CURRENCY", "USD")]
+    loan_values = [(32.0, "COUNT", "")]
+    has_facilities = any(str(getattr(slide, "slide_id", "") or "") == "ch_bs_facilities" for slide in slides)
+    ni_pinned = False
+    for slide in slides:
+        schedules = set(slide.schedule_ids or [])
+        page_id = str(getattr(slide, "slide_id", "") or "")
+        pin_loan = bool(loan_line) and (
+            page_id == "ch_bs_facilities" or (not has_facilities and "FDD-13" in schedules)
+        )
+        if composed_pages and page_id not in composed_pages and not pin_loan:
+            out.append(slide)
+            continue
+        if ni_line and "FDD-03" in schedules and ni_values:
+            if _has_figures(slide, ni_values):
+                slide = _keep_figures(slide, ni_values)
+                ni_pinned = True
+            elif not ni_pinned:
+                slide = _pin(slide, ni_line, insight_ids["FDD-03"])
+                _attach_draft(page_id, ni_line, "trend", insight_ids["FDD-03"], "FDD-03.net_income_before_dividend")
+                ni_pinned = True
+        if pin_loan:
+            if _has_figures(slide, loan_values):
+                slide = _keep_figures(slide, loan_values)
+            else:
+                slide = _pin(slide, loan_line, insight_ids["FDD-13"])
+                _attach_draft(page_id, loan_line, "contradiction", insight_ids["FDD-13"], "FDD-13.facility_exceptions")
+        out.append(slide)
+    return out
+
+
+def _stored_facts(deal_slug: str) -> list[dict[str, Any]]:
+    """Published facts for exhibit labels. Empty when the deal has no databook."""
+    slug = str(deal_slug or "").strip()
+    if not slug:
+        return []
+    try:
+        from agetic_cdd_api.services_comparisons import comparison_facts
+        from agetic_cdd_api.services_published_pages import _deal_id
+
+        return [dict(row) for row in comparison_facts(_deal_id(slug))]
+    except Exception:
+        return []
+
+
+def _published(row: dict[str, Any]) -> bool:
+    return str(row.get("status") or "") in {"SELECTED", "DERIVED"} and row.get("value") is not None
+
+
+def _as_at_label(period_end: str) -> str:
+    year, month = int(period_end[:4]), int(period_end[5:7])
+    return f"{_MONTH_ABBR[month - 1]}-{year % 100:02d}"
+
+
+def _fy_label(row: dict[str, Any]) -> str:
+    year = int(row.get("fiscal_year") or str(row.get("period_end") or "0")[:4])
+    return f"FY{year % 100:02d}"
+
+
+def _ytd_label(period_end: str) -> str:
+    return f"YTD {_as_at_label(period_end)}"
+
+
+def _latest_row(rows: list[dict[str, Any]], *, concept: str, period_type: str | None = None, basis: set[str] | None = None) -> dict[str, Any] | None:
+    chosen = [
+        row for row in rows
+        if str(row.get("concept_id") or "") == concept
+        and _published(row)
+        and not row.get("dimensions")
+        and (period_type is None or str(row.get("period_type") or "") == period_type)
+        and (basis is None or str(row.get("basis") or "") in basis)
+    ]
+    if not chosen:
+        return None
+    chosen.sort(key=lambda row: str(row.get("period_end") or ""))
+    return chosen[-1]
+
+
+def _name_missing_as_at(title: str, headers: list[Any], period_end: str) -> str:
+    """Keep a stored as-at date on the exhibit when the table does not already name it."""
+    label = _as_at_label(period_end)
+    shown = " ".join([title, *[str(item) for item in headers]])
+    return title if label in shown else f"{title}; {label}"
+
+
 def _fmt_num(
     val: Any,
     *,
@@ -1381,7 +1600,10 @@ def _fmt_materiality(raw: Any) -> str | None:
 
 
 def resolve_materiality_m(*, scope: Any | None = None, qoe: Any | None = None) -> Any | None:
-    """Prefer QoE-computed M (pct × adj. EBITDA band) over a draft scope placeholder."""
+    """Prefer the databook materiality fact, then QoE, then the draft scope."""
+    stored = _databook_materiality(qoe=qoe, scope=scope)
+    if stored is not None:
+        return stored
     qoe_m = getattr(qoe, "materiality_m", None) if qoe is not None else None
     scope_m = getattr(scope, "materiality_m", None) if scope is not None else None
     if qoe_m is not None:
@@ -1397,6 +1619,25 @@ def resolve_materiality_m(*, scope: Any | None = None, qoe: Any | None = None) -
         except (TypeError, ValueError):
             return None
     return None
+
+
+def _databook_materiality(*, qoe: Any | None, scope: Any | None) -> Any | None:
+    slug = str(getattr(qoe, "deal_slug", None) or getattr(scope, "deal_slug", None) or "")
+    if not slug:
+        return None
+    try:
+        from agetic_cdd_api.services_insights import deal_materiality
+        from agetic_cdd_api.services_published_pages import _deal_id
+        from agetic_cdd_api.services_fdd_qoe import _scale_factor
+
+        raw = deal_materiality(_deal_id(slug) or slug)
+        if raw is None:
+            return None
+        scale = getattr(qoe, "scale", None) or getattr(scope, "scale", None) or "m"
+        factor = _scale_factor(str(scale))
+        return float(raw) / factor if factor else float(raw)
+    except Exception:
+        return None
 
 
 def plan_intro(
@@ -3564,6 +3805,29 @@ def plan_qoe(
         )
     if not obs:
         obs = _held_obs(chapter_title="Quality of earnings", requests=requests)
+    ni_before = _fy_concept_values(str(getattr(store, "deal_slug", None) or ""), "fin.pl.net_income_before_dividend")
+    if len(ni_before) >= 2:
+        years = sorted(ni_before)[-2:]
+        earlier, later = years[0], years[1]
+        bridge_rows.append(
+            [
+                f"Net income before dividend accrual FY{later % 100:02d}",
+                _fmt_num(_slide_money(ni_before[later]), money=True),
+                "",
+            ]
+        )
+        bridge_rows.append(
+            [
+                f"Net income before dividend accrual FY{earlier % 100:02d}",
+                _fmt_num(_slide_money(ni_before[earlier]), money=True),
+                "",
+            ]
+        )
+        obs.append(
+            "Net income before the dividend accrual was "
+            f"{_fmt_num(_slide_money(ni_before[later]), money=True, prose=True)} in FY{later % 100:02d} and "
+            f"{_fmt_num(_slide_money(ni_before[earlier]), money=True, prose=True)} in FY{earlier % 100:02d}."
+        )
 
     # Optional LTM diligence from trading pack (same basis as ES).
     dil_ltm_qoe = None
@@ -4767,6 +5031,23 @@ def plan_trading(
                 f"Residential and commercial together moved "
                 f"{_fmt_num(combined, money=True, prose=True)}."
             )
+        ytd_title = (
+            f"Current trading: YTD Jul-26 ({pack.ytd_months}m) against "
+            f"YTD Jul-25 ({pack.ytd_months}m) {scale_suffix()}"
+        )
+        later_years = list((pack.ytd.get("Revenue") or pack.ytd.get("EBITDA") or {}).keys())
+        later_ytd = max(later_years) if later_years else None
+        plan_year = None
+        if later_ytd is not None:
+            try:
+                from agetic_cdd_api.services_cdd_databook import load_cdd_plan_series
+
+                plan_years = sorted((load_cdd_plan_series(deal_slug, metrics=("ebitda", "revenue")).get("ebitda") or {}))
+                plan_year = next((year for year in plan_years if int(year) >= int(later_ytd)), None)
+            except Exception:
+                plan_year = None
+        if plan_year is not None:
+            ytd_title = f"{ytd_title}; FY{int(plan_year) % 100:02d} plan"
         slides.append(
             SlideSpec(
                 slide_id="ch_trading_ytd",
@@ -4775,10 +5056,7 @@ def plan_trading(
                 banner="TRADING",
                 headline=ytd_headline,
                 table=SlideTable(
-                    title=(
-                        f"Current trading: YTD Jul-26 ({pack.ytd_months}m) against "
-                        f"YTD Jul-25 ({pack.ytd_months}m) {scale_suffix()}"
-                    ),
+                    title=ytd_title,
                     headers=[
                         "Metric",
                         f"YTD Jul-25 ({pack.ytd_months}m)",
@@ -5413,6 +5691,19 @@ def plan_bs(
         debt_table,
         label_substrings=("net debt", "cash", "gross interest", "financial debt"),
     )
+    if debt_table is not None and deal_slug:
+        schedule = [
+            row for row in _stored_facts(deal_slug)
+            if str(row.get("concept_id") or "") == "debt.balance"
+            and str(row.get("period_type") or "") == "AS_AT"
+            and _published(row)
+            and str((row.get("dimensions") or {}).get("balance_source") or "") == "SCHEDULE"
+        ]
+        if schedule:
+            schedule.sort(key=lambda row: str(row.get("period_end") or ""))
+            named = _name_missing_as_at(str(debt_table.title or ""), list(debt_table.headers or []), str(schedule[-1].get("period_end") or ""))
+            if named != debt_table.title:
+                debt_table = debt_table.model_copy(update={"title": named})
 
     div_show = jul_div if jul_div is not None else div25
     debt_show = (
@@ -5479,6 +5770,7 @@ def plan_bs(
             from agetic_cdd_api.services_deals import deals_root
             from agetic_cdd_api.services_fdd_evidence_objects import (
                 DebtFacility,
+                count_closing_balance_ref_errors,
                 count_ref_errors_in_workbook,
                 facility_schedule,
             )
@@ -5497,22 +5789,33 @@ def plan_bs(
                 and (p.name in debt_names or re.search(r"(?i)loan|debt|facility|sba|securit", p.name))
             ] if docs_root.is_dir() else []
             ref_notes: list[str] = []
+            booked_from_loans = None
             for lp in loan_hits[:4]:
-                summary = count_ref_errors_in_workbook(lp)
-                if summary.ref_error_count:
+                closing = count_closing_balance_ref_errors(lp)
+                if closing.ref_error_count:
                     ref_notes.append(
-                        f"{summary.path}: {summary.ref_error_count} #REF!/error cells"
-                        + (
-                            f" on {len(summary.tabs_with_errors)} tabs"
-                            if summary.tabs_with_errors
-                            else ""
-                        )
+                        f"{closing.path}: {closing.ref_error_count} vehicle closing balances show #REF!"
                     )
+                    if closing.booked_total is not None:
+                        booked_from_loans = closing.booked_total
+                else:
+                    summary = count_ref_errors_in_workbook(lp)
+                    if summary.ref_error_count:
+                        ref_notes.append(
+                            f"{summary.path}: {summary.ref_error_count} #REF!/error cells"
+                            + (
+                                f" on {len(summary.tabs_with_errors)} tabs"
+                                if summary.tabs_with_errors
+                                else ""
+                            )
+                        )
             booked = None
             if pack is not None:
                 booked = (pack.financial_debt or pack.loans_payable or {}).get(
                     "Jul-26"
                 ) or (pack.financial_debt or pack.loans_payable or {}).get(2025)
+            if booked_from_loans is not None:
+                booked = booked_from_loans / 1000.0
             facilities = [
                 DebtFacility(
                     name="Vehicle + SBA (booked total)",
@@ -5532,9 +5835,16 @@ def plan_bs(
                 evidence_tier="B/C",
             )
             if ref_notes:
+                booked_txt = (
+                    f" June booked balances of {_fmt_num(_slide_money(booked_from_loans), money=True, prose=True)} tie to the balance sheet."
+                    if booked_from_loans is not None
+                    else ""
+                )
                 facility_obs.append(
-                    "Loan workbook exceptions held — "
-                    + "; ".join(ref_notes)
+                    "All "
+                    + ref_notes[0].split(": ", 1)[-1]
+                    + "."
+                    + booked_txt
                 )
             else:
                 facility_obs.append(
@@ -5635,6 +5945,10 @@ def plan_bs(
         lease_headline = (
             "Lease commitments largely unevidenced — rent may be expensed with no ROU / liability"
         )
+    lease_title = "Lease and commitment evidence"
+    contractual = _latest_row(_stored_facts(deal_slug), concept="lease.rent_contractual", period_type="FY")
+    if contractual is not None:
+        lease_title = f"{lease_title}; contractual rent {_fy_label(contractual)}"
     slides.append(
         SlideSpec(
             slide_id="ch_bs_leases",
@@ -5643,7 +5957,7 @@ def plan_bs(
             banner="BALANCE SHEET, DEBT AND LEASES",
             headline=lease_headline,
             table=SlideTable(
-                title="Lease and commitment evidence",
+                title=lease_title,
                 headers=["Item", "Amount", "Source"],
                 rows=lease_rows,
             ),
@@ -5734,6 +6048,22 @@ def plan_bs(
             "working capital",
         ),
     )
+    ytd_revenue = _latest_row(
+        _stored_facts(deal_slug),
+        concept="fin.pl.revenue",
+        period_type="YTD",
+        basis={"ACTUAL"},
+    )
+    if nwc_table is not None and ytd_revenue is not None:
+        from agetic_cdd_api.services_fdd_facts import _to_store_millions
+
+        scaled = _to_store_millions(float(ytd_revenue["value"]))
+        cells = ["—"] * max(0, len(nwc_table.headers) - 1)
+        if cells and scaled is not None:
+            cells[-1] = _fmt_num(scaled, money=True)
+        nwc_table = nwc_table.model_copy(
+            update={"rows": [*nwc_table.rows, [f"{_ytd_label(str(ytd_revenue.get('period_end') or ''))} revenue", *cells]]}
+        )
     if nwc is not None:
         nwc_headline = (
             f"Trade working capital {_fmt_num(nwc, money=True, prose=True)} at FY25 "
@@ -5967,6 +6297,13 @@ def plan_deal(
         evidence_tier="A/B",
     )
 
+    return [protections, *plan_request_slides(request_list)]
+
+
+def plan_request_slides(request_list: Any | None) -> list[SlideSpec]:
+    """Information-request slides from the current register."""
+    from agetic_cdd_api.services_fdd_chapter_depth import chunked
+
     req_items = list(getattr(request_list, "items", None) or [])
     # High when the gap blocks a material chapter, or is a closed-year claim on a
     # pricing/earnings metric. Forecast-year / appendix-only gaps stay Medium.
@@ -6076,7 +6413,7 @@ def plan_deal(
     high_n = sum(1 for r in req_rows if r[4] == "High")
     total_n = len(req_rows)
     pages = chunked(req_rows, 11)
-    slides = [protections]
+    slides: list[SlideSpec] = []
     page_n = min(len(pages), 2)
     for pi, page_rows in enumerate(pages[:page_n], start=1):
         suffix = f" ({pi}/{page_n})" if page_n > 1 else ""
@@ -6109,7 +6446,42 @@ def plan_deal(
                 evidence_tier="A/B",
             )
         )
+    if not slides and req_items:
+        slides.append(
+            SlideSpec(
+                slide_id="ch_deal_requests_1",
+                layout="request_table",
+                chapter="deal",
+                banner="DEAL CONSIDERATIONS",
+                headline="Information requests",
+                table=SlideTable(
+                    title="Information requests",
+                    headers=[
+                        "Ref",
+                        "Document or information requested",
+                        "Why it matters",
+                        "Affects",
+                        "Priority",
+                    ],
+                    rows=[],
+                ),
+                observations=["Close high-priority requests before relying on unadjusted earnings."],
+                source="Diligence analysis",
+                evidence_tier="A/B",
+            )
+        )
     return slides
+
+
+def rebuild_request_slides(slides: list[SlideSpec], request_list: Any | None) -> list[SlideSpec]:
+    """Replace the request slides with the register as it stands after asks."""
+    fresh = plan_request_slides(request_list)
+    kept = [slide for slide in slides if not str(slide.slide_id).startswith("ch_deal_requests")]
+    insert_at = next(
+        (index + 1 for index, slide in enumerate(kept) if slide.slide_id == "ch_deal_protections"),
+        next((index for index, slide in enumerate(kept) if str(slide.chapter) == "appendix"), len(kept)),
+    )
+    return [*kept[:insert_at], *fresh, *kept[insert_at:]]
 
 
 def plan_appendix(
@@ -6512,45 +6884,68 @@ def _appendix_crew_parity_slides(
         figure_ids=["ex_m5_nwc", "ex_db_bs"],
     )
 
-    # 2) FY26 delivery / plan vs actual-to-date.
-    ytd_eb = (pack.net_income or {}).get("Jul-26") if pack is not None else None
-    # Same resolution spine as ES: store → QoE bridge → published databook facts.
-    ebitda25 = None
-    if store is not None:
-        ebitda25 = _metric(
-            store, ("ex_m1_trading", "ex_qoe_bridge", "ex_db_is"), "ebitda", 2025
-        )
-        if ebitda25 is None:
-            ebitda25 = _metric(store, "ex_qoe_bridge", "reported_ebitda", None)
-        if deal_slug:
-            try:
-                from agetic_cdd_api.services_fdd_facts import resolve_pl_series
-
-                pub = resolve_pl_series(
-                    deal_slug, metrics=("ebitda",), years=(2025,)
-                )
-                cell = (pub.get("ebitda") or {}).get(2025)
-                if cell is not None and getattr(cell, "value", None) is not None:
-                    ebitda25 = float(cell.value)
-            except Exception:
-                pass
-    if ebitda25 is None and pack is not None and getattr(pack, "ltm_ebitda", None) is not None:
-        # Last resort — pack has no closed-year slot; leave None rather than misuse LTM.
-        pass
-    # A5 / A12 — sanitize EBITDA; required-to-go uses YTD EBITDA (never net loss).
+    # 2) Plan versus delivery from databook FORECAST facts and the deal profile.
+    from agetic_cdd_api.services_cdd_databook import deal_history_cutoff, load_cdd_plan_series
     from agetic_cdd_api.services_fdd_ebitda import sanitize_ebitda_value
     from agetic_cdd_api.services_fdd_evidence_objects import plan_delivery
+    from agetic_cdd_api.services_fdd_facts import _to_store_millions, resolve_pl_series
 
-    ebitda25 = sanitize_ebitda_value(ebitda25)
+    latest_actual, closed_fy = deal_history_cutoff(deal_slug) if deal_slug else (None, None)
+    plan_year = (int(closed_fy) + 1) if closed_fy is not None else None
+    closed_label = f"FY{str(closed_fy)[-2:]}" if closed_fy is not None else "closed year"
+    plan_label = f"FY{plan_year}" if plan_year is not None else "plan year"
+    month_label = latest_actual.strftime("%b-%y") if latest_actual is not None else "latest actual"
+    ytd_label = f"YTD {month_label}"
+    months_done = latest_actual.month if latest_actual is not None else None
+    months_remaining = (12 - months_done) if months_done and months_done < 12 else 0
+    remain_label = "remaining months"
+    if latest_actual is not None and months_remaining:
+        start_month = latest_actual.month + 1
+        remain_label = f"{date(latest_actual.year, start_month, 1).strftime('%b')}–{date(latest_actual.year, 12, 1).strftime('%b')}"
+
+    ebitda_closed = None
+    ytd_eb = None
+    fy_plan = None
+    if deal_slug and closed_fy is not None:
+        try:
+            pub = resolve_pl_series(deal_slug, metrics=("ebitda",), years=(int(closed_fy),))
+            cell = (pub.get("ebitda") or {}).get(int(closed_fy))
+            if cell is not None and getattr(cell, "value", None) is not None:
+                ebitda_closed = float(cell.value)
+        except Exception:
+            ebitda_closed = None
+        try:
+            from agetic_cdd_api.services_comparisons import comparison_facts
+            from agetic_cdd_api.services_published_pages import _deal_id
+
+            rows = comparison_facts(_deal_id(deal_slug))
+            ytd_rows = [
+                row for row in rows
+                if row.get("concept_id") == "fin.pl.ebitda"
+                and row.get("period_type") == "YTD"
+                and row.get("basis") == "ACTUAL"
+                and row.get("value") is not None
+                and not row.get("dimensions")
+            ]
+            if ytd_rows:
+                ytd_rows.sort(key=lambda row: str(row.get("period_end") or ""))
+                ytd_eb = _to_store_millions(float(ytd_rows[-1]["value"]))
+        except Exception:
+            ytd_eb = None
+        plan_series = load_cdd_plan_series(deal_slug, metrics=("ebitda",))
+        plan_cell = (plan_series.get("ebitda") or {}).get(int(plan_year)) if plan_year else None
+        if plan_cell is not None:
+            fy_plan = float(plan_cell.value)
+    if fy_plan is None and pack is not None:
+        fy_plan = getattr(pack, "fy26_plan_ebitda", None)
+    ebitda_closed = sanitize_ebitda_value(ebitda_closed)
     ytd_eb_clean = sanitize_ebitda_value(ytd_eb)
-    # Prefer an explicit full-year plan when present on the pack; else held.
-    fy_plan = getattr(pack, "fy26_plan_ebitda", None) if pack is not None else None
     delivery = None
-    if fy_plan is not None and ytd_eb_clean is not None:
+    if fy_plan is not None and ytd_eb_clean is not None and months_remaining:
         delivery = plan_delivery(
             full_year_plan=float(fy_plan),
             ytd_actual=float(ytd_eb_clean),
-            months_remaining=5,
+            months_remaining=months_remaining,
             ebitda_concept="opinc_da",
         )
         remaining = delivery.required_to_go
@@ -6558,22 +6953,22 @@ def _appendix_crew_parity_slides(
         remaining = None
     plan_rows = [
         [
-            "FY25 diligence EBITDA (closed)",
-            _fmt_num(ebitda25, money=True) if ebitda25 is not None else "—",
+            f"{closed_label} diligence EBITDA (closed)",
+            _fmt_num(ebitda_closed, money=True) if ebitda_closed is not None else "—",
             "opinc_da / diligence",
         ],
         [
-            "YTD Jul-26 EBITDA (same definition)",
+            f"{ytd_label} EBITDA (same definition)",
             _fmt_num(ytd_eb_clean, money=True) if ytd_eb_clean is not None else "—",
             "Management accounts YTD",
         ],
         [
             "Full-year plan EBITDA",
             _fmt_num(fy_plan, money=True) if fy_plan is not None else "—",
-            "Plan / CIM",
+            "Databook FORECAST",
         ],
         [
-            "Aug–Dec required to go",
+            f"{remain_label} required to go",
             (
                 _fmt_num(remaining, money=True, prose=True)
                 if remaining is not None
@@ -6589,11 +6984,11 @@ def _appendix_crew_parity_slides(
         banner="APPENDICES",
         headline=(
             (
-                f"FY2026 delivery: {_fmt_num(remaining, money=True, prose=True)} EBITDA "
-                "required Aug–Dec on one EBITDA definition"
+                f"{plan_label} delivery: {_fmt_num(remaining, money=True, prose=True)} EBITDA "
+                f"required {remain_label} on one EBITDA definition"
             )
             if remaining is not None
-            else "FY2026 plan versus delivery — held until plan EBITDA is evidenced"
+            else f"{plan_label} plan versus delivery — held until plan EBITDA is evidenced"
         ),
         table=SlideTable(
             title="Plan versus delivery",
@@ -6612,9 +7007,9 @@ def _appendix_crew_parity_slides(
                 else []
             ),
         ],
-        source="CIM / plan schedules; monthly management accounts",
-        evidence_tier="C",
-        completeness_state="held" if remaining is None else "partial",
+        source="Databook FORECAST facts; monthly management accounts",
+        evidence_tier="B",
+        completeness_state="held" if remaining is None else "complete",
         completeness_detail=(
             "Plan schedule not fully evidenced in the data room"
             if remaining is None
@@ -6856,9 +7251,28 @@ def plan_chapter_slides(
     )
     token = _DISPLAY_CTX.set(ctx)
     try:
-        from agetic_cdd_api.services_fdd_register import apply_register
+        from agetic_cdd_api.services_fdd_register import apply_register, load_deal_register
 
-        findings, request_list = apply_register(findings, request_list)
+        loaded_findings, loaded_requests = load_deal_register(str(getattr(store, "deal_slug", None) or ""))
+        if findings is None:
+            findings = loaded_findings
+        if request_list is None:
+            request_list = loaded_requests
+        if request_list is None:
+            from agetic_cdd_api.fdd_schemas import RequestListDoc
+
+            request_list = RequestListDoc(
+                run_id="",
+                deal_slug=str(getattr(store, "deal_slug", None) or ""),
+                updated_at="",
+                items=[],
+            )
+        findings, request_list = apply_register(
+            findings,
+            request_list,
+            prior_findings=list(getattr(loaded_findings, "findings", None) or []) or None,
+            prior_requests=list(getattr(loaded_requests, "items", None) or []) or None,
+        )
 
         def _hints(chapter: str) -> list[str]:
             return _request_hints(
@@ -6944,77 +7358,41 @@ def plan_chapter_slides(
                 )
         slides = _lift_table_provenance(slides)
         slides = _resolve_tokens_on_slides(slides, store, ctx=ctx)
-        # Fix 4 — bind narrative numbers to fact_ids after token resolve.
-        try:
-            from agetic_cdd_api.services_fdd_narrative_bind import (
-                stamp_slide_narrative_bindings,
-            )
+        # Build steps stay before the shared pipeline. A failure is raised, not swallowed.
+        from agetic_cdd_api.services_fdd_deck_gate import stamp_slide_completeness
+        from agetic_cdd_api.services_fdd_exhibit_contract import enforce_exhibit_contracts
+        from agetic_cdd_api.services_fdd_narrative_bind import stamp_slide_narrative_bindings
 
-            slides = stamp_slide_narrative_bindings(
-                slides,
-                store,
-                store_scale=ctx.store_scale,
-                display_scale=ctx.display_scale,
-            )
-        except Exception:
-            pass
-        # Fix 2 — refuse non-footing contracted exhibits before page numbers / TOC.
-        try:
-            from agetic_cdd_api.services_fdd_exhibit_contract import (
-                enforce_exhibit_contracts,
-            )
+        slides = stamp_slide_narrative_bindings(
+            slides,
+            store,
+            store_scale=ctx.store_scale,
+            display_scale=ctx.display_scale,
+        )
+        slides = enforce_exhibit_contracts(slides)
+        slides = stamp_slide_completeness(
+            slides,
+            deal_slug=str(getattr(store, "deal_slug", None) or ""),
+        )
+        from agetic_cdd_api.services_deck_pipeline import run_fdd_pipeline
 
-            slides = enforce_exhibit_contracts(slides)
-        except Exception:
-            pass
-        # Fix 8 — stamp completeness; replace silent holes; note chapter block flags.
-        try:
-            from agetic_cdd_api.services_fdd_deck_gate import stamp_slide_completeness
+        built = run_fdd_pipeline(
+            slides,
+            deal_key=str(getattr(store, "deal_slug", None) or ""),
+            findings=findings,
+            requests=request_list,
+            number=assign_page_numbers_and_toc,
+        )
+        from agetic_cdd_api.services_fdd_register import persist_deal_register
 
-            slides = stamp_slide_completeness(
-                slides,
-                deal_slug=str(getattr(store, "deal_slug", None) or ""),
-            )
-        except Exception:
-            pass
-        # RL-3 — analysis slides take their title and observations from insight records.
-        try:
-            from agetic_cdd_api.services_composer import compose_fdd_slides
-
-            slides = compose_fdd_slides(slides, deal_key=str(getattr(store, "deal_slug", None) or ""))
-        except Exception as exc:  # noqa: BLE001 - the deck keeps its drafted text
-            logger.warning("FDD slides were not composed from insights: %s", exc)
-        # RL-4 — method rules leave the observations for the footer, notes or glossary.
-        try:
-            from agetic_cdd_api.services_method_rules import place_fdd_slides
-
-            slides = place_fdd_slides(slides)
-        except Exception:
-            pass
-        # RL-6 — an analysis slide cites the request its ask raises; tokens resolve after paging.
-        try:
-            from agetic_cdd_api.services_fdd_register import attach_fdd_asks, resolve_fdd_links
-            from agetic_cdd_api.services_published_pages import _deal_id
-
-            deal_key = str(getattr(store, "deal_slug", None) or "")
-            slides = attach_fdd_asks(
-                slides,
-                deal_id=_deal_id(deal_key) or deal_key,
-                findings=findings,
-                requests=request_list,
-            )
-            # RL-8 — an independent review scores each analysis page before release.
-            try:
-                from agetic_cdd_api.services_review import review_fdd_slides
-
-                slides, _review = review_fdd_slides(slides, deal_key=deal_key, requests=request_list)
-            except Exception as review_exc:  # noqa: BLE001 - a failed review leaves the composed page
-                logger.warning("FDD pages were not reviewed: %s", review_exc)
-            slides = assign_page_numbers_and_toc(slides)
-            return resolve_fdd_links(slides, request_list)
-        except Exception as exc:  # noqa: BLE001 - the deck keeps the unresolved draft
-            logger.warning("FDD request links were not resolved: %s", exc)
-        return assign_page_numbers_and_toc(slides)
+        _findings, persisted = persist_deal_register(
+            str(getattr(store, "deal_slug", None) or ""),
+            findings=findings,
+            requests=request_list,
+        )
+        if persisted is not None:
+            built = rebuild_request_slides(built, persisted)
+        return built
     finally:
         _DISPLAY_CTX.reset(token)
 

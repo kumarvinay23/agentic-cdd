@@ -19,31 +19,42 @@ from agetic_cdd_api.services_period_engine import TERM, _sel, index_of
 from agetic_cdd_api.services_fact_repository import dkey
 
 def run_identities(facts, onto: Ontology, rule_ids):
-    idx = index_of(facts); res = []
-    groups = sorted({(k[1], k[2]) for k in idx})
-    def val(tok, pt, pe):
+    idx = {}
+    for fact in facts:
+        if fact.status not in ("SELECTED", "DERIVED") or fact.value is None:
+            continue
+        # Statement identities check the reported actuals. Forecast, adjusted and pro-forma views stay on their own basis.
+        if fact.basis != "ACTUAL":
+            continue
+        key = (fact.concept_id, fact.period_type, fact.period_end, dkey(fact.dimensions), fact.basis)
+        if key not in idx:
+            idx[key] = fact
+    res = []
+    groups = sorted({(key[1], key[2], key[4]) for key in idx})
+    def val(tok, pt, pe, basis):
         t = TERM.fullmatch(tok.strip())
         if not t: return None
         cid, d = t.group(2), dkey(_sel(t.group(3)))
-        f = idx.get((cid, pt, pe, d))
-        if f is None and pt == "FM" and onto.concepts[cid]["period_nature"] == "instant": f = idx.get((cid, "AS_AT", pe, d))
+        f = idx.get((cid, pt, pe, d, basis))
+        if f is None and pt == "FM" and onto.concepts[cid]["period_nature"] == "instant":
+            f = idx.get((cid, "AS_AT", pe, d, basis))
         return None if f is None else f.value
     for rid in rule_ids:
         r = onto.rules[rid]
-        for pt, pe in groups:
+        for pt, pe, basis in groups:
             lhs_instant = onto.concepts[TERM.fullmatch(r["lhs"].strip()).group(2)]["period_nature"] == "instant"
             if (pt == "AS_AT") != lhs_instant: continue             # balance rules at balance dates, flow rules at flow periods
-            lhs = val(r["lhs"], pt, pe)
+            lhs = val(r["lhs"], pt, pe, basis)
             if lhs is None: continue
             total, sign, ok = 0.0, 1, True
             for tok in re.findall(r"[+-]|\d+\*[a-z.0-9_]+|[a-z]+(?:\.[a-z0-9_]+)+(?:\[[^\]]+\])?", r["rhs"]):
                 if tok in "+-": sign = 1 if tok == "+" else -1; continue
-                v = val(tok, pt, pe)
+                v = val(tok, pt, pe, basis)
                 if v is None: ok = False; break
                 total += sign * v
             if not ok: continue
             tol = max(r.get("abs_tol", 1.0), r.get("rel_tol", 0.001) * abs(lhs))
-            res.append(dict(rule=rid, period_type=pt, period_end=pe, lhs=round(lhs, 2), rhs=round(total, 2), diff=round(lhs - total, 2), passed=abs(lhs - total) <= tol, severity=r["severity"]))
+            res.append(dict(rule=rid, period_type=pt, period_end=pe, basis=basis, lhs=round(lhs, 2), rhs=round(total, 2), diff=round(lhs - total, 2), passed=abs(lhs - total) <= tol, severity=r["severity"]))
     return res
 
 def ebitda_bridge(facts, onto: Ontology):
@@ -51,19 +62,144 @@ def ebitda_bridge(facts, onto: Ontology):
     With no adjustments recorded, every difference is flagged, and P&L lines whose value equals the difference are proposed."""
     idx = index_of(facts); out = []
     adj = defaultdict(float)
+    adjusted_periods = set()
+    candidates = []
+    totals = set()
+    for fact in facts:
+        if fact.concept_id != "qoe.adjustment_amount" or fact.status not in ("SELECTED", "DERIVED") or fact.value is None:
+            continue
+        view = (fact.dimensions or {}).get("view")
+        if not view:
+            continue
+        candidates.append(fact)
+        if (fact.dimensions or {}).get("adjustment") == "total":
+            totals.add((view, fact.period_type, fact.period_end))
+    for fact in candidates:
+        view = (fact.dimensions or {}).get("view")
+        key = (view, fact.period_type, fact.period_end)
+        # A printed total already includes the detail lines for that view.
+        if key in totals and (fact.dimensions or {}).get("adjustment") != "total":
+            continue
+        # Adjustments are stored on the adjusted basis; the EBITDA views they bridge stay actual.
+        adj[key] += fact.value
+        adjusted_periods.add((fact.period_type, fact.period_end))
+    pairs = (("MANAGEMENT", "REPORTED"), ("DILIGENCE", "MANAGEMENT"), ("PRO_FORMA", "REPORTED"))
     for (cid, pt, pe, d), f in idx.items():
-        if cid == "qoe.adjustment_amount" and dict(d).get("view") == "MANAGEMENT": adj[(pt, pe)] += f.value
-    for (cid, pt, pe, d), f in idx.items():
-        if cid != "fin.pl.ebitda" or dict(d).get("view") != "MANAGEMENT": continue
-        rep = idx.get((cid, pt, pe, (("view", "REPORTED"),)))
-        if not rep: continue
-        gap = f.value - rep.value - adj[(pt, pe)]
-        if abs(gap) <= 1.0: out.append(dict(rule="R-QOE-01", period_type=pt, period_end=pe, management=round(f.value, 2), reported=round(rep.value, 2), unbridged=0.0, passed=True)); continue
+        if cid != "fin.pl.ebitda":
+            continue
+        dims = dict(d)
+        view = dims.get("view")
+        if set(dims) != {"view"}:
+            continue
+        start = next((source for target, source in pairs if target == view), None)
+        if start is None:
+            continue
+        if pt == "FM" and (pt, pe) not in adjusted_periods:
+            continue
+        base = idx.get((cid, pt, pe, (("view", start),)))
+        if base is not None and base.basis != f.basis:
+            base = None
+        if start == "REPORTED":
+            printed = _printed_reported_start(facts, pt, pe, f, adj[(view, pt, pe)])
+            if printed is not None:
+                base = printed
+        if not base:
+            continue
+        gap = f.value - base.value - adj[(view, pt, pe)]
+        if abs(gap) <= 1.0:
+            out.append(dict(rule="R-QOE-01", period_type=pt, period_end=pe, management=round(f.value, 2), reported=round(base.value, 2), unbridged=0.0, passed=True))
+            continue
         match = sorted({x.concept_id + (f"[{list(x.dimensions.values())[0]}]" if x.dimensions else "") for (c2, p2, e2, d2), x in idx.items()
                         if p2 == pt and e2 == pe and c2.startswith("fin.pl.") and x.status in ("SELECTED", "DERIVED") and abs(abs(x.value) - abs(gap)) <= 1.0})
-        out.append(dict(rule="R-QOE-01", period_type=pt, period_end=pe, management=round(f.value, 2), reported=round(rep.value, 2), unbridged=round(gap, 2), passed=False,
+        out.append(dict(rule="R-QOE-01", period_type=pt, period_end=pe, management=round(f.value, 2), reported=round(base.value, 2), unbridged=round(gap, 2), passed=False,
                         lines_equal_to_gap=match))
     return out
+
+
+def _printed_reported_start(facts, period_type, period_end, target, adjustments):
+    """QoE adjustments bridge from the source's printed reported line when that line is stored.
+
+    Statement identities use the policy reported EBITDA. The recorded management
+    and pro-forma adjustments were built on the printed QoE start.
+    """
+    printed = []
+    monthly = []
+    for fact in facts:
+        if getattr(fact, "concept_id", None) != "fin.pl.ebitda" or getattr(fact, "value", None) is None:
+            continue
+        dims = getattr(fact, "dimensions", None) or {}
+        if dims.get("view") != "REPORTED" or set(dims) != {"view"}:
+            continue
+        formula = str(getattr(fact, "formula", None) or "")
+        if formula.startswith("CALC-") or "monthly facts" in formula:
+            continue
+        mapping = getattr(fact, "mapping", None) or {}
+        if not (mapping.get("row_label_as_read") or getattr(fact, "reason_code", None) == "SOURCE_SUBTOTAL"):
+            continue
+        if getattr(fact, "basis", None) not in {None, getattr(target, "basis", None), "ACTUAL"}:
+            continue
+        if fact.period_type == period_type and str(fact.period_end)[:10] == str(period_end)[:10]:
+            printed.append(fact)
+        elif period_type in {"FY", "YTD", "LTM"} and fact.period_type == "FM":
+            monthly.append(fact)
+    candidates = list(printed)
+    if monthly:
+        rolled = _roll_printed_reported(monthly, period_type, period_end)
+        if rolled is not None:
+            candidates.append(rolled)
+    if not candidates and monthly:
+        rolled = _roll_printed_reported(monthly, period_type, period_end)
+        if rolled is not None:
+            candidates.append(rolled)
+    if not candidates:
+        return None
+    wanted = float(target.value) - float(adjustments)
+    footing = [item for item in candidates if abs(float(item.value) - wanted) <= 1.0]
+    if not footing:
+        return None
+    return min(footing, key=lambda item: abs(float(item.value) - wanted))
+
+
+def _roll_printed_reported(monthly, period_type, period_end):
+    """Sum stored monthly printed reported figures across the annual window."""
+    import datetime as dt
+    from types import SimpleNamespace
+
+    end = dt.date.fromisoformat(str(period_end)[:10])
+    if period_type == "FY":
+        start = dt.date(end.year - 1, end.month, end.day) if not (end.month == 2 and end.day == 29) else dt.date(end.year - 1, 2, 28)
+        start = start + dt.timedelta(days=1)
+        need = 12
+    elif period_type == "LTM":
+        start = dt.date(end.year - 1, end.month, end.day) if not (end.month == 2 and end.day == 29) else dt.date(end.year - 1, 2, 28)
+        start = start + dt.timedelta(days=1)
+        need = 12
+    else:
+        start = dt.date(end.year, 1, 1)
+        need = None
+    by_end = {}
+    for fact in monthly:
+        day = dt.date.fromisoformat(str(fact.period_end)[:10])
+        if not (start <= day <= end):
+            continue
+        sheet = str((getattr(fact, "mapping", None) or {}).get("sheet_or_page") or "").lower()
+        current = by_end.get(day.isoformat())
+        consolidated = "consolidat" in sheet or bool(re.search(r"\bcons\b", sheet))
+        if current is None or (consolidated and not current[0]):
+            by_end[day.isoformat()] = (consolidated, fact)
+    by_end = {day: pair[1] for day, pair in by_end.items()}
+    if need is not None and len(by_end) != need:
+        return None
+    if not by_end:
+        return None
+    sample = next(iter(by_end.values()))
+    return SimpleNamespace(
+        value=sum(float(item.value) for item in by_end.values()),
+        basis=getattr(sample, "basis", "ACTUAL"),
+        status="COMPARATIVE",
+        period_type=period_type,
+        period_end=period_end,
+    )
 
 
 _FLAGS: dict[str, list[dict[str, Any]]] = {}
@@ -148,6 +284,111 @@ def schedule_vs_book(facts) -> list[dict[str, Any]]:
     return compared
 
 
+_BRIDGE_MARK = "SCHEDULE:management_bridge"
+
+
+def record_management_bridge(deal_id: str) -> int:
+    """Record the management EBITDA add-back when it equals a stored operating line.
+
+    Management EBITDA is the company's own line. When that line differs from
+    reported EBITDA by a stored cost line, the difference is the management
+    adjustment into that view. Diligence treatments stay on the QoE register.
+    """
+    from agetic_cdd_api.services_comparisons import comparison_facts
+    from agetic_cdd_api.services_fact_repository import remember_fact, save_fact, update_facts
+
+    rows = comparison_facts(deal_id)
+    for row in rows:
+        if row.get("fact_id"):
+            remember_fact(row)
+    views: dict[tuple, dict[str, dict[str, Any]]] = {}
+    costs: dict[tuple, list[dict[str, Any]]] = {}
+    adjustments: dict[tuple, list[dict[str, Any]]] = {}
+    for row in rows:
+        if row.get("status") not in {"SELECTED", "DERIVED"} or row.get("value") is None:
+            continue
+        key = (row.get("period_type"), str(row.get("period_end") or "")[:10])
+        dims = row.get("dimensions") or {}
+        concept = str(row.get("concept_id") or "")
+        if concept == "fin.pl.ebitda" and set(dims) == {"view"} and dims.get("view") in {"MANAGEMENT", "REPORTED"}:
+            views.setdefault(key, {})[str(dims["view"])] = row
+        elif concept.startswith(("fin.pl.opex", "fin.pl.cost_of_sales")) and not dims:
+            costs.setdefault(key, []).append(row)
+        elif concept == "qoe.adjustment_amount" and dims.get("view") == "MANAGEMENT":
+            adjustments.setdefault(key, []).append(row)
+    written = 0
+    for key, pair in views.items():
+        management, reported = pair.get("MANAGEMENT"), pair.get("REPORTED")
+        if management is None or reported is None:
+            continue
+        gap = float(management["value"]) - float(reported["value"])
+        bridged = sum(float(item["value"]) for item in adjustments.get(key) or [])
+        if abs(gap - bridged) <= 1.0:
+            continue
+        match = next(
+            (
+                item for item in costs.get(key) or []
+                if abs(abs(float(item["value"])) - abs(gap - bridged)) <= 1.0
+            ),
+            None,
+        )
+        if match is None:
+            continue
+        period_type, period_end = key
+        months = management.get("months_covered") or (12 if period_type in {"FY", "LTM"} else management.get("months_covered"))
+        if period_type == "YTD" and not (months and 1 <= int(months) <= 11):
+            continue
+        dims = {"view": "MANAGEMENT", "adjustment": "management-bridge"}
+        existing = next((item for item in adjustments.get(key) or [] if (item.get("dimensions") or {}) == dims), None)
+        payload = {
+            "deal_id": deal_id,
+            "concept_id": "qoe.adjustment_amount",
+            "value": gap - bridged,
+            "unit_type": "CURRENCY",
+            "currency": management.get("currency") or reported.get("currency") or "USD",
+            "period_type": period_type,
+            "period_start": management.get("period_start"),
+            "period_end": period_end,
+            "months_covered": months,
+            "basis": "ADJUSTED",
+            "dimensions": dims,
+            "status": "DERIVED",
+            "evidence_tier": "B",
+            "source_location_ids": list(dict.fromkeys(
+                list(management.get("source_location_ids") or [])
+                + list(reported.get("source_location_ids") or [])
+                + list(match.get("source_location_ids") or [])
+            )),
+            "derived_from": [str(management["fact_id"]), str(reported["fact_id"]), str(match["fact_id"])],
+            "formula": _BRIDGE_MARK,
+            "mapping": {"source": _BRIDGE_MARK},
+        }
+        try:
+            if existing and existing.get("fact_id"):
+                update_facts([(str(existing["fact_id"]), {"value": payload["value"], "derived_from": payload["derived_from"]})])
+            else:
+                save_fact(payload)
+            written += 1
+        except (ValueError, RuntimeError):
+            continue
+    return written
+
+
+def recheck_deal_rules(deal_id: str) -> dict[str, Any]:
+    """Re-run identities and the EBITDA bridge on the facts now in the databook."""
+    from types import SimpleNamespace
+
+    from agetic_cdd_api.services_comparisons import comparison_facts
+
+    record_management_bridge(deal_id)
+    facts = []
+    for row in comparison_facts(deal_id):
+        payload = dict(row)
+        payload["dimensions"] = payload.get("dimensions") or {}
+        facts.append(SimpleNamespace(**payload))
+    return check_rules(facts, deal_id)
+
+
 def check_rules(facts, deal_id: str) -> dict[str, Any]:
     """Run the identity rules and the EBITDA bridge. Block failures leave the publish set."""
     onto = load_ontology()
@@ -161,7 +402,14 @@ def check_rules(facts, deal_id: str) -> dict[str, Any]:
     ]
     # CDD perimeter / as-of / reconciliation / survey block rules.
     failed += _cdd_block_rules(facts, deal_id)
-    flags = [_flag(deal_id, result, onto, facts) for result in failed]
+    flags = []
+    seen = set()
+    for result in failed:
+        flag = _flag(deal_id, result, onto, facts)
+        if flag["flag_id"] in seen:
+            continue
+        seen.add(flag["flag_id"])
+        flags.append(flag)
     _FLAGS[deal_id] = flags
     _persist(deal_id, flags)
     schedules = _schedules(facts, onto)
@@ -203,7 +451,9 @@ def _flag(deal_id: str, result: dict[str, Any], onto: Ontology, facts) -> dict[s
     schedules = list((onto.concepts.get(concept) or {}).get("schedules") or [])
     return {
         "flag_id": (
-            f"fl-{deal_id}-{code}-{result.get('period_end') or result.get('balance_date') or result.get('date') or 'na'}"
+            f"fl-{deal_id}-{code}-"
+            f"{(str(result.get('period_type')) + '-') if result.get('period_type') else ''}"
+            f"{result.get('period_end') or result.get('balance_date') or result.get('date') or 'na'}"
         ).replace(" ", ""),
         "deal_id": deal_id,
         "code": code,

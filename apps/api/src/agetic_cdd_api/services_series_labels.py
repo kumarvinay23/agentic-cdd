@@ -81,14 +81,13 @@ def sync_material_series_labels(deal: Any) -> dict[str, Any]:
 
     from agetic_cdd_api.services_databook_release import SlugDeal, create_release
     from agetic_cdd_api.services_databook_store import load_promoted, save_promoted
-    from agetic_cdd_api.services_fact_repository import facts_for
+    from agetic_cdd_api.services_comparisons import comparison_facts
     from agetic_cdd_api.services_fdd_bridge import assess_databook_contract
 
     deal_like = SlugDeal(id=deal_id, slug=slug)
     promoted_new = [
         promoted_from_series_fact(row)
-        for row in facts_for(deal_id)
-        if _is_series_sync_winner(row)
+        for row in _annual_series_winners(comparison_facts(deal_id))
     ]
     promoted_new = [m for m in promoted_new if m is not None]
     if not promoted_new:
@@ -114,16 +113,38 @@ def sync_material_series_labels(deal: Any) -> dict[str, Any]:
             continue
         by_key[key] = metric
 
+    annual_keys = {(m.metric_key, int(m.fiscal_year)) for m in promoted_new}
+    for key, prior in list(by_key.items()):
+        if key in annual_keys:
+            continue
+        if prior.metric_key not in _SERIES_SYNC_METRICS:
+            continue
+        if not prior.auto:
+            continue
+        period = str(prior.period_length or "").upper()
+        rule = getattr(prior.source_ref, "rule", None) if prior.source_ref is not None else None
+        if rule == "gate6_series_labels" and period in {"FM", "M", "MONTH", "Q", "QUARTER"}:
+            del by_key[key]
+
     # Gate 7: derive margins / YoY from the merged series winners.
     derived = derive_headline_metrics(list(by_key.values()))
+    derived_keys = {(m.metric_key, int(m.fiscal_year)) for m in derived}
     for metric in derived:
         key = (metric.metric_key, int(metric.fiscal_year))
         prior = by_key.get(key)
         if prior is not None and not prior.auto and prior.decision_id:
             continue
-        if prior is not None and not _is_gate_auto(prior):
-            continue
+        # Workbook year-column ratios are auto rows. Refresh them from the
+        # same series winners the grid prints, so FY margins stay on that view.
         by_key[key] = metric
+    for key, prior in list(by_key.items()):
+        if key[0] not in _DERIVED_HEADLINE_METRICS or key in derived_keys:
+            continue
+        if not prior.auto:
+            continue
+        rule = getattr(prior.source_ref, "rule", None) if prior.source_ref is not None else None
+        if rule == "gate7_derived":
+            del by_key[key]
 
     save_promoted(deal_like, list(by_key.values()))
     synced_metrics = sorted(
@@ -186,6 +207,7 @@ def promoted_from_series_fact(row: dict[str, Any]) -> PromotedMetric | None:
     caption = labels.line or humanize_metric_key(metric)
     currency = str(row.get("currency") or "") or None
     scale = _scale_label(row.get("scale_applied"))
+    value, scale = _display_series_value(row, metric, scale)
     unit = labels.unit or _display_unit_parts(currency, scale, None) or currency
     source_basis = _source_basis(row)
     proof = _proof_level(row, source_basis)
@@ -193,7 +215,7 @@ def promoted_from_series_fact(row: dict[str, Any]) -> PromotedMetric | None:
     return PromotedMetric(
         metric_key=metric,
         fiscal_year=int(year),
-        value=float(row["value"]),
+        value=value,
         unit=unit,
         currency=currency,
         scale=scale,
@@ -235,8 +257,8 @@ def derive_headline_metrics(metrics: list[PromotedMetric]) -> list[PromotedMetri
         revenue = bucket.get("revenue")
         gross_profit = bucket.get("gross_profit")
         ebitda = bucket.get("ebitda")
-        if revenue is not None and gross_profit is not None:
-            margin = _safe_ratio_pct(gross_profit.value, revenue.value)
+        if _annual_headline_input(revenue) and _annual_headline_input(gross_profit):
+            margin = _safe_ratio_pct(_headline_amount(gross_profit), _headline_amount(revenue))
             if margin is not None:
                 derived.append(
                     _derived_headline(
@@ -248,8 +270,8 @@ def derive_headline_metrics(metrics: list[PromotedMetric]) -> list[PromotedMetri
                         caption="Gross margin",
                     )
                 )
-        if revenue is not None and ebitda is not None:
-            margin = _safe_ratio_pct(ebitda.value, revenue.value)
+        if _annual_headline_input(revenue) and _annual_headline_input(ebitda):
+            margin = _safe_ratio_pct(_headline_amount(ebitda), _headline_amount(revenue))
             if margin is not None:
                 derived.append(
                     _derived_headline(
@@ -262,10 +284,10 @@ def derive_headline_metrics(metrics: list[PromotedMetric]) -> list[PromotedMetri
                     )
                 )
         prior_rev = by_year.get(year - 1, {}).get("revenue")
-        if revenue is not None and prior_rev is not None:
+        if _annual_headline_input(revenue) and _annual_headline_input(prior_rev):
             growth = _safe_ratio_pct(
-                float(revenue.value) - float(prior_rev.value),
-                prior_rev.value,
+                _headline_amount(revenue) - _headline_amount(prior_rev),
+                _headline_amount(prior_rev),
             )
             if growth is not None:
                 derived.append(
@@ -323,6 +345,23 @@ def _derived_headline(
             f"from:{secondary.metric_key}",
         ],
     )
+
+
+def _annual_headline_input(metric: PromotedMetric | None) -> bool:
+    if metric is None or metric.value is None:
+        return False
+    period = str(metric.period_length or "FY").upper()
+    return period in {"FY", "AS_AT", ""}
+
+
+def _headline_amount(metric: PromotedMetric) -> float:
+    value = float(metric.value)
+    unit = f"{metric.unit or ''} {metric.scale or ''} {metric.currency or ''}".upper()
+    if abs(value) >= 10_000.0 and (
+        metric.currency or "USD" in unit or str(metric.unit or "").upper() in {"USD", "CURRENCY"}
+    ):
+        return value / 1_000_000.0
+    return value
 
 
 def _safe_ratio_pct(numerator: Any, denominator: Any) -> float | None:
@@ -402,13 +441,11 @@ def eight_labels_from_series_fact(
 def assess_series_label_gate(deal: Any) -> dict[str, Any]:
     """Gate 4/6 assessor — synced series winners must carry complete eight labels."""
     deal_id = str(getattr(deal, "id", None) or getattr(deal, "slug", None) or "").strip()
-    from agetic_cdd_api.services_fact_repository import facts_for
+    from agetic_cdd_api.services_comparisons import comparison_facts
 
     gaps: list[str] = []
     winners = 0
-    for row in facts_for(deal_id):
-        if not _is_series_sync_winner(row):
-            continue
+    for row in _annual_series_winners(comparison_facts(deal_id)):
         winners += 1
         labels = eight_labels_from_series_fact(row)
         missing = labels.missing_fields()
@@ -434,7 +471,7 @@ def assess_series_label_gate(deal: Any) -> dict[str, Any]:
 
 
 def _is_series_sync_winner(row: dict[str, Any]) -> bool:
-    """True when this fact should be promoted into the labelled release (Gate 6)."""
+    """True when this fact can compete for the labelled annual release (Gate 6)."""
     from agetic_cdd_api.services_databook_view import _metric_for_concept
 
     if str(row.get("status") or "") not in _CHOSEN:
@@ -445,6 +482,79 @@ def _is_series_sync_winner(row: dict[str, Any]) -> bool:
     if metric not in _SERIES_SYNC_METRICS:
         return False
     basis = str(row.get("basis") or "ACTUAL").upper()
+    if basis != "ACTUAL":
+        return False
+    if not _is_total_dimensions(row):
+        return False
+    return _is_annual_period(row, metric)
+
+
+def _is_total_dimensions(row: dict[str, Any]) -> bool:
+    dims = {
+        str(key): value
+        for key, value in dict(row.get("dimensions") or {}).items()
+        if value not in (None, "")
+    }
+    return not dims or set(dims) <= {"view"}
+
+
+def _is_annual_period(row: dict[str, Any], metric: str) -> bool:
+    period = str(row.get("period_type") or "").upper()
+    if metric in {"cash", "total_assets", "equity"}:
+        return period in {"AS_AT", "FY"}
+    return period == "FY"
+
+
+def _annual_series_winners(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One FY / year-end total per metric and fiscal year."""
+    from agetic_cdd_api.services_databook_view import _fiscal_year, _metric_for_concept
+
+    grouped: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for row in rows:
+        if not _is_series_sync_winner(row):
+            continue
+        metric = _metric_for_concept(str(row.get("concept_id") or ""))
+        year = _fiscal_year(row)
+        if not metric or year is None:
+            continue
+        grouped.setdefault((metric, int(year)), []).append(row)
+    winners: list[dict[str, Any]] = []
+    for pool in grouped.values():
+        winners.append(sorted(pool, key=_annual_winner_rank)[0])
+    return winners
+
+
+def _annual_winner_rank(row: dict[str, Any]) -> tuple[Any, ...]:
+    from agetic_cdd_api.services_comparisons import comparison_policy
+    from agetic_cdd_api.services_series_canonical import series_candidate_rank
+
+    views = [str(item) for item in (comparison_policy().get("total_view_preference") or [])]
+    view = str((row.get("dimensions") or {}).get("view") or "")
+    if view in views:
+        view_rank = views.index(view)
+    elif not view:
+        view_rank = len(views)
+    else:
+        view_rank = len(views) + 1
+    period_end = str(row.get("period_end") or "")
+    # Later balance-sheet dates win inside the same fiscal year.
+    date_rank = tuple(-ord(ch) for ch in period_end)
+    return (view_rank, date_rank, series_candidate_rank(row))
+
+
+def _display_series_value(
+    row: dict[str, Any],
+    metric: str,
+    scale: str | None,
+) -> tuple[float, str | None]:
+    """Store Financial history currency on the published millions scale."""
+    value = float(row["value"])
+    unit_type = str(row.get("unit_type") or "").upper()
+    currency = str(row.get("currency") or "")
+    if metric in {"cash", "total_assets", "equity", "revenue", "cogs", "gross_profit", "ebitda", "ebit", "net_income"}:
+        if (unit_type == "CURRENCY" or currency) and abs(value) >= 10_000.0:
+            return value / 1_000_000.0, "M"
+    return value, scale
     return basis == "ACTUAL"
 
 

@@ -26,6 +26,11 @@ def ask_calculation(
     sources: list[str] | None = None,
     scale: str = "ratio",
     rounding: int | None = None,
+    deal_id: str | None = None,
+    period_type: str | None = None,
+    period_end: str | None = None,
+    input_fact_ids: list[str] | None = None,
+    currency: str | None = None,
 ) -> dict[str, Any]:
     """Run one recipe. Records are customer, contract or cohort rows."""
     spec = _RECIPES.get(calc_id)
@@ -50,10 +55,17 @@ def ask_calculation(
         "scale": "percent" if scale == "percent" and unit == _RATIO else "number",
         "rounding": places,
         "checks": _checks(calc_id, raw, stored),
+        "deal_id": deal_id or (inputs or {}).get("deal_id"),
+        "period_type": period_type or (inputs or {}).get("period_type") or "POINT",
+        "period_end": period_end or (inputs or {}).get("period_end"),
+        "input_fact_ids": list(input_fact_ids or (inputs or {}).get("input_fact_ids") or []),
+        "currency": currency or (inputs or {}).get("currency"),
     }
     fact_id = _store_result(published)
     if fact_id:
         published["fact_id"] = fact_id
+    elif published.get("store_error"):
+        published["store_error"] = published["store_error"]
     return published
 
 
@@ -84,27 +96,44 @@ def _store_result(published: dict[str, Any]) -> str | None:
         unit_type = "PERCENT"
     else:
         unit_type = {"ratio": "RATIO", "currency": "CURRENCY", "multiple": "MULTIPLE"}.get(unit, "OTHER")
+    deal_id = str(published.get("deal_id") or "").strip()
+    if not deal_id or deal_id == "unassigned":
+        published["store_error"] = "KPI calculation was not stored because deal_id is missing"
+        return None
+    inputs = [str(item) for item in published.get("input_fact_ids") or [] if str(item).strip()]
+    period_type = str(published.get("period_type") or "POINT")
+    period_end = published.get("period_end")
+    months = 12 if period_type == "FY" else (0 if period_type in {"POINT", "AS_AT"} else published.get("months_covered"))
     row = {
-        "deal_id": published.get("deal_id") or "unassigned",
+        "deal_id": deal_id,
+        "entity_id": "CONSOLIDATED",
         "concept_id": published.get("target"),
         "value": published.get("value"),
         "unit_type": unit_type,
-        "period_type": "POINT",
-        "dimensions": {"run": uuid.uuid4().hex[:8]},
+        "period_type": period_type,
+        "period_end": period_end,
+        "months_covered": months,
+        "dimensions": {},
         "basis": "ACTUAL",
         "status": "DERIVED",
         "evidence_tier": "B",
-        "derived_from": [str(published.get("calc_id") or "calculation")],
+        "derived_from": inputs or [str(published.get("calc_id") or "calculation")],
         "formula": published.get("formula"),
         "name": published.get("target"),
         "source": ", ".join(published.get("sources") or []) or str(published.get("formula") or ""),
         "calc_id": published.get("calc_id"),
     }
-    if unit_type == "CURRENCY":
-        row["currency"] = published.get("currency")
+    if unit_type in {"CURRENCY", "CURRENCY_PER_UNIT"}:
+        row["currency"] = published.get("currency") or "USD"
     try:
         return save_fact(row)
-    except ValueError:
+    except (ValueError, RuntimeError) as exc:
+        from agetic_cdd_api.services_fact_repository import selected_fact
+
+        existing = selected_fact(row)
+        if existing and existing.get("fact_id"):
+            return str(existing["fact_id"])
+        published["store_error"] = " ".join(str(exc).split())[:240] or "KPI calculation store failed"
         return None
 
 

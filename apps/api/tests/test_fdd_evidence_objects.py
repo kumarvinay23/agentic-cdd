@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from openpyxl import Workbook
+
 from agetic_cdd_api.services_fdd_evidence_objects import (
     TRADE_NWC,
+    count_closing_balance_ref_errors,
     facility_schedule,
     funding_object,
     plan_delivery,
@@ -70,3 +73,28 @@ def test_facility_schedule() -> None:
     )
     assert rows[0][0] == "Facility"
     assert any("#REF!" in c for r in rows for c in r)
+
+
+def test_closing_balance_ref_count_skips_booked_columns(tmp_path) -> None:
+    path = tmp_path / "loan_schedule.xlsx"
+    wb = Workbook()
+    sheet = wb.active
+    sheet.title = "Loan Summary"
+    sheet["A1"] = "Loan"
+    sheet["P1"] = "End Bal (Jun)"
+    sheet["Q1"] = "QBO Recon"
+    sheet["A2"] = "Vehicle 1"
+    sheet["P2"] = "#REF!"
+    sheet["Q2"] = 100.25
+    sheet["A3"] = "Vehicle 2"
+    sheet["P3"] = "#REF!"
+    sheet["Q3"] = 200.50
+    sheet["A4"] = "SBA"
+    sheet["P4"] = 50
+    sheet["Q4"] = 50
+    sheet["A5"] = "Total"
+    sheet["P5"] = "#REF!"
+    wb.save(path)
+    found = count_closing_balance_ref_errors(path)
+    assert found.ref_error_count == 2
+    assert found.booked_total == 300.75

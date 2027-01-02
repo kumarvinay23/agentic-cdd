@@ -1574,6 +1574,13 @@ def build_qoe_workbook(
         else:
             doc = build_qoe_from_facts(deal_slug, run_id)
     doc = save_qoe_workbook(doc)
+    if not worked_example:
+        try:
+            from agetic_cdd_api.services_fdd_facts import write_qoe_to_databook
+
+            write_qoe_to_databook(doc)
+        except Exception:
+            pass
 
     if update_manifest:
         manifest = load_manifest(deal_slug, run_id)
@@ -1668,7 +1675,14 @@ def update_qoe_register(
             }
         )
     )
-    return save_qoe_workbook(doc)
+    saved = save_qoe_workbook(doc)
+    try:
+        from agetic_cdd_api.services_fdd_facts import write_qoe_to_databook
+
+        write_qoe_to_databook(saved)
+    except Exception:
+        pass
+    return saved
 
 
 def assert_g4_approvable(deal_slug: str, run_id: str) -> QoeWorkbookDoc:

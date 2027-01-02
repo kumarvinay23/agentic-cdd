@@ -3,7 +3,7 @@
 # Agent modules cite evidence as
 #   (DOC: <Project> VDR__<section>__<subsection>__<topic>__<filename>)
 # so this tree is what turns a citation string into a resolved provenance node.
-# Codes and titles below are the observed Compost Crew structure [O]; `aliases`
+# Codes and titles below are the observed data-room structure [O]; `aliases`
 # absorb the common variants seen in other data rooms so the resolver does not
 # need an exact title match.
 #
@@ -102,7 +102,7 @@ sections:
         aliases: [voc, survey, nps, interviews, primary research]
         canonical_for: [survey, interviews]
         note: >
-          Absent in the Compost Crew VDR. This is the node that unlocks the
+          Absent in a room with no customer-research folder. This is the node that unlocks the
           research_gated slides (5, 6, 14, 25-30, 43-44, 51-57, 62-70, 76-80,
           92-94, 96). Its absence is a scope finding, not a defect.
         topics:
@@ -207,10 +207,8 @@ external:
     promote_to_analyst_if: "the title names a known research house, statistical agency or regulator"
   loose:
     doc: >
-      A (DOC: filename) citation with no VDR path. Observed in the Compost Crew
-      corpus for CIM and process-letter versions that differ from the VDR copy
-      (e.g. CC_CIM_JPC_FINAL_082426.pdf cited while the VDR holds
-      CC_CIM_JPC_FINAL_090126.pptx).
+      A (DOC: filename) citation with no VDR path. Observed when a CIM or
+      process-letter version differs from the copy held in the data room.
     treatment: >
       Resolve by fuzzy filename match to a VDR artefact. On a match with a
       different version token, flag STALE_VERSION and apply R5. On no match, set

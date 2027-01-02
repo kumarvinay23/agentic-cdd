@@ -21,6 +21,19 @@ def test_bundle_loads_once_and_is_not_written() -> None:
     assert first.version
     assert "fin.pl.revenue_gross" in first.concepts
     assert first.candidates("Gross revenue", {"PL"})[0][0] == "fin.pl.revenue_gross"
+    assert first.candidates("Total liabilities and members' equity", {"BS"})[0][0] == "fin.bs.total_liabilities_and_equity"
+    assert first.candidates("Total liabilitilies and equity", {"BS"})[0][0] == "fin.bs.total_liabilities_and_equity"
+    assert first.candidates("Total equity", {"BS"})[0][0] == "fin.bs.equity"
+    assert first.candidates("Total liabilities", {"BS"})[0][0] == "fin.bs.total_liabilities"
+    assert first.candidates("Total Noncurrent assets", {"BS"})[0][0] == "fin.bs.non_current_assets"
+    assert first.candidates("Other long-term assets", {"BS"})[0][0] == "fin.bs.other_non_current_assets"
+    assert first.candidates("Property & equipment, net", {"BS"}, "LINE")[0][0] == "fin.bs.ppe_net"
+    assert first.candidates("Interest", {"PL"})[0][0] == "fin.pl.non_operating.interest_expense"
+    assert first.detect_statement(["Deferred revenue", "Running Net Income", "Checking account"]) is None
+    assert first.detect_statement(["Revenue", "Gross profit", "Net income"]) == "PL"
+    assert first.detect_statement(["Consolidated Pro Forma Adj. Revenues", "Consolidated Net Income, Reported"]) == "PL"
+    assert first.section_class("BS", "LIABILITIES AND MEMBERS' EQUITY") is None
+    assert first.section_class("BS", "Members' equity") == "EQUITY"
     assert Path(_BUNDLE).read_bytes() == before
     source = Path(load_ontology.__globals__["__file__"]).read_text()
     assert "write_text" not in source

@@ -31,6 +31,18 @@ _COPY_FORWARD = (
 )
 
 
+def ensure_ontology_concepts(database_url: str) -> None:
+    """Insert any bundle concept or calculation missing from the loaded ontology version."""
+    url = database_url.strip()
+    if not url:
+        return
+    bundle = json.loads((_SQL_DIR / _BUNDLE).read_text())
+    sql = "BEGIN;\nSET CONSTRAINTS ALL DEFERRED;\n" + _bundle_concepts_sql(bundle) + "\n" + _bundle_calculations_sql(bundle) + "\nCOMMIT;"
+    result = psql(url, sql)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "ontology concept load failed")
+
+
 def apply_databook_migrations(database_url: str) -> None:
     """Run the data model, then the ontology seed, then the current bundle version."""
     url = database_url.strip()
@@ -60,6 +72,8 @@ def bundle_version_sql(bundle: dict) -> str:
         f"{_text(version)}, {released}, {_text(json.dumps(bundle))}::jsonb) "
         "ON CONFLICT (version) DO UPDATE SET released = EXCLUDED.released, bundle = EXCLUDED.bundle;",
         _copy_forward_sql(version),
+        _bundle_concepts_sql(bundle),
+        _bundle_calculations_sql(bundle),
     ]
     for record_class, fields in (bundle.get("record_classes") or {}).items():
         parts.append(
@@ -77,6 +91,48 @@ def bundle_version_sql(bundle: dict) -> str:
             "severity = EXCLUDED.severity, description = EXCLUDED.description, definition = EXCLUDED.definition;"
         )
     parts.append("COMMIT;")
+    return "\n".join(parts)
+
+
+def _bundle_concepts_sql(bundle: dict) -> str:
+    """Insert concepts that exist in the bundle but were not in the seed copy-forward."""
+    version = str(bundle["meta"]["version"])
+    parts = []
+    for concept in bundle.get("concepts") or []:
+        parent = concept.get("parent") or concept.get("parent_id")
+        parent_sql = "NULL" if not parent else _text(parent)
+        split = "NULL" if not concept.get("split_dimension") else _text(concept["split_dimension"])
+        parts.append(
+            "INSERT INTO onto_concept ("
+            "version, concept_id, label, concept_class, statement, parent_id, weight, signed, "
+            "period_nature, unit_type, aggregation, split_dimension, dimensions_allowed, dimensions_required, "
+            "synonyms, schedules, evidence_doc_types, definition"
+            ") VALUES ("
+            f"{_text(version)}, {_text(concept['id'])}, {_text(concept.get('label') or concept['id'])}, "
+            f"{_text(concept.get('concept_class') or 'line')}, {_text(concept.get('statement') or 'PL')}, "
+            f"{parent_sql}, {float(concept.get('weight') or 1)}, {'true' if concept.get('signed') else 'false'}, "
+            f"{_text(concept.get('period_nature') or 'duration')}, {_text(concept.get('unit_type') or 'CURRENCY')}, "
+            f"{_text(concept.get('aggregation') or 'sum')}, {split}, "
+            f"{_array(list(concept.get('dimensions_allowed') or []))}, {_array(list(concept.get('dimensions_required') or []))}, "
+            f"{_array(list(concept.get('synonyms') or []))}, {_array(list(concept.get('schedules') or []))}, "
+            f"{_array(list(concept.get('evidence_doc_types') or []))}, "
+            f"{'NULL' if not concept.get('definition') else _text(concept.get('definition'))}"
+            ") ON CONFLICT (version, concept_id) DO NOTHING;"
+        )
+    return "\n".join(parts)
+
+
+def _bundle_calculations_sql(bundle: dict) -> str:
+    version = str(bundle["meta"]["version"])
+    parts = []
+    for seq, calc in enumerate(bundle.get("calculations") or [], start=1):
+        parts.append(
+            "INSERT INTO onto_calculation (version, calc_id, seq, target, expression, period_types, note) VALUES ("
+            f"{_text(version)}, {_text(calc['id'])}, {seq}, {_text(calc['target'])}, {_text(calc['expr'])}, "
+            f"{_array(list(calc.get('period_types') or []))}, {_text(calc.get('note') or '')}"
+            ") ON CONFLICT (version, calc_id) DO UPDATE SET seq = EXCLUDED.seq, target = EXCLUDED.target, "
+            "expression = EXCLUDED.expression, period_types = EXCLUDED.period_types, note = EXCLUDED.note;"
+        )
     return "\n".join(parts)
 
 

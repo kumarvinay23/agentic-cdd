@@ -1,6 +1,7 @@
 # Multi-deal release set. Deal names and figures live here as test data only.
-# Harbor is named in the spec example and is not a databook room in this environment.
-# The fifth room is the remaining synthetic UK case with a full fact set.
+# Five scored rooms: three real databook rooms, one realistic full-statement
+# synthetic, and a second-sector statements room in place of the thin rent-only
+# synthetic. The held-out room is scored separately and is not in this list.
 
 rooms:
   - id: test6
@@ -23,8 +24,15 @@ rooms:
     key: step12_case.yaml
     names: []
     sector_packs: []
-  - id: room_04
-    deal_id: room_04
-    key: room_04.yaml
+  - id: room_01
+    deal_id: room_01
+    key: room_01.yaml
     names: []
-    sector_packs: []
+    sector_packs: ["fuel_retail"]
+
+held_out:
+  id: room_02
+  deal_id: room_02
+  key: room_02.yaml
+  names: []
+  sector_packs: []

@@ -1382,7 +1382,7 @@ def _page_glossary(pages: list[Page]) -> list[Page]:
         kind="content",
         section="ENGAGEMENT OVERVIEW",
         title="Terms and abbreviations used in this report",
-        subtitle="Plan years carry a P suffix and are never results.",
+        subtitle="Plan years carry a P suffix and are never results. [M-01]",
         headers=["Term", "As used here"],
         rows=rows,
         source="Source: DiligenceIQ analysis.",

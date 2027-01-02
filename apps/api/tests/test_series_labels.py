@@ -9,7 +9,8 @@ import pytest
 
 from agetic_cdd_api import services_deals as deals_mod
 from agetic_cdd_api import services_databook_store as store_mod
-from agetic_cdd_api.services_databook_store import load_current_release, load_promoted
+from agetic_cdd_api.services_databook_models import PromotedMetric, ProofLevel, SourceRef
+from agetic_cdd_api.services_databook_store import load_current_release, load_promoted, save_promoted
 from agetic_cdd_api.services_fact_repository import save_fact
 from agetic_cdd_api.services_fdd_bridge import assess_databook_contract
 from agetic_cdd_api.services_fdd_store import create_run, load_current_manifest
@@ -358,6 +359,116 @@ def _ebitda_fact(deal_id: str, *, fact_id: str = "fact-ebitda") -> dict:
         "cell_range": "B20",
     }
     return row
+
+
+def test_gate7_refreshes_year_column_margin_from_series_winners(deal_root: Path) -> None:
+    slug = "gate7-refresh-margin"
+    (deal_root / slug).mkdir(parents=True)
+    save_fact(_revenue_fact(slug, fact_id="g7r-rev"))
+    save_fact(_ebitda_fact(slug, fact_id="g7r-ebitda"))
+    save_promoted(
+        SimpleNamespace(id=slug, slug=slug),
+        [
+            PromotedMetric(
+                metric_key="ebitda_margin",
+                fiscal_year=2024,
+                value=9.50,
+                unit="%",
+                row_id="year-col-em",
+                sources=["workbook.xlsx"],
+                captions=["EBITDA margin"],
+                auto=True,
+                proof_level=ProofLevel.L1,
+                source_ref=SourceRef(doc="workbook.xlsx", rule="year_column"),
+            )
+        ],
+    )
+
+    result = sync_material_series_labels(SimpleNamespace(id=slug, slug=slug))
+    assert "ebitda_margin" in (result.get("derived") or [])
+    promoted = {(m.metric_key, m.fiscal_year): m for m in load_promoted(SimpleNamespace(id=slug, slug=slug))}
+    margin = promoted[("ebitda_margin", 2024)]
+    assert margin.source_ref is not None
+    assert margin.source_ref.rule == "gate7_derived"
+    # Revenue fact is 100; EBITDA fact is 22 → 22%.
+    assert abs(float(margin.value) - 22.0) < 1e-6
+    release = load_current_release(SimpleNamespace(id=slug, slug=slug))
+    assert release is not None
+    cell = next(c for c in release.cells if c.metric_key == "ebitda_margin" and c.fiscal_year == 2024)
+    assert cell.status.value == "proven"
+    assert abs(float(cell.value) - 22.0) < 1e-6
+
+
+def test_sync_drops_monthly_leftover_when_no_fy_total(deal_root: Path) -> None:
+    slug = "gate6-drop-fm"
+    (deal_root / slug).mkdir(parents=True)
+    save_fact(_revenue_fact(slug, fact_id="fy-rev-drop"))
+    save_fact(_ebitda_fact(slug, fact_id="fy-ebitda-drop"))
+    save_promoted(
+        SimpleNamespace(id=slug, slug=slug),
+        [
+            PromotedMetric(
+                metric_key="ebitda",
+                fiscal_year=2026,
+                value=68082.49,
+                unit="USD",
+                currency="USD",
+                row_id="fm-ebitda-2026",
+                sources=["monthly.xlsx"],
+                captions=["EBITDA"],
+                auto=True,
+                period_length="FM",
+                proof_level=ProofLevel.L2,
+                source_ref=SourceRef(doc="monthly.xlsx", rule="gate6_series_labels"),
+            ),
+            PromotedMetric(
+                metric_key="revenue",
+                fiscal_year=2026,
+                value=14.3,
+                unit="USD M",
+                currency="USD",
+                scale="M",
+                row_id="fy-rev-2026",
+                sources=["plan.xlsx"],
+                captions=["Revenue"],
+                auto=False,
+                decision_id="hitl-rev-2026",
+                period_length="FY",
+                proof_level=ProofLevel.L4,
+                source_ref=SourceRef(doc="plan.xlsx", rule="year_column"),
+            ),
+        ],
+    )
+
+    sync_material_series_labels(SimpleNamespace(id=slug, slug=slug))
+    promoted = {(m.metric_key, m.fiscal_year): m for m in load_promoted(SimpleNamespace(id=slug, slug=slug))}
+    assert ("ebitda", 2026) not in promoted
+    margin = promoted.get(("ebitda_margin", 2026))
+    if margin is not None:
+        assert abs(float(margin.value)) < 1000
+
+
+def test_sync_keeps_fy_total_over_monthly_leftover(deal_root: Path) -> None:
+    slug = "gate6-fy-total"
+    (deal_root / slug).mkdir(parents=True)
+    annual = _revenue_fact(slug, fact_id="fy-rev")
+    annual["value"] = 12_000_000.0
+    monthly = _revenue_fact(slug, fact_id="fm-rev")
+    monthly["value"] = 50_000.0
+    monthly["period_type"] = "FM"
+    monthly["period_start"] = "2024-12-01"
+    monthly["period_end"] = "2024-12-31"
+    monthly["months_covered"] = 1
+    save_fact(annual)
+    save_fact(monthly)
+    save_fact(_ebitda_fact(slug, fact_id="fy-ebitda"))
+
+    result = sync_material_series_labels(SimpleNamespace(id=slug, slug=slug))
+    assert result["synced"] == 2
+    promoted = {(m.metric_key, m.fiscal_year): m for m in load_promoted(SimpleNamespace(id=slug, slug=slug))}
+    revenue = promoted[("revenue", 2024)]
+    assert abs(revenue.value - 12.0) < 1e-9
+    assert revenue.period_length == "FY"
 
 
 def _series_fact(

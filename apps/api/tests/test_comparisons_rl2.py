@@ -18,6 +18,7 @@ from agetic_cdd_api.services_comparisons import (
     required_comparisons,
     run_comparisons,
     sector_pack_files,
+    with_annual_rollups,
 )
 from agetic_cdd_api.services_insights import check_insights, insight_recipes
 from agetic_cdd_api.services_ontology import load_ontology
@@ -74,6 +75,9 @@ class _Deal:
 
     def by_id(self) -> dict[str, dict]:
         return {row["fact_id"]: row for row in self.rows}
+
+    def rolled_by_id(self) -> dict[str, dict]:
+        return {row["fact_id"]: row for row in with_annual_rollups(self.rows)}
 
 
 def _rich_deal(deal_id: str = "deal-rich", scale: float = 1.0, currency: str = "GBP") -> _Deal:
@@ -337,6 +341,36 @@ def test_config_has_no_faults():
     assert comparison_config_faults() == []
 
 
+def test_instant_kpis_stored_as_fy_still_compare():
+    deal = _Deal("deal-kpi-fy", "USD")
+    deal.add("kpi.customers_active", 500, "FY", "2023-12-31")
+    deal.add("kpi.customers_active", 560, "FY", "2024-12-31")
+    insight = _one(_run(deal), "CDD-03.customers_change")
+    assert math.isclose(_value(insight, "change"), 60)
+
+
+def test_a_single_adjustment_member_is_its_own_total():
+    deal = _Deal("deal-one-adj", "USD")
+    deal.add("qoe.adjustment_amount", 40, "FY", "2023-12-31", basis="ADJUSTED", dims={"view": "MANAGEMENT", "adjustment": "Bridge"})
+    deal.add("qoe.adjustment_amount", 55, "FY", "2024-12-31", basis="ADJUSTED", dims={"view": "MANAGEMENT", "adjustment": "Bridge"})
+    deal.add("fin.pl.ebitda", 200, "FY", "2024-12-31")
+    insight = _one(_run(deal), "FDD-05.largest_adjustment")
+    assert insight.kind == "comparison"
+
+
+def test_adjustment_members_with_a_view_still_make_a_total():
+    deal = _Deal("deal-adj", "USD")
+    deal.add("qoe.adjustment_amount", 40, "FY", "2023-12-31", basis="ADJUSTED", dims={"view": "DILIGENCE", "adjustment": "One"})
+    deal.add("qoe.adjustment_amount", 10, "FY", "2023-12-31", basis="ADJUSTED", dims={"view": "DILIGENCE", "adjustment": "Two"})
+    deal.add("qoe.adjustment_amount", 55, "FY", "2024-12-31", basis="ADJUSTED", dims={"view": "DILIGENCE", "adjustment": "One"})
+    deal.add("qoe.adjustment_amount", 15, "FY", "2024-12-31", basis="ADJUSTED", dims={"view": "DILIGENCE", "adjustment": "Two"})
+    deal.add("fin.pl.ebitda", 200, "FY", "2024-12-31")
+    run = _run(deal)
+    insight = _one(run, "FDD-05.largest_adjustment")
+    assert insight.kind == "comparison"
+    assert check_insights(run.insights, deal.rolled_by_id()) == []
+
+
 def test_build_check_finds_nothing():
     assert _check_script().faults() == []
 
@@ -390,7 +424,7 @@ def test_every_schedule_gets_an_insight_or_a_logged_reason(deal, packs):
         assert item["covered"], schedule_id
     codes = set(comparison_reason_codes())
     assert {item.reason_code for item in run.not_computable} <= codes
-    assert check_insights(run.insights, deal.by_id()) == []
+    assert check_insights(run.insights, deal.rolled_by_id()) == []
     for spec in required_comparisons(sector_packs=packs):
         built = any(item.comparison_id == spec["id"] for item in run.insights)
         logged = any(item.comparison_id == spec["id"] for item in run.not_computable)
@@ -418,6 +452,36 @@ def test_same_config_gives_same_comparisons_on_differently_sized_deals():
     assert left.keys() == right.keys()
     for key, values in left.items():
         assert all(math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12) for a, b in zip(values, right[key])), key
+
+
+def test_homes_price_stands_when_current_segment_prices_differ():
+    deal = _Deal("deal-homes-price", "USD")
+    market = "MARKET_ESTIMATE"
+    deal.add(
+        "mkt.price_driver",
+        300,
+        "AS_AT",
+        "2026-07-31",
+        basis=market,
+        dims={"segment": "Hauling", "market_scope": "CURRENT", "driver": "HOME", "line": "B4"},
+    )
+    deal.add(
+        "mkt.price_driver",
+        90,
+        "AS_AT",
+        "2026-07-31",
+        basis=market,
+        dims={"segment": "Recycling", "market_scope": "CURRENT", "driver": "VOLUME_UNIT", "line": "B5"},
+    )
+    deal.add("kpi.price_per_unit", 29, "AS_AT", "2026-07-31", dims={"price_type": "REALISED"})
+    run = run_comparisons(deal.deal_id, deal.rows, schedule_ids=["CDD-05"], sector_packs=[], materiality_threshold=20.0)
+    insight = _one(run, "CDD-05.monthly_price")
+    assert math.isclose(_value(insight, "assumed_rate"), 25.0)
+
+    run09 = run_comparisons(deal.deal_id, deal.rows, schedule_ids=["CDD-09"], sector_packs=[], materiality_threshold=20.0)
+    pricing = _one(run09, "CDD-09.market_price_vs_realised")
+    assert math.isclose(_value(pricing, "assumed_rate"), 25.0)
+    assert math.isclose(_value(pricing, "gap"), 4.0)
 
 
 def test_sparse_deal_returns_reason_codes():
@@ -480,6 +544,23 @@ def test_concentration_with_and_without_largest():
     ex = _one(run, "FDD-07.growth_without_largest")
     assert math.isclose(_value(ex, "growth"), 1300 / 1150 - 1)
     assert math.isclose(_value(ex, "growth_without_largest"), 1000 / 900 - 1)
+
+
+def test_member_source_tie_follows_the_named_total_not_the_largest_ledger_line():
+    deal = _Deal("deal-member-tie", "USD")
+    deal.add("kpi.customer_revenue", 80, "FY", "2025-12-31", dims={"customer": "Channel A 01"})
+    deal.add("kpi.customer_revenue", 20, "FY", "2025-12-31", dims={"customer": "Channel B 01"})
+    deal.add("kpi.customer_revenue", 100, "FY", "2025-12-31", dims={"customer": "Channel A TOTAL"})
+    deal.add("fin.pl.revenue", 95, "FY", "2025-12-31", dims={"service_line": "Channel A sales"})
+    deal.add("fin.pl.revenue", 140, "FY", "2025-12-31", dims={"service_line": "Channel B sales"})
+    run = _run(deal)
+    tie = _one(run, "FDD-07.member_source_tie")
+    facts = deal.by_id()
+    ledger = next(facts[fid] for fid in tie.input_fact_ids if facts[fid]["concept_id"] == "fin.pl.revenue")
+    source = next(facts[fid] for fid in tie.input_fact_ids if facts[fid]["concept_id"] == "kpi.customer_revenue")
+    assert ledger["dimensions"]["service_line"] == "Channel A sales"
+    assert source["dimensions"]["customer"] == "Channel A TOTAL"
+    assert math.isclose(abs(_value(tie, "difference")), 5)
 
 
 def test_source_assumption_ratio_and_sensitivity():
@@ -578,7 +659,7 @@ def test_new_sector_is_supported_by_a_pack_file_alone(tmp_path, monkeypatch):
     rate = _one(run, "FDD-07.vc_day_rate")
     assert math.isclose(_value(rate, "day_rate_change_pct"), (1100 / 330) / (900 / 300) - 1)
     assert math.isclose(_value(_one(run, "CDD-10.vc_days"), "change"), 30)
-    assert check_insights(run.insights, deal.by_id()) == []
+    assert check_insights(run.insights, deal.rolled_by_id()) == []
 
 
 def test_monthly_comparisons():
@@ -628,6 +709,36 @@ def test_market_valuation_and_exposure_recipes():
     assert math.isclose(_value(_one(run, "CDD-08.nps_vs_best_provider"), "change"), 40 - 55)
     assert math.isclose(_value(_one(run, "CDD-07.largest_competitor_trend"), "change"), 0.02)
     assert math.isclose(_value(_one(run, "CDD-04.arpu_to_cac_trend"), "multiple_current"), 55 / 110)
+
+
+def test_ratio_refuses_incompatible_units_and_keeps_covers():
+    from agetic_cdd_api.services_comparisons import ratio_units_compatible
+
+    assert not ratio_units_compatible("CURRENCY_PER_UNIT", "CURRENCY")
+    assert ratio_units_compatible("CURRENCY", "CURRENCY")
+    assert ratio_units_compatible("CURRENCY", "CURRENCY_PER_UNIT")
+    deal = _rich_deal("deal-ratio-units")
+    run = _run(deal)
+    assert "CDD-04.arpu_to_revenue" not in {item.comparison_id for item in run.insights}
+    assert math.isclose(_value(_one(run, "CDD-04.ltv_to_cac"), "ratio"), 600 / 110)
+    assert math.isclose(_value(_one(run, "CDD-04.cac_payback"), "ratio"), 110 / 55)
+    leverage = _one(run, "FDD-13.leverage")
+    assert _value(leverage, "ratio") is not None
+    mixed = _Deal("deal-arpu-revenue", "USD")
+    mixed.add("kpi.arpu", 50, "FY", "2024-12-31")
+    mixed.add("fin.pl.revenue", 1300, "FY", "2024-12-31")
+    mixed_run = _run(mixed)
+    assert all(item.recipe_id != "CMP-RATIO" or item.comparison_id != "CDD-04.arpu_to_revenue" for item in mixed_run.insights)
+    facts = mixed.by_id()
+    assert all(
+        item.recipe_id != "CMP-RATIO"
+        or ratio_units_compatible(
+            (facts.get(item.input_fact_ids[0]) or {}).get("unit_type"),
+            (facts.get(item.input_fact_ids[1]) or {}).get("unit_type"),
+        )
+        for item in mixed_run.insights
+        if len(item.input_fact_ids) >= 2
+    )
 
 
 def test_config_check_rejects_account_labels_and_figures(tmp_path, monkeypatch):
